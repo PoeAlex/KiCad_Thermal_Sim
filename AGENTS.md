@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-ThermalSim (**v0.5.0**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v4** Compact Low-RAM Multigrid & Fused PCG core (with pure NumPy/SciPy fallback), and BDF2 time integration.
+ThermalSim (**v0.5.1**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v4** Compact Low-RAM Multigrid & Fused PCG core (with pure NumPy/SciPy fallback), and BDF2 time integration.
 
 ## Dependencies
 
@@ -51,19 +51,19 @@ KiCad_Thermal_Sim/
 
 | Module | Purpose |
 |--------|---------|
-| `simulation_core.py` | Zero-`wx` single source of truth for board area/grid estimation, calibrated RAM/runtime cost estimation, stackup thickness derivation, capacity assembly, and multi-layer PTH/SMD sparse pad power distribution |
+| `simulation_core.py` | Zero-`wx` single source of truth for board area/grid estimation, calibrated RAM/runtime cost estimation, stackup thickness derivation, capacity assembly, multi-layer PTH/SMD sparse pad power distribution, and per-pad `R_th` / `Z_th(t)` metrics (`compute_pad_rth_metrics`) |
 | `capabilities.py` | Runtime detection of `numpy`, `scipy`, `matplotlib`, `wx`, and native core ABI levels (`HAS_NATIVE_CORE`, `HAS_NATIVE_MG`, `HAS_NATIVE_COMPACT`, `HAS_NATIVE_PCG`) |
 | `native_core.py` | Cross-platform loader (`ctypes`) and wrappers for the Native C++/OpenMP v4 kernels (`apply_compact_dot_native`, `pcg_update_xr_norm2_native`, `pcg_update_p_native`, `f64_to_f32_native`, `f32_to_f64_dot_native`, `dot_f64_native`) |
 | `native/thermalsim_core.cpp` | C++/OpenMP v4 compact mask+LUT stencil operators (with exact harmonic series Cu/FR4 interface conductance and parallel FR4 on copper cells), `float32` multigrid smooth/restrict/prolong/coarsen kernels, and fused `float64` PCG vector/dot kernels |
 | `stackup_parser.py` | Parse copper/dielectric layers and thicknesses from `.kicad_pcb` S-expressions |
 | `gui_dialogs.py` | Resizable wxPython `SettingsDialog` (Overview, Heat Sources, Current Heating, Advanced) |
 | `geometry_mapper.py` | Rasterize continuous sub-grid tracks, arcs, rotated/offset SMD/THT pads (`GetLayerSet()`), vias, fast scanline zone polygons, and `User.Eco1` thermal pads into `GeometryState` / `FillContext` |
-| `electrical_solver.py` | Solve DC current flow per net (including arc-accurate `PCB_ARC` discretization and stackup `gap_m` coupling) and compute copper Joule losses & path diagnostics |
+| `electrical_solver.py` | Solve DC current flow per net (including arc-accurate `PCB_ARC` discretization, stackup `gap_m` coupling, Euclidean `hypot(Ix, Iy)` current density with P99 stats, terminal `share_pct`, and via barrel `A/mm²` diagnostics) and compute copper Joule losses |
 | `thermal_solver.py` | Direct steady-state, FMG-preconditioned PCG, mixed-precision multigrid, geometric matrix-free transient BDF2 (with PWL breakpoint/step-average integration and exact fixed-sink energy balance), and Dynamic 0D Heatsink (`_HeatsinkPhaseState` via Sherman-Morrison) |
 | `workflow.py` | Safe compressed `.npz` disk `GeometryCache`, `ThermalOperatorCache`, `ThermalFactorizationCache`, `PreflightResult`, `CancellationToken` |
 | `pwl_parser.py` | Parse LTspice-style time-varying PWL power profiles |
-| `visualization.py` | Generate layer heatmaps, geometry previews, Joule loss maps, and hotspot-preserving downsampled interactive heatmap payloads |
-| `thermal_report.py` | Generate self-contained HTML report with summary cards (including Heatsink Temp & Heat Removal Split) and interactive ROI viewer |
+| `visualization.py` | Generate layer heatmaps, geometry previews, masked/auto-cropped P99 Joule & current-density maps (with optional copper underlay), and multi-mode interactive heatmap payloads |
+| `thermal_report.py` | Generate self-contained HTML report with per-pad `R_th`/`Z_th(t)` table, heatsink split, current-path/via barrel diagnostics, and interactive mode switcher (Temperature / Current Density / Joule Loss) |
 | `thermal_plugin.py` | KiCad `ActionPlugin` orchestrator with background thread offloading and throttled cancellable progress/ETA |
 | `headless_api.py` | Zero-GUI Python API (`inspect_board`, `validate_job`, `run_headless_simulation`, `run_parameter_sweep`, `compare_runs`) |
 | `thermalsim_cli.py` | JSON-over-stdout CLI entrypoint (`inspect`, `validate`, `run`, `sweep`, `compare`) |

@@ -18,7 +18,7 @@ import re
 import tempfile
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pcbnew
@@ -101,6 +101,7 @@ from .simulation_core import (
     calculate_suggested_resolution as _calculate_suggested_resolution,
     call_with_supported_kwargs,
     coarsen_grid_resolution as _coarsen_grid_resolution,
+    compute_pad_rth_metrics,
     derive_stackup_thicknesses as _derive_stackup_thicknesses,
     effective_fr4_control_volume_thicknesses as _effective_fr4_control_volume_thicknesses,
     estimate_simulation_area as _estimate_simulation_area,
@@ -115,7 +116,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.5.1"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -1137,6 +1138,7 @@ def normalize_job_config(
         "copper_thickness_scale": float(1.0 if raw.get("copper_thickness_scale") is None else raw["copper_thickness_scale"]),
         "power_scale": float(1.0 if raw.get("power_scale") is None else raw["power_scale"]),
         "refill_zones": bool(raw.get("refill_zones", False)),
+        "compute_self_rth": bool(raw.get("compute_self_rth", False)),
     }
     return _json_clean(normalized)
 
@@ -2137,6 +2139,216 @@ def _evaluate_limits(
     }
 
 
+def serialize_electrical_net_summary(summary: Any) -> Dict[str, Any]:
+    """Convert an ``ElectricalNetSummary`` dataclass into a JSON-friendly dictionary."""
+    data = asdict(summary)
+    data.pop("current_density_a_mm2", None)
+    data["net"] = data.get("net_name", "")
+    p99_val = data.get("p99_current_density_a_mm2")
+    if p99_val is None:
+        p99_val = getattr(summary, "p99_current_density_a_mm2", 0.0)
+    data["p99_current_density_a_mm2"] = float(p99_val or 0.0)
+    for via_item in data.get("top_vias") or []:
+        if isinstance(via_item, dict):
+            via_item.setdefault("current_density_a_mm2", 0.0)
+    for term_item in data.get("terminal_diagnostics") or []:
+        if isinstance(term_item, dict):
+            term_item.setdefault("share_pct", None)
+    return data
+
+
+def resolve_pad_rth_heatsink_temp_c(
+    k_norm_info: Optional[Dict[str, Any]],
+    settings: Dict[str, Any],
+    H_map: np.ndarray,
+    amb: float,
+) -> Optional[float]:
+    """Return the active heatsink/fixed-sink reference temperature (C) for pad R_th, or None."""
+    info = k_norm_info or {}
+    hs_temp = info.get("heatsink_temp_c")
+    if hs_temp is not None:
+        return float(hs_temp)
+    if settings.get("use_heatsink") and np.any(H_map):
+        pad_sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
+        if pad_sink_mode == "fixed":
+            if settings.get("pad_sink_temp_use_ambient", True):
+                return float(amb)
+            raw_sink = settings.get("pad_sink_temp_c")
+            return float(amb if raw_sink is None else raw_sink)
+    return None
+
+
+def _active_constant_pad_indices(
+    pad_sources: Sequence[Tuple[str, Any]],
+    pad_contributions: Sequence[SparsePadContribution],
+) -> List[int]:
+    """Return indices of constant-power pads with positive power and mapped grid cells."""
+    return [
+        idx
+        for idx, (stype, sval) in enumerate(pad_sources)
+        if stype == "const"
+        and float(sval) > 0.0
+        and idx < len(pad_contributions)
+        and pad_contributions[idx].indices.size > 0
+    ]
+
+
+def compute_self_rth_by_pad_sparse(
+    K_matrix: Any,
+    pad_sources: Sequence[Tuple[str, Any]],
+    pad_contributions: Sequence[SparsePadContribution],
+    *,
+    heatsink_model: Optional[HeatsinkModel] = None,
+    joule_loss_w: float = 0.0,
+) -> Optional[Dict[int, float]]:
+    """Compute exact isolated per-pad self R_th (K/W) using one sparse LU factorization."""
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spla
+
+    if K_matrix is None or not sp.issparse(K_matrix):
+        return None
+    node_count = int(K_matrix.shape[0])
+    if K_matrix.shape != (node_count, node_count) or node_count <= 0:
+        return None
+
+    active_indices = _active_constant_pad_indices(pad_sources, pad_contributions)
+    has_joule = float(joule_loss_w or 0.0) > 1e-9
+    if not active_indices or len(active_indices) > 12:
+        return None
+    if len(active_indices) == 1 and not has_joule:
+        return None
+
+    hs_active = heatsink_model is not None and heatsink_model.is_active
+    lu = spla.splu(K_matrix.tocsc())
+    try:
+        u_vec = None
+        delta = 0.0
+        g_vec = None
+        bottom_only = False
+        if hs_active:
+            g_vec = np.asarray(heatsink_model.pad_conductance, dtype=np.float64).reshape(-1)
+            bottom_only = bool(getattr(heatsink_model, "bottom_layer_only", False))
+            if (not bottom_only and g_vec.size != node_count) or g_vec.size > node_count:
+                hs_active = False
+            else:
+                if bottom_only:
+                    g_rhs = np.zeros(node_count, dtype=np.float64)
+                    g_rhs[-g_vec.size :] = g_vec
+                else:
+                    g_rhs = g_vec
+                u_vec = np.asarray(lu.solve(g_rhs), dtype=np.float64).reshape(-1)
+                g_dot_u = float(
+                    np.dot(g_vec, u_vec[-g_vec.size :] if bottom_only else u_vec)
+                )
+                alpha_hs = float(heatsink_model.g_hs_amb) + float(np.sum(g_vec))
+                delta = alpha_hs - g_dot_u
+                if delta <= 1e-18:
+                    return None
+
+        self_rth: Dict[int, float] = {}
+        rhs = np.zeros(node_count, dtype=np.float64)
+        for idx in active_indices:
+            contrib = pad_contributions[idx]
+            weights = np.asarray(contrib.weights, dtype=np.float64)
+            w_sum = float(np.sum(weights))
+            if w_sum <= 0.0:
+                continue
+            w_norm = weights / w_sum
+            rhs.fill(0.0)
+            rhs[contrib.indices] = w_norm
+            delta_t = np.asarray(lu.solve(rhs), dtype=np.float64).reshape(-1)
+            if hs_active and u_vec is not None and g_vec is not None:
+                g_dot_x1 = float(
+                    np.dot(g_vec, delta_t[-g_vec.size :] if bottom_only else delta_t)
+                )
+                delta_t = delta_t + (g_dot_x1 / delta) * u_vec
+            self_rth[idx] = float(np.sum(delta_t[contrib.indices] * w_norm))
+        return self_rth or None
+    finally:
+        del lu
+
+
+def compute_self_rth_by_pad_matrix_free(
+    config: SolverConfig,
+    K_matrix: Any,
+    C: Any,
+    hA: Any,
+    node_count: int,
+    pad_sources: Sequence[Tuple[str, Any]],
+    pad_contributions: Sequence[SparsePadContribution],
+    *,
+    heatsink_model: Optional[HeatsinkModel] = None,
+    joule_loss_w: float = 0.0,
+) -> Optional[Dict[int, float]]:
+    """Compute exact isolated per-pad self R_th (K/W) via matrix-free steady-state unit solves."""
+    if K_matrix is None or node_count <= 0:
+        return None
+    active_indices = _active_constant_pad_indices(pad_sources, pad_contributions)
+    has_joule = float(joule_loss_w or 0.0) > 1e-9
+    if not active_indices or len(active_indices) > 12:
+        return None
+    if len(active_indices) == 1 and not has_joule:
+        return None
+
+    unit_config = SolverConfig(
+        sim_time=config.sim_time,
+        amb=0.0,
+        dt_base=config.dt_base,
+        steps_target=1,
+        use_multi_phase=False,
+        time_stepping="steady_state",
+        snapshots_enabled=False,
+        snap_times=[],
+        steady_state=True,
+    )
+    b_zero = np.zeros(node_count, dtype=np.float64)
+    hs_zero = None
+    if heatsink_model is not None and heatsink_model.is_active:
+        hs_zero = HeatsinkModel(
+            pad_conductance=heatsink_model.pad_conductance,
+            rth_kw=heatsink_model.rth_kw,
+            capacity_j_k=heatsink_model.capacity_j_k,
+            initial_temp_c=0.0,
+            mode=heatsink_model.mode,
+            bottom_layer_only=heatsink_model.bottom_layer_only,
+        )
+
+    self_rth: Dict[int, float] = {}
+    for idx in active_indices:
+        contrib = pad_contributions[idx]
+        weights = np.asarray(contrib.weights, dtype=np.float64)
+        w_sum = float(np.sum(weights))
+        if w_sum <= 0.0:
+            continue
+        w_norm = weights / w_sum
+        if SparsePowerVector is not None:
+            q_unit = SparsePowerVector(
+                indices=np.asarray(contrib.indices, dtype=np.int64),
+                values=w_norm,
+                size=node_count,
+            )
+        else:
+            q_unit = np.zeros(node_count, dtype=np.float64)
+            q_unit[contrib.indices] = w_norm
+        unit_kwargs = {"heatsink_model": hs_zero} if hs_zero is not None else {}
+        unit_res = run_simulation_matrix_free(
+            unit_config,
+            K_matrix,
+            C,
+            q_unit,
+            b_zero,
+            hA,
+            None,
+            None,
+            **unit_kwargs,
+        )
+        if getattr(unit_res, "aborted", False):
+            continue
+        t_flat = np.asarray(unit_res.T, dtype=np.float64).reshape(-1)
+        self_rth[idx] = float(np.sum(t_flat[contrib.indices] * w_norm))
+    return self_rth or None
+
+
 def build_semantic_summary(
     T: np.ndarray,
     board: Any,
@@ -2152,6 +2364,7 @@ def build_semantic_summary(
     elapsed_s: float = 0.0,
     warnings: Optional[List[Any]] = None,
     board_info: Optional[Dict[str, Any]] = None,
+    pad_rth: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Build a semantic, JSON-serializable summary from a solved thermal field.
 
@@ -2316,6 +2529,7 @@ def build_semantic_summary(
         "top_components": top_components,
         "limits_check": limits_check,
         "electrical": electrical_summary,
+        "pad_rth": list(pad_rth or []),
         "solver": solver_info,
         "warnings": list(warnings or []),
         "errors": [],
@@ -2586,10 +2800,7 @@ def run_headless_simulation(
         Q, Q_func = _build_power_vector(pad_sources, pad_contributions, N)
 
     def _serialize_net_summary(item: Any) -> Dict[str, Any]:
-        data = asdict(item)
-        data.pop("current_density_a_mm2", None)
-        data["net"] = data.get("net_name", "")
-        return data
+        return serialize_electrical_net_summary(item)
 
     def _supports_kwarg(fn: Any, kw_name: str) -> bool:
         try:
@@ -2980,6 +3191,37 @@ def run_headless_simulation(
                 "warnings": et_warnings,
                 "nets": [_serialize_net_summary(item) for item in electrical_result.net_summaries],
             }
+
+        self_rth_by_pad = None
+        joule_loss_w = (
+            float(electrical_summary.get("total_loss_w", 0.0) or 0.0)
+            if electrical_summary is not None
+            else 0.0
+        )
+        if steady_state and not getattr(result, "aborted", False):
+            if not use_fast_engine:
+                self_rth_by_pad = compute_self_rth_by_pad_sparse(
+                    K_matrix,
+                    pad_sources,
+                    pad_contributions,
+                    heatsink_model=heatsink_model,
+                    joule_loss_w=joule_loss_w,
+                )
+            elif (
+                settings.get("compute_self_rth", False)
+                and result.k_norm_info.get("compute_engine") != "legacy_fallback"
+            ):
+                self_rth_by_pad = compute_self_rth_by_pad_matrix_free(
+                    config,
+                    K_matrix,
+                    C,
+                    hA,
+                    N,
+                    pad_sources,
+                    pad_contributions,
+                    heatsink_model=solver_heatsink_model,
+                    joule_loss_w=joule_loss_w,
+                )
     finally:
         if K_matrix is not None and hasattr(K_matrix, "clear_caches"):
             K_matrix.clear_caches()
@@ -3011,6 +3253,32 @@ def run_headless_simulation(
                 "heatsink_mode": "heatsink",
                 "heatsink_inactive_reason": "No User.Eco1 thermal pad shapes found on board",
             })
+
+    pad_power_rows = []
+    for p_idx, p_item in enumerate(vctx["resolved_power_pads"]):
+        pname = p_item["name"]
+        if p_idx < len(pad_sources):
+            stype, sval = pad_sources[p_idx]
+            if stype == "const":
+                pad_power_rows.append((pname, sval))
+            else:
+                pad_power_rows.append((pname, f"PWL:{p_item['power']}"))
+        else:
+            pad_power_rows.append((pname, p_item["power"]))
+
+    heatsink_temp_c_for_rth = resolve_pad_rth_heatsink_temp_c(
+        result.k_norm_info, settings, H_map, amb
+    )
+    pad_rth_metrics = compute_pad_rth_metrics(
+        result.T,
+        pad_contributions,
+        pad_power_rows,
+        amb,
+        steady_state=steady_state,
+        heatsink_temp_c=heatsink_temp_c_for_rth,
+        joule_loss_w=joule_loss_w,
+        self_rth_by_pad=self_rth_by_pad,
+    )
 
     artifacts = {
         "run_dir": str(out_dir) if out_dir is not None else None,
@@ -3050,8 +3318,21 @@ def run_headless_simulation(
                     open_file=False, t_elapsed=sim_time, out_dir=out_dir_str,
                 )
 
+            current_density_map = getattr(electrical_result, "current_density_map", None) if electrical_result is not None else None
+            active_current_density_map = (
+                current_density_map
+                if (current_density_map is not None and np.any(current_density_map))
+                else None
+            )
+            q_joule_3d = (
+                np.asarray(q_joule, dtype=np.float64).reshape((layer_count, rows, cols))
+                if (q_joule is not None and np.any(q_joule))
+                else None
+            )
+
             if q_joule is not None and np.any(q_joule):
-                joule_map_path = save_joule_loss_map(
+                joule_map_path = call_with_supported_kwargs(
+                    save_joule_loss_map,
                     q_joule,
                     layer_count=layer_count,
                     rows=rows,
@@ -3062,13 +3343,15 @@ def run_headless_simulation(
                     res_mm=res,
                     electrical_summary=electrical_summary,
                     out_dir=out_dir_str,
+                    optional_kwargs={"copper_mask": copper_mask},
                 )
-            current_density_map = getattr(electrical_result, "current_density_map", None) if electrical_result is not None else None
-            if current_density_map is not None and np.any(current_density_map):
-                current_density_path = save_current_density_map(
-                    current_density_map,
+            if active_current_density_map is not None:
+                current_density_path = call_with_supported_kwargs(
+                    save_current_density_map,
+                    active_current_density_map,
                     layer_names=layer_names,
                     out_dir=out_dir_str,
+                    optional_kwargs={"copper_mask": copper_mask},
                 )
 
             def _derive_wrapper(b, cids, sinfo, st):
@@ -3099,7 +3382,20 @@ def run_headless_simulation(
             from .thermal_report import write_html_report
             from .visualization import build_interactive_heatmap_payload
 
-            interactive_heatmap = build_interactive_heatmap_payload(
+            current_density_map = getattr(electrical_result, "current_density_map", None) if electrical_result is not None else None
+            active_current_density_map = (
+                current_density_map
+                if (current_density_map is not None and np.any(current_density_map))
+                else None
+            )
+            q_joule_3d = (
+                np.asarray(q_joule, dtype=np.float64).reshape((layer_count, rows, cols))
+                if (q_joule is not None and np.any(q_joule))
+                else None
+            )
+
+            interactive_heatmap = call_with_supported_kwargs(
+                build_interactive_heatmap_payload,
                 result.T,
                 amb=amb,
                 layer_names=layer_names,
@@ -3107,10 +3403,11 @@ def run_headless_simulation(
                 x_min_mm=x_min,
                 y_min_mm=y_min,
                 show_all=bool(settings.get("show_all", True)),
+                optional_kwargs={
+                    "current_density_map": active_current_density_map,
+                    "joule_loss_map": q_joule_3d,
+                },
             )
-            pad_power_rows = []
-            for p_item in vctx["resolved_power_pads"]:
-                pad_power_rows.append((p_item["name"], p_item["power"]))
             snapshot_debug = {
                 "snapshots_enabled": settings.get("snapshots"),
                 "snap_count": settings.get("snap_count"),
@@ -3126,7 +3423,8 @@ def run_headless_simulation(
                 "factorization_s": result.total_factor_time,
                 "phase_metrics": json.dumps(result.phase_metrics),
             }
-            report_path = write_html_report(
+            report_path = call_with_supported_kwargs(
+                write_html_report,
                 settings=settings,
                 stack_info=stack_info,
                 stackup_derived=stackup_derived,
@@ -3142,6 +3440,7 @@ def run_headless_simulation(
                 electrical_summary=electrical_summary,
                 joule_map_path=joule_map_path,
                 current_density_path=current_density_path,
+                optional_kwargs={"pad_rth_metrics": pad_rth_metrics},
             )
             artifacts["report_html"] = report_path
 
@@ -3173,6 +3472,7 @@ def run_headless_simulation(
         elapsed_s=elapsed_s,
         warnings=warnings,
         board_info=board_info,
+        pad_rth=pad_rth_metrics,
     )
 
     if artifacts["summary_json"] is not None:

@@ -213,9 +213,64 @@
             "properties": {
               "max_via_current_a": {"type": "number"},
               "max_current_density_a_mm2": {"type": "number"},
-              "top_vias": {"type": "array", "items": {"type": "object", "additionalProperties": true}}
+              "p99_current_density_a_mm2": {"type": "number"},
+              "top_vias": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                    "current_a": {"type": "number"},
+                    "power_w": {"type": "number"},
+                    "current_density_a_mm2": {"type": "number"}
+                  }
+                }
+              },
+              "terminal_diagnostics": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                    "share_pct": {"type": ["number", "null"]}
+                  }
+                }
+              }
             }
           }
+        }
+      }
+    },
+    "pad_rth": {
+      "type": "array",
+      "description": "Per-pad effective and isolated thermal resistance (R_th in K/W for steady-state, Z_th(t) for transient) and thermal crosstalk metrics.",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "t_avg_c",
+          "t_max_c",
+          "delta_t_avg_c",
+          "delta_t_max_c",
+          "metric_kind",
+          "is_isolated"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "name": {"type": "string"},
+          "power_w": {"type": ["number", "null"]},
+          "power_label": {"type": "string"},
+          "t_avg_c": {"type": "number"},
+          "t_max_c": {"type": "number"},
+          "delta_t_avg_c": {"type": "number"},
+          "delta_t_max_c": {"type": "number"},
+          "rth_eff_k_w": {"type": ["number", "null"]},
+          "rth_peak_k_w": {"type": ["number", "null"]},
+          "rth_to_sink_k_w": {"type": ["number", "null"]},
+          "rth_self_k_w": {"type": ["number", "null"]},
+          "coupling_delta_t_c": {"type": ["number", "null"]},
+          "metric_kind": {"type": "string", "enum": ["R_th", "Z_th(t)"]},
+          "is_isolated": {"type": "boolean"}
         }
       }
     },

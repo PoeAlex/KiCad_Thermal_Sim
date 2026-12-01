@@ -3396,3 +3396,207 @@ class TestV050PluginFlowsCouplingAndBoardPads:
             [pad, u2, u3], settings_b, {}, ["U1-1", "U1-2", "U1-3"],
         )
         assert plugin.electrical_cache.key != key_a
+
+
+class TestV051PluginPadRthAndVizForwarding:
+    """Tests for v0.5.1 pad_rth_metrics, self_rth, electrical serialization, and viz forwarding."""
+
+    def test_electrical_net_summary_dict_preserves_v051_fields(self):
+        from ThermalSim.electrical_solver import (
+            ElectricalNetSummary,
+            ElectricalTerminalDiagnostics,
+            ElectricalViaDiagnostics,
+        )
+        from ThermalSim.thermal_plugin import _electrical_net_summary_dict
+
+        summary = ElectricalNetSummary(
+            net_key="net:1",
+            net_name="VIN",
+            terminal_count=2,
+            total_current_a=5.0,
+            total_abs_current_a=10.0,
+            total_loss_w=0.25,
+            max_node_power_w=0.1,
+            connected_component_count=1,
+            current_density_a_mm2=np.ones((2, 4, 4), dtype=np.float32),
+            max_current_density_a_mm2=50.0,
+            p99_current_density_a_mm2=31.2,
+            top_vias=[
+                ElectricalViaDiagnostics(
+                    net_name="VIN",
+                    x_mm=1.0,
+                    y_mm=2.0,
+                    drill_mm=0.3,
+                    layers="F.Cu-B.Cu",
+                    current_a=2.5,
+                    power_w=0.03,
+                    current_density_a_mm2=110.5,
+                )
+            ],
+            terminal_diagnostics=[
+                ElectricalTerminalDiagnostics(
+                    name="U1.1",
+                    net_name="VIN",
+                    current_a=5.0,
+                    layer="F.Cu",
+                    x_mm=1.0,
+                    y_mm=1.0,
+                    bbox_mm=(0.5, 0.5, 1.5, 1.5),
+                    cell_count=2,
+                    share_pct=55.5,
+                )
+            ],
+        )
+        data = _electrical_net_summary_dict(summary)
+        assert "current_density_a_mm2" not in data
+        assert data["net"] == "VIN"
+        assert data["p99_current_density_a_mm2"] == pytest.approx(31.2)
+        assert data["top_vias"][0]["current_density_a_mm2"] == pytest.approx(110.5)
+        assert data["terminal_diagnostics"][0]["share_pct"] == pytest.approx(55.5)
+
+    def test_plugin_run_computes_multi_pad_self_rth_and_forwards_viz_kwargs(
+        self, tmp_path, monkeypatch
+    ):
+        import ThermalSim.thermal_plugin as plugin_mod
+        from ThermalSim.electrical_solver import ElectricalNetSummary, ElectricalResult
+        from ThermalSim.workflow import GeometryCache
+
+        suite = TestCompactLowRamPluginWiring()
+        plugin, board, pad1, settings = suite._setup_plugin_env(
+            tmp_path, monkeypatch, with_eco1=False
+        )
+        plugin.geometry_cache = GeometryCache(cache_dir=str(tmp_path / "geom_cache"))
+
+        pad2 = MockPad(
+            position=VECTOR2I(8_000_000, 5_000_000),
+            layer=F_Cu,
+            bbox=EDA_RECT(7_500_000, 4_500_000, 1_000_000, 1_000_000),
+            net_code=1,
+            net_name="VIN",
+            number="2",
+        )
+        board.Footprints()[0].Pads().append(pad2)
+        d1 = plugin._pad_descriptor(board, "U1", pad1)
+        d2 = plugin._pad_descriptor(board, "U1", pad2)
+
+        settings["compute_engine"] = "legacy"
+        settings["steady_state"] = True
+        settings["power_pads"] = [{**d1, "power": "2.0"}, {**d2, "power": "1.5"}]
+        settings["current_enabled"] = True
+        settings["electro_thermal_coupling"] = False
+        settings["current_groups"] = [
+            {
+                "name": "VIN",
+                "mode": "per_pad",
+                "pads": [{**d1, "current_a": 2.0}, {**d2, "current_a": -2.0}],
+            }
+        ]
+
+        captured = {}
+
+        def fake_solve_electrical(b, terminals, config, **kwargs):
+            n = len(config.copper_ids) * config.rows * config.cols
+            q = np.zeros(n, dtype=np.float64)
+            q[0] = 0.1
+            j_map = np.zeros((len(config.copper_ids), config.rows, config.cols), dtype=np.float32)
+            j_map[0, 1, 1] = 12.0
+            return ElectricalResult(
+                q_joule=q,
+                net_summaries=[
+                    ElectricalNetSummary(
+                        net_key="net:1",
+                        net_name="VIN",
+                        terminal_count=2,
+                        total_current_a=2.0,
+                        total_abs_current_a=4.0,
+                        total_loss_w=0.1,
+                        max_node_power_w=0.1,
+                        connected_component_count=1,
+                        p99_current_density_a_mm2=12.0,
+                    )
+                ],
+                warnings=[],
+                errors=[],
+                current_density_map=j_map,
+            )
+
+        monkeypatch.setattr(plugin_mod, "solve_electrical_heating", fake_solve_electrical)
+        monkeypatch.setattr(
+            plugin_mod,
+            "save_joule_loss_map",
+            lambda *a, **k: captured.setdefault("joule_kw", k) and str(tmp_path / "j.png"),
+        )
+        monkeypatch.setattr(
+            plugin_mod,
+            "save_current_density_map",
+            lambda *a, **k: captured.setdefault("cd_kw", k) and str(tmp_path / "cd.png"),
+        )
+        monkeypatch.setattr(
+            plugin_mod,
+            "build_interactive_heatmap_payload",
+            lambda *a, **k: captured.setdefault("payload_kw", k) and {},
+        )
+        monkeypatch.setattr(
+            plugin_mod,
+            "write_html_report",
+            lambda *a, **k: captured.setdefault("report_kw", k) and str(tmp_path / "rep.html"),
+        )
+
+        plugin._run_simulation(
+            board,
+            [F_Cu, B_Cu],
+            ["F.Cu", "B.Cu"],
+            EDA_RECT(0, 0, 10_000_000, 10_000_000),
+            [pad1, pad2],
+            settings,
+            {},
+            ["U1-1", "U1-2"],
+        )
+
+        assert captured["joule_kw"]["copper_mask"] is not None
+        assert captured["cd_kw"]["copper_mask"] is not None
+        assert captured["payload_kw"]["current_density_map"] is not None
+        assert captured["payload_kw"]["joule_loss_map"] is not None
+        assert captured["payload_kw"]["joule_loss_map"].ndim == 3
+
+        rth_list = captured["report_kw"]["pad_rth_metrics"]
+        assert len(rth_list) == 2
+        assert all(row["metric_kind"] == "R_th" for row in rth_list)
+        assert all(row["rth_self_k_w"] is not None and row["rth_self_k_w"] > 0.0 for row in rth_list)
+        assert all(row["coupling_delta_t_c"] is not None for row in rth_list)
+
+        # Also verify call_with_supported_kwargs safely omits new optional args for legacy strict fakes
+        strict_called = {}
+
+        def strict_report(
+            settings,
+            stack_info,
+            stackup_derived,
+            pad_power,
+            layer_names,
+            preview_path,
+            heatmap_path,
+            k_norm_info,
+            out_dir,
+            snapshot_debug,
+            snapshot_files,
+            interactive_heatmap,
+            electrical_summary,
+            joule_map_path,
+            current_density_path,
+        ):
+            strict_called["ok"] = True
+            return str(tmp_path / "strict.html")
+
+        monkeypatch.setattr(plugin_mod, "write_html_report", strict_report)
+        plugin._run_simulation(
+            board,
+            [F_Cu, B_Cu],
+            ["F.Cu", "B.Cu"],
+            EDA_RECT(0, 0, 10_000_000, 10_000_000),
+            [pad1, pad2],
+            settings,
+            {},
+            ["U1-1", "U1-2"],
+        )
+        assert strict_called.get("ok") is True

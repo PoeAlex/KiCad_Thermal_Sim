@@ -227,3 +227,4 @@ native/bin/*.pdb
 benchmark_fast_engine_*.json
 dist_test_*/
 .codex-remote-attachments/
+tests/current_density.jpg

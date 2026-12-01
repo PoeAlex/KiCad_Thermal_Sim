@@ -208,6 +208,7 @@ class ElectricalTerminalDiagnostics:
     component_ids: List[int] = field(default_factory=list)
     mean_potential_v: Optional[float] = None
     bus_name: Optional[str] = None
+    share_pct: Optional[float] = None
 
 
 @dataclass
@@ -221,6 +222,7 @@ class ElectricalViaDiagnostics:
     layers: str
     current_a: float
     power_w: float
+    current_density_a_mm2: float = 0.0
 
 
 @dataclass
@@ -239,6 +241,7 @@ class _ViaRecord:
     min_l: int
     max_l: int
     g_per_gap: Tuple[float, ...]
+    a_cu_eff: float = 0.0
 
 
 @dataclass
@@ -288,6 +291,7 @@ class ElectricalNetSummary:
     max_via_current_a: float = 0.0
     current_density_a_mm2: Optional[np.ndarray] = None
     max_current_density_a_mm2: float = 0.0
+    p99_current_density_a_mm2: float = 0.0
 
 
 @dataclass
@@ -625,7 +629,7 @@ def _solve_one_net(
     node_ids[global_indices] = np.arange(node_count, dtype=np.int64)
     node_ids = node_ids.reshape(copper_mask.shape)
 
-    edge_i, edge_j, edge_g, via_edge_count = _build_net_edges(
+    edge_i, edge_j, edge_g, edge_axis, via_edge_count = _build_net_edges_detailed(
         copper_mask,
         via_mask,
         node_ids,
@@ -832,13 +836,22 @@ def _solve_one_net(
     q_full[global_indices] = q_nodes
     total_loss = float(np.sum(q_nodes))
 
-    # Current density map (A/mm^2) across in-plane X and Y edges
-    n_inplane = int(edge_i.size) - int(via_edge_count)
-    i_cell_sum = np.zeros(node_count, dtype=np.float64)
-    if n_inplane > 0:
-        i_inplane = np.abs(edge_current[:n_inplane])
-        np.add.at(i_cell_sum, edge_i[:n_inplane], 0.5 * i_inplane)
-        np.add.at(i_cell_sum, edge_j[:n_inplane], 0.5 * i_inplane)
+    # Euclidean current density (A/mm^2) from separate in-plane X and Y edge components
+    i_x_sum = np.zeros(node_count, dtype=np.float64)
+    i_y_sum = np.zeros(node_count, dtype=np.float64)
+    if edge_i.size:
+        abs_i = np.abs(edge_current)
+        x_mask = edge_axis == 0
+        if np.any(x_mask):
+            half_ix = 0.5 * abs_i[x_mask]
+            np.add.at(i_x_sum, edge_i[x_mask], half_ix)
+            np.add.at(i_x_sum, edge_j[x_mask], half_ix)
+        y_mask = edge_axis == 1
+        if np.any(y_mask):
+            half_iy = 0.5 * abs_i[y_mask]
+            np.add.at(i_y_sum, edge_i[y_mask], half_iy)
+            np.add.at(i_y_sum, edge_j[y_mask], half_iy)
+    i_mag = np.hypot(i_x_sum, i_y_sum)
 
     if width_scale is not None:
         ws_flat = np.maximum(width_scale.reshape(-1)[global_indices].astype(np.float64), 1e-6)
@@ -847,10 +860,14 @@ def _solve_one_net(
     layer_of_node = global_indices // rc
     t_cu_mm_of_node = np.asarray(config.t_cu, dtype=np.float64)[layer_of_node] * 1e3
     area_mm2 = np.maximum(float(config.res) * ws_flat * t_cu_mm_of_node, 1e-18)
-    j_nodes = (i_cell_sum / area_mm2).astype(np.float32)
+    j_nodes = (i_mag / area_mm2).astype(np.float32)
     current_density_a_mm2 = np.zeros(copper_mask.shape, dtype=np.float32)
     current_density_a_mm2.reshape(-1)[global_indices] = j_nodes
     max_current_density_a_mm2 = float(np.max(j_nodes)) if j_nodes.size else 0.0
+    j_nonzero = j_nodes[j_nodes > 0.0]
+    p99_current_density_a_mm2 = (
+        float(np.percentile(j_nonzero, 99.0)) if j_nonzero.size else 0.0
+    )
 
     merged_abs = float(
         sum(abs(float(t.current_a)) for t in merged_terms)
@@ -909,6 +926,7 @@ def _solve_one_net(
                 np.add.at(bus_node_out, edge_j[in_mask], -edge_current[in_mask])
 
         assigned_nodes: set = set()
+        bus_total_abs = abs(float(bus.total_current_a))
         for pad_obj, pad_label, unique_pad_nodes, p_comps in pad_recs:
             owned = np.array(
                 [int(n) for n in unique_pad_nodes if int(n) not in assigned_nodes],
@@ -916,6 +934,11 @@ def _solve_one_net(
             )
             assigned_nodes.update(int(n) for n in owned)
             actual_current_a = float(np.sum(bus_node_out[owned])) if owned.size else 0.0
+            share_pct = (
+                100.0 * abs(actual_current_a) / bus_total_abs
+                if bus_total_abs > 0.0
+                else None
+            )
             mean_potential = float(np.mean(potentials[unique_pad_nodes])) if unique_pad_nodes.size else None
             x_mm, y_mm = _pad_center_mm(pad_obj)
             terminal_diagnostics.append(ElectricalTerminalDiagnostics(
@@ -930,6 +953,7 @@ def _solve_one_net(
                 component_ids=[int(comp) for comp in p_comps],
                 mean_potential_v=mean_potential,
                 bus_name=str(bus.name),
+                share_pct=share_pct,
             ))
 
     # Via current & Joule power diagnostics
@@ -961,6 +985,7 @@ def _solve_one_net(
                 gap_currents.append(abs(i_gap))
                 total_via_power += p_gap
             via_current = max(gap_currents) if gap_currents else 0.0
+            via_j_a_mm2 = float(via_current) / max(float(vr.a_cu_eff) * 1e6, 1e-12)
             via_diagnostics.append(ElectricalViaDiagnostics(
                 net_name=str(net_name),
                 x_mm=float(vr.x_mm),
@@ -969,6 +994,7 @@ def _solve_one_net(
                 layers=str(vr.layers),
                 current_a=float(via_current),
                 power_w=float(total_via_power),
+                current_density_a_mm2=via_j_a_mm2,
             ))
         via_diagnostics.sort(key=lambda item: (-item.current_a, -item.power_w))
     top_vias = via_diagnostics[:15]
@@ -1036,6 +1062,7 @@ def _solve_one_net(
         max_via_current_a=max_via_current_a,
         current_density_a_mm2=current_density_a_mm2,
         max_current_density_a_mm2=max_current_density_a_mm2,
+        p99_current_density_a_mm2=p99_current_density_a_mm2,
     )
     if comp_count > 1:
         warnings.append(
@@ -1316,6 +1343,7 @@ def _build_relevant_net_bundle(
                         min_l=int(min_l),
                         max_l=int(max_l),
                         g_per_gap=tuple(g_per_gap),
+                        a_cu_eff=float(a_cu_eff),
                     ))
         return added_cells
 
@@ -1729,7 +1757,7 @@ def _build_relevant_net_bundle(
     )
 
 
-def _build_net_edges(
+def _build_net_edges_detailed(
     mask: np.ndarray,
     via_mask: Optional[np.ndarray],
     node_ids: np.ndarray,
@@ -1737,11 +1765,12 @@ def _build_net_edges(
     via_g_map: Optional[np.ndarray] = None,
     width_scale: Optional[np.ndarray] = None,
     sigma_grid: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """Build graph edges and conductances for one net mask."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Build graph edges, conductances, and axis tags (0=X, 1=Y, 2=Z/via) for one net."""
     edge_i = []
     edge_j = []
     edge_g = []
+    edge_axis = []
     via_edge_count = 0
     dx = config.res * 1e-3
     dy = dx
@@ -1775,6 +1804,7 @@ def _build_net_edges(
                 gj = g_cell[:, 1:][both]
                 gx_arr = (2.0 * gi * gj / np.maximum(gi + gj, 1e-30)) * (dy / dx)
                 edge_g.append(gx_arr)
+            edge_axis.append(np.zeros(i_idx.shape, dtype=np.int8))
 
         both = mask[layer_idx, :-1, :] & mask[layer_idx, 1:, :]
         if np.any(both):
@@ -1790,6 +1820,7 @@ def _build_net_edges(
                 gj = g_cell[1:, :][both]
                 gy_arr = (2.0 * gi * gj / np.maximum(gi + gj, 1e-30)) * (dx / dy)
                 edge_g.append(gy_arr)
+            edge_axis.append(np.ones(i_idx.shape, dtype=np.int8))
 
     if mask.shape[0] > 1:
         if via_g_map is not None:
@@ -1808,6 +1839,7 @@ def _build_net_edges(
                         s_gap = (2.0 * s_0 * s_1) / np.maximum(s_0 + s_1, 1e-30)
                         g_vals = g_vals * (s_gap / sigma_ref)
                     edge_g.append(g_vals)
+                    edge_axis.append(np.full(i_idx.shape, 2, dtype=np.int8))
                     via_edge_count += int(i_idx.size)
         elif via_mask is not None and np.any(via_mask):
             gz = 1.0 / max(float(config.via_resistance_ohm), 1e-12)
@@ -1826,6 +1858,7 @@ def _build_net_edges(
                     else:
                         g_vals = np.full(i_idx.shape, gz, dtype=np.float64)
                     edge_g.append(g_vals)
+                    edge_axis.append(np.full(i_idx.shape, 2, dtype=np.int8))
                     via_edge_count += int(i_idx.size)
 
     if not edge_i:
@@ -1833,14 +1866,38 @@ def _build_net_edges(
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int8),
             0,
         )
     return (
         np.concatenate(edge_i).astype(np.int64, copy=False),
         np.concatenate(edge_j).astype(np.int64, copy=False),
         np.concatenate(edge_g).astype(np.float64, copy=False),
+        np.concatenate(edge_axis).astype(np.int8, copy=False),
         via_edge_count,
     )
+
+
+def _build_net_edges(
+    mask: np.ndarray,
+    via_mask: Optional[np.ndarray],
+    node_ids: np.ndarray,
+    config: ElectricalConfig,
+    via_g_map: Optional[np.ndarray] = None,
+    width_scale: Optional[np.ndarray] = None,
+    sigma_grid: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Build graph edges and conductances for one net mask."""
+    edge_i, edge_j, edge_g, _, via_edge_count = _build_net_edges_detailed(
+        mask,
+        via_mask,
+        node_ids,
+        config,
+        via_g_map=via_g_map,
+        width_scale=width_scale,
+        sigma_grid=sigma_grid,
+    )
+    return edge_i, edge_j, edge_g, via_edge_count
 
 
 def _pad_node_indices(pad: Any, node_ids: np.ndarray, config: ElectricalConfig) -> np.ndarray:

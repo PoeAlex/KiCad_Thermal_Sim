@@ -1444,3 +1444,292 @@ def test_top_vias_current_and_current_density_map():
     expected_j = current_a / (1.0 * 0.035)  # 5.0 A / (1.0 mm * 0.035 mm) = 142.857 A/mm^2
     assert summary.max_current_density_a_mm2 == pytest.approx(expected_j, rel=1e-3)
     assert float(np.max(result.current_density_map)) == pytest.approx(expected_j, rel=1e-3)
+
+
+def test_euclidean_current_density_for_straight_and_diagonal_flow():
+    """Euclidean hypot(Ix, Iy) gives exact I/(w*t) for straight and 45-degree diagonal flows without +41% L1 bias."""
+    # Straight Y track (1 cell wide) -> exact I / (w * t)
+    pad_top = _pad(1.5, 1.5, "1")
+    pad_bot = _pad(1.5, 8.5, "2")
+    track_y = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(1_000_000, 1_500_000, 1_000_000, 7_000_000),
+        start=VECTOR2I(1_500_000, 1_500_000),
+        end=VECTOR2I(1_500_000, 8_500_000),
+        width=1_000_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    board_y = MockBoard(
+        footprints=[MockFootprint(pads=[pad_top, pad_bot])],
+        tracks=[track_y],
+    )
+    res_y = solve_electrical_heating(
+        board_y,
+        [
+            CurrentTerminal(pad_top, "J1.1", "PWR", 1, 4.0),
+            CurrentTerminal(pad_bot, "J2.1", "PWR", 1, -4.0),
+        ],
+        _config(rows=10, cols=4, res=1.0),
+    )
+    assert res_y.valid, res_y.errors
+    expected_jy = 4.0 / (1.0 * 0.035)
+    assert res_y.net_summaries[0].max_current_density_a_mm2 == pytest.approx(expected_jy, rel=1e-3)
+    assert 0.0 < res_y.net_summaries[0].p99_current_density_a_mm2 <= res_y.net_summaries[0].max_current_density_a_mm2
+
+    # Wide 45-degree diagonal track (4.0 mm wide on 0.25 mm grid) -> midpoint density ~ I / (w * t)
+    res_mm = 0.25
+    width_mm = 4.0
+    pad_d1 = _rect_pad(2.0, 2.0, 0.5, 0.5, "1")
+    pad_d2 = _rect_pad(10.0, 10.0, 0.5, 0.5, "2")
+    diag_track = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(0, 0, 12_000_000, 12_000_000),
+        start=VECTOR2I(2_000_000, 2_000_000),
+        end=VECTOR2I(10_000_000, 10_000_000),
+        width=int(round(width_mm * 1e6)),
+        net_code=1,
+        net_name="PWR",
+    )
+    board_d = MockBoard(
+        footprints=[MockFootprint(pads=[pad_d1, pad_d2])],
+        tracks=[diag_track],
+    )
+    cfg_d = ElectricalConfig(
+        copper_ids=[F_Cu],
+        rows=48,
+        cols=48,
+        x_min=0.0,
+        y_min=0.0,
+        res=res_mm,
+        t_cu=np.array([35e-6], dtype=np.float64),
+    )
+    current_a = 7.0
+    res_d = solve_electrical_heating(
+        board_d,
+        [
+            CurrentTerminal(pad_d1, "D1", "PWR", 1, current_a),
+            CurrentTerminal(pad_d2, "D2", "PWR", 1, -current_a),
+        ],
+        cfg_d,
+    )
+    assert res_d.valid, res_d.errors
+    summary_d = res_d.net_summaries[0]
+    assert 0.0 < summary_d.p99_current_density_a_mm2 <= summary_d.max_current_density_a_mm2
+
+    # Sample the interior midpoint of the 45-degree diagonal trace (6.0 mm, 6.0 mm)
+    j_map = res_d.current_density_map[0]
+    mid_idx = int(6.0 / res_mm)
+    j_mid = float(j_map[mid_idx, mid_idx])
+    expected_j_diag = current_a / (width_mm * 0.035)  # 50.0 A/mm^2
+    # Must match I/(w*t) cleanly and avoid the +41.4% (70.7 A/mm^2) L1 inflation
+    assert j_mid == pytest.approx(expected_j_diag, rel=0.10)
+    assert j_mid < expected_j_diag * 1.15
+
+
+def test_via_barrel_current_density_plated_vs_copper_filled():
+    """ElectricalViaDiagnostics.current_density_a_mm2 matches I_via / A_barrel_mm2 for plated and copper-filled vias."""
+    from ThermalSim.geometry_mapper import compute_via_copper_area_m2
+
+    drill_mm = 0.3
+    outer_mm = 0.6
+    current_a = 3.0
+
+    densities = {}
+    for via_fill in ("plated", "copper"):
+        pad_top = _pad(1.5, 1.5, "1", layer=F_Cu)
+        pad_bot = _pad(8.5, 1.5, "2", layer=B_Cu)
+        t_top = MockTrack(
+            layer=F_Cu,
+            bbox=EDA_RECT(1_500_000, 1_000_000, 3_500_000, 1_000_000),
+            start=VECTOR2I(1_500_000, 1_500_000),
+            end=VECTOR2I(5_000_000, 1_500_000),
+            width=1_000_000,
+            net_code=1,
+            net_name="PWR",
+        )
+        via = _ElectricalVia(5.0, 1.5, outer_mm, drill_mm, [F_Cu, B_Cu])
+        t_bot = MockTrack(
+            layer=B_Cu,
+            bbox=EDA_RECT(5_000_000, 1_000_000, 3_500_000, 1_000_000),
+            start=VECTOR2I(5_000_000, 1_500_000),
+            end=VECTOR2I(8_500_000, 1_500_000),
+            width=1_000_000,
+            net_code=1,
+            net_name="PWR",
+        )
+        board = MockBoard(
+            footprints=[MockFootprint(pads=[pad_top, pad_bot])],
+            tracks=[t_top, via, t_bot],
+            layer_names={F_Cu: "F.Cu", B_Cu: "B.Cu"},
+        )
+        cfg = ElectricalConfig(
+            copper_ids=[F_Cu, B_Cu],
+            rows=4,
+            cols=10,
+            x_min=0.0,
+            y_min=0.0,
+            res=1.0,
+            t_cu=np.array([35e-6, 35e-6], dtype=np.float64),
+            gap_m=[1.6e-3],
+            via_plating_um=25.0,
+            via_fill=via_fill,
+        )
+        res = solve_electrical_heating(
+            board,
+            [
+                CurrentTerminal(pad_top, "J1.1", "PWR", 1, current_a),
+                CurrentTerminal(pad_bot, "J2.1", "PWR", 1, -current_a),
+            ],
+            cfg,
+        )
+        assert res.valid, res.errors
+        v_diag = res.net_summaries[0].top_vias[0]
+        a_cu_mm2 = compute_via_copper_area_m2(drill_mm * 1e-3, plating_um=25.0, via_fill=via_fill) * 1e6
+        expected_j = v_diag.current_a / a_cu_mm2
+        assert v_diag.current_density_a_mm2 == pytest.approx(expected_j, rel=1e-6)
+        densities[via_fill] = v_diag.current_density_a_mm2
+
+    assert densities["plated"] > densities["copper"] > 0.0
+
+
+def test_equipotential_bus_share_pct_sums_to_100():
+    """ElectricalTerminalDiagnostics.share_pct sums to 100.0% across an EquipotentialBus."""
+    pad_src = _rect_pad(1.25, 4.25, 0.5, 5.0, "1")
+    pad_a = _rect_pad(5.25, 2.25, 0.5, 0.5, "1")
+    pad_b = _rect_pad(9.25, 6.25, 0.5, 0.5, "1")
+    ta = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(1_250_000, 1_750_000, 4_000_000, 1_000_000),
+        start=VECTOR2I(1_250_000, 2_250_000),
+        end=VECTOR2I(5_250_000, 2_250_000),
+        width=1_000_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    tb = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(1_250_000, 5_750_000, 8_000_000, 1_000_000),
+        start=VECTOR2I(1_250_000, 6_250_000),
+        end=VECTOR2I(9_250_000, 6_250_000),
+        width=1_000_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    board = MockBoard(
+        footprints=[MockFootprint(pads=[pad_src, pad_a, pad_b])],
+        tracks=[ta, tb],
+    )
+    cfg = _config(rows=18, cols=22, res=0.5)
+    bus = EquipotentialBus(
+        name="Loads",
+        net_name="PWR",
+        net_code=1,
+        pads=[(pad_a, "U1.1"), (pad_b, "U2.1")],
+        total_current_a=-10.0,
+    )
+    result = solve_electrical_heating(
+        board,
+        [CurrentTerminal(pad_src, "J1.1", "PWR", 1, 10.0)],
+        cfg,
+        equipotential_buses=[bus],
+    )
+    assert result.valid, result.errors
+    diags = result.net_summaries[0].terminal_diagnostics
+    src_diag = next(d for d in diags if d.name == "J1.1")
+    assert src_diag.share_pct is None
+
+    bus_diags = [d for d in diags if d.bus_name == "Loads"]
+    assert len(bus_diags) == 2
+    for d in bus_diags:
+        assert d.share_pct is not None
+        assert d.share_pct == pytest.approx(100.0 * abs(d.current_a) / 10.0, rel=1e-9)
+    assert sum(d.share_pct for d in bus_diags) == pytest.approx(100.0, abs=1e-6)
+
+
+def test_compute_pad_rth_metrics_isolated_multipath_heatsink_transient_and_pwl():
+    """compute_pad_rth_metrics handles isolated R_th, multi-pad coupling, heatsink, transient Z_th(t), and PWL."""
+    from ThermalSim.simulation_core import SparsePadContribution, compute_pad_rth_metrics
+
+    # 1. Single isolated pad -> rth_self_k_w == rth_eff_k_w, coupling == 0.0
+    T = np.array([25.0, 65.0, 75.0, 25.0], dtype=np.float64)
+    c1 = SparsePadContribution(
+        indices=np.array([1, 2], dtype=np.int64),
+        weights=np.array([0.5, 0.5], dtype=np.float64),
+    )
+    single = compute_pad_rth_metrics(
+        T,
+        [c1],
+        [("U1.1", 2.0)],
+        25.0,
+        steady_state=True,
+        heatsink_temp_c=35.0,
+    )
+    assert len(single) == 1
+    row = single[0]
+    assert row["name"] == "U1.1"
+    assert row["power_w"] == pytest.approx(2.0)
+    assert row["t_avg_c"] == pytest.approx(70.0)
+    assert row["t_max_c"] == pytest.approx(75.0)
+    assert row["delta_t_avg_c"] == pytest.approx(45.0)
+    assert row["delta_t_max_c"] == pytest.approx(50.0)
+    assert row["rth_eff_k_w"] == pytest.approx(22.5)
+    assert row["rth_peak_k_w"] == pytest.approx(25.0)
+    assert row["rth_to_sink_k_w"] == pytest.approx((70.0 - 35.0) / 2.0)
+    assert row["rth_self_k_w"] == pytest.approx(22.5)
+    assert row["coupling_delta_t_c"] == pytest.approx(0.0)
+    assert row["metric_kind"] == "R_th"
+    assert row["is_isolated"] is True
+
+    # 2. Multi-pad with explicit self_rth_by_pad -> exact coupling_delta_t_c
+    c2 = SparsePadContribution(
+        indices=np.array([3], dtype=np.float64).astype(np.int64),
+        weights=np.array([1.0], dtype=np.float64),
+    )
+    T_multi = np.array([25.0, 80.0, 80.0, 55.0], dtype=np.float64)
+    multi = compute_pad_rth_metrics(
+        T_multi,
+        [c1, c2],
+        [("U1.1", 2.0), ("U2.1", 1.0)],
+        25.0,
+        steady_state=False,
+        self_rth_by_pad={0: 20.0, 1: 18.0},
+    )
+    assert len(multi) == 2
+    assert multi[0]["metric_kind"] == "Z_th(t)"
+    assert multi[0]["is_isolated"] is False
+    assert multi[0]["rth_eff_k_w"] == pytest.approx(27.5)
+    assert multi[0]["rth_self_k_w"] == pytest.approx(20.0)
+    assert multi[0]["coupling_delta_t_c"] == pytest.approx(55.0 - 20.0 * 2.0)
+    assert multi[1]["rth_eff_k_w"] == pytest.approx(30.0)
+    assert multi[1]["rth_self_k_w"] == pytest.approx(18.0)
+    assert multi[1]["coupling_delta_t_c"] == pytest.approx(30.0 - 18.0 * 1.0)
+
+    # 3. PWL and 0 W pads safely return None for R_th fields and prevent is_isolated when mixed
+    pwl_res = compute_pad_rth_metrics(
+        T_multi,
+        [c1, c2],
+        [("U1.1", 2.0), ("U2.1", "PWL:pulse.csv")],
+        25.0,
+        steady_state=False,
+    )
+    assert pwl_res[0]["is_isolated"] is False
+    assert pwl_res[0]["rth_self_k_w"] is None
+    assert pwl_res[1]["power_w"] is None
+    assert pwl_res[1]["power_label"] == "PWL:pulse.csv"
+    assert pwl_res[1]["rth_eff_k_w"] is None
+    assert pwl_res[1]["rth_peak_k_w"] is None
+    assert pwl_res[1]["rth_to_sink_k_w"] is None
+    assert pwl_res[1]["rth_self_k_w"] is None
+    assert pwl_res[1]["coupling_delta_t_c"] is None
+
+    zero_res = compute_pad_rth_metrics(
+        T,
+        [c1],
+        [("U1.1", 0.0)],
+        25.0,
+        steady_state=True,
+    )
+    assert zero_res[0]["rth_eff_k_w"] is None
+    assert zero_res[0]["rth_self_k_w"] is None
+    assert zero_res[0]["coupling_delta_t_c"] is None

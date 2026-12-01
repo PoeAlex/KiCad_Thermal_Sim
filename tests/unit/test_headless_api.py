@@ -128,7 +128,7 @@ class TestHeadlessIsolationAndJson:
 
     def test_constants(self):
         assert headless_api.SCHEMA_VERSION == "1.0"
-        assert headless_api.PLUGIN_VERSION == "0.5.0"
+        assert headless_api.PLUGIN_VERSION == "0.5.1"
 
     def test_no_wx_or_gui_imports_in_ast(self):
         for mod in (headless_api, simulation_core):
@@ -1517,3 +1517,297 @@ class TestV050CurrentFlowsAndElectroThermal:
         assert res_off["status"] == "ok"
         assert len(solve_calls) == 1
         assert res_off["electrical"]["electro_thermal_passes"] == 1
+
+
+class TestV051PadRthAndElectricalSerialization:
+    """Tests for v0.5.1 pad_rth metrics, self_rth solves, P99/via/share_pct serialization, and schemas."""
+
+    def test_pad_rth_single_multi_heatsink_matrix_free_and_transient(
+        self, sample_2layer_board_file, tmp_path
+    ):
+        import jsonschema
+
+        board = _make_board(sample_2layer_board_file, with_eco1=True)
+        schema_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "schema",
+        )
+        with open(os.path.join(schema_dir, "job.schema.json"), "r", encoding="utf-8") as fh:
+            job_schema = json.load(fh)
+        with open(os.path.join(schema_dir, "summary.schema.json"), "r", encoding="utf-8") as fh:
+            summary_schema = json.load(fh)
+
+        # 1. Single-pad steady-state: rth_self_k_w == rth_eff_k_w at zero extra cost
+        res_single = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 2.0},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+            },
+            out_dir=tmp_path / "single",
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res_single["status"] == "ok"
+        assert len(res_single["pad_rth"]) == 1
+        p0 = res_single["pad_rth"][0]
+        u1_name = p0["name"]
+        assert p0["metric_kind"] == "R_th"
+        assert p0["is_isolated"] is True
+        assert p0["rth_self_k_w"] == pytest.approx(p0["rth_eff_k_w"])
+        assert p0["coupling_delta_t_c"] == pytest.approx(0.0)
+        jsonschema.validate(res_single, summary_schema)
+
+        # 2. Multi-pad steady-state legacy: exact isolated self_rth matches single-pad run
+        res_multi = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 2.0, "C1.1": 1.5},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+            },
+            out_dir=tmp_path / "multi",
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res_multi["status"] == "ok"
+        assert len(res_multi["pad_rth"]) == 2
+        by_name = {item["name"]: item for item in res_multi["pad_rth"]}
+        u1_row = by_name[u1_name]
+        assert u1_row["is_isolated"] is False
+        assert u1_row["rth_self_k_w"] == pytest.approx(p0["rth_self_k_w"], rel=1e-6)
+        assert u1_row["rth_eff_k_w"] > u1_row["rth_self_k_w"]
+        assert u1_row["coupling_delta_t_c"] > 0.0
+        jsonschema.validate(res_multi, summary_schema)
+
+        # 3. Multi-pad steady-state with dynamic heatsink: rth_to_sink_k_w + exact Sherman-Morrison rth_self_k_w
+        res_hs_single = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 2.0},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "use_heatsink": True,
+                "pad_sink_mode": "heatsink",
+                "heatsink_rth_kw": 4.0,
+            },
+            generate_plots=False,
+            generate_html=False,
+        )
+        res_hs_multi = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 2.0, "C1.1": 1.5},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "use_heatsink": True,
+                "pad_sink_mode": "heatsink",
+                "heatsink_rth_kw": 4.0,
+            },
+            generate_plots=False,
+            generate_html=False,
+        )
+        hs_single_row = res_hs_single["pad_rth"][0]
+        hs_multi_u1 = {i["name"]: i for i in res_hs_multi["pad_rth"]}[u1_name]
+        assert hs_multi_u1["rth_to_sink_k_w"] is not None
+        assert hs_multi_u1["rth_self_k_w"] == pytest.approx(hs_single_row["rth_self_k_w"], rel=1e-6)
+
+        # 4. Matrix-free steady-state: compute_self_rth=False omits rth_self_k_w, True computes it
+        cfg_mf_off = {
+            "power_pads": {"U1.EP": 2.0, "C1.1": 1.5},
+            "res": 2.0,
+            "amb": 25.0,
+            "steady_state": True,
+            "compute_engine": "fast_native",
+            "compute_self_rth": False,
+        }
+        jsonschema.validate(cfg_mf_off, job_schema)
+        res_mf_off = headless_api.run_headless_simulation(
+            board, cfg_mf_off, generate_plots=False, generate_html=False
+        )
+        assert all(row["rth_self_k_w"] is None for row in res_mf_off["pad_rth"])
+
+        cfg_mf_on = {**cfg_mf_off, "compute_self_rth": True}
+        jsonschema.validate(cfg_mf_on, job_schema)
+        res_mf_on = headless_api.run_headless_simulation(
+            board, cfg_mf_on, generate_plots=False, generate_html=False
+        )
+        mf_u1 = {i["name"]: i for i in res_mf_on["pad_rth"]}[u1_name]
+        assert mf_u1["rth_self_k_w"] == pytest.approx(p0["rth_self_k_w"], rel=1e-3)
+
+        # 5. Transient run reports Z_th(t)
+        res_tr = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 2.0},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": False,
+                "time": 1.0,
+                "compute_engine": "legacy",
+            },
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res_tr["pad_rth"][0]["metric_kind"] == "Z_th(t)"
+        jsonschema.validate(res_tr, summary_schema)
+
+    def test_electrical_p99_via_density_share_pct_and_viz_forwarding(
+        self, sample_2layer_board_file, tmp_path, monkeypatch
+    ):
+        import jsonschema
+        from ThermalSim.electrical_solver import (
+            ElectricalNetSummary,
+            ElectricalResult,
+            ElectricalTerminalDiagnostics,
+            ElectricalViaDiagnostics,
+        )
+        from ThermalSim import visualization, thermal_report
+
+        board = _make_board(sample_2layer_board_file, with_eco1=False)
+        captured = {}
+
+        def fake_solve_electrical(b, terminals, config, **kwargs):
+            n = len(config.copper_ids) * config.rows * config.cols
+            q = np.zeros(n, dtype=np.float64)
+            q[0] = 0.5
+            j_map = np.zeros((len(config.copper_ids), config.rows, config.cols), dtype=np.float32)
+            j_map[0, 1, 1] = 25.0
+            return ElectricalResult(
+                q_joule=q,
+                net_summaries=[
+                    ElectricalNetSummary(
+                        net_key="net:1",
+                        net_name="VIN",
+                        terminal_count=2,
+                        total_current_a=5.0,
+                        total_abs_current_a=10.0,
+                        total_loss_w=0.5,
+                        max_node_power_w=0.5,
+                        connected_component_count=1,
+                        source_current_a=5.0,
+                        sink_current_a=5.0,
+                        current_balance_a=0.0,
+                        effective_resistance_ohm=0.02,
+                        equivalent_voltage_drop_v=0.1,
+                        copper_cell_count=12,
+                        edge_count=14,
+                        via_edge_count=1,
+                        terminal_diagnostics=[
+                            ElectricalTerminalDiagnostics(
+                                name="U1.1",
+                                net_name="VIN",
+                                current_a=5.0,
+                                layer="F.Cu",
+                                x_mm=10.0,
+                                y_mm=10.0,
+                                bbox_mm=(9.0, 9.0, 11.0, 11.0),
+                                cell_count=2,
+                                share_pct=100.0,
+                            ),
+                            ElectricalTerminalDiagnostics(
+                                name="C1.1",
+                                net_name="VIN",
+                                current_a=-5.0,
+                                layer="F.Cu",
+                                x_mm=35.0,
+                                y_mm=35.0,
+                                bbox_mm=(34.5, 34.5, 35.5, 35.5),
+                                cell_count=1,
+                                share_pct=62.5,
+                            ),
+                        ],
+                        top_vias=[
+                            ElectricalViaDiagnostics(
+                                net_name="VIN",
+                                x_mm=20.0,
+                                y_mm=10.0,
+                                drill_mm=0.3,
+                                layers="F.Cu-B.Cu",
+                                current_a=3.2,
+                                power_w=0.04,
+                                current_density_a_mm2=135.8,
+                            )
+                        ],
+                        max_via_current_a=3.2,
+                        max_current_density_a_mm2=42.0,
+                        p99_current_density_a_mm2=24.5,
+                    )
+                ],
+                warnings=[],
+                errors=[],
+                current_density_map=j_map,
+            )
+
+        orig_save_j = visualization.save_current_density_map
+        orig_save_q = visualization.save_joule_loss_map
+        orig_payload = visualization.build_interactive_heatmap_payload
+        orig_report = thermal_report.write_html_report
+
+        def spy_save_j(*args, **kwargs):
+            captured["j_copper_mask"] = kwargs.get("copper_mask")
+            return orig_save_j(*args, **kwargs)
+
+        def spy_save_q(*args, **kwargs):
+            captured["q_copper_mask"] = kwargs.get("copper_mask")
+            return orig_save_q(*args, **kwargs)
+
+        def spy_payload(*args, **kwargs):
+            captured["payload_cd"] = kwargs.get("current_density_map")
+            captured["payload_q"] = kwargs.get("joule_loss_map")
+            return orig_payload(*args, **kwargs)
+
+        def spy_report(*args, **kwargs):
+            captured["report_pad_rth"] = kwargs.get("pad_rth_metrics")
+            return orig_report(*args, **kwargs)
+
+        monkeypatch.setattr(headless_api, "solve_electrical_heating", fake_solve_electrical)
+        monkeypatch.setattr(visualization, "save_current_density_map", spy_save_j)
+        monkeypatch.setattr(visualization, "save_joule_loss_map", spy_save_q)
+        monkeypatch.setattr(visualization, "build_interactive_heatmap_payload", spy_payload)
+        monkeypatch.setattr(thermal_report, "write_html_report", spy_report)
+
+        res = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 1.0},
+                "res": 2.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "current_enabled": True,
+                "electro_thermal_coupling": False,
+                "current_flows": [{"from": ["U1.1"], "to": {"C1.1": 5.0}}],
+            },
+            out_dir=tmp_path / "run_el",
+            generate_plots=True,
+            generate_html=True,
+        )
+        assert res["status"] == "ok"
+        net0 = res["electrical"]["nets"][0]
+        assert net0["p99_current_density_a_mm2"] == pytest.approx(24.5)
+        assert net0["top_vias"][0]["current_density_a_mm2"] == pytest.approx(135.8)
+        assert net0["terminal_diagnostics"][1]["share_pct"] == pytest.approx(62.5)
+        assert "current_density_a_mm2" not in net0
+
+        assert captured["j_copper_mask"] is not None
+        assert captured["q_copper_mask"] is not None
+        assert captured["payload_cd"] is not None
+        assert captured["payload_q"] is not None and captured["payload_q"].ndim == 3
+        assert len(captured["report_pad_rth"]) == 1
+
+        schema_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "schema",
+        )
+        with open(os.path.join(schema_dir, "summary.schema.json"), "r", encoding="utf-8") as fh:
+            summary_schema = json.load(fh)
+        jsonschema.validate(res, summary_schema)

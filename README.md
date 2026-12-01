@@ -28,7 +28,8 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - Optional **Thermal Pad (`User.Eco1`)** geometry with **Fixed temperature** (exact energy balance against `pad_sink_temp_c`) or **Dynamic heatsink (0D)** ($R_{\text{th}}$, mass/material presets, live $C_{\text{hs}}$ & $\tau$, plus **Heatsink Temp** and **Heat Removal Split** in reports).
 - **Calibrated RAM & runtime estimates** across Compact Native C++ and Legacy solver modes (~80–125 MB per 1M nodes; 25M+ nodes in ~2 GB RAM).
 - **Fast scanline zone polygon rasterization** and **continuous cancellable progress** (with elapsed time and English phase ETA) across both **Preview** and **Run**.
-- Current-path diagnostics: copper loss, effective resistance, equivalent voltage drop, terminal current sharing & potentials (`mV`), **Top Vias by Current**, **Joule loss map**, and **Current density map (`A/mm²`)**.
+- Current-path diagnostics: Euclidean ($\sqrt{I_x^2 + I_y^2}$) copper current density (`A/mm²`) with `P99` & peak metrics, effective resistance, equivalent voltage drop, terminal current sharing (`Share %`) & potentials (`mV`), **Top Vias by Current** (with barrel `A/mm²` overload diagnostics), **Joule loss map**, and **Current density map (`A/mm²`)**.
+- Per-pad **Thermal Resistance (`R_th` / `Z_th(t)`)** reporting in both HTML reports and `summary.json` (`R_th,eff`, `R_th,peak`, `R_th,pad->sink`, and exact isolated `R_th,self` + `Coupling ΔT` thermal crosstalk).
 - Persistent compressed `.npz` disk geometry cache and hotspot-preserving downsampled HTML interactive heatmaps for million-node grids.
 - **Headless CLI & AI Agent JSON API** (`inspect`, `validate`, `run`, `sweep`, `compare`, `summary.json`, `schema/*.json`).
 
@@ -266,11 +267,11 @@ Each run creates a timestamped result folder, for example `Thermalsim_20260426_1
 
 Typical files:
 
-- `thermal_report.html` - main report with summary cards (including **Heatsink Temp** & **Heat Removal Split**), settings, stackup, diagnostics, images, and an interactive ROI heatmap. For million-node grids, the embedded interactive heatmap payload is automatically downsampled using hotspot-preserving pooling so peak temperatures stay accurate while the HTML stays fast and lightweight.
+- `thermal_report.html` - main report with summary cards (including **Heatsink Temp** & **Heat Removal Split**), per-pad **`R_th` / `Z_th(t)`** thermal resistance table, settings, stackup, diagnostics, images, and an interactive ROI viewer switching cleanly between **Temperature (°C)**, **Current Density (A/mm²)**, and **Joule Loss (mW/mm²)**.
 - `thermal_preview.png` - mapped geometry preview.
 - `thermal_stackup.png` or `thermal_final.png` - final temperature heatmap.
-- `joule_loss_map.png` - current-induced copper loss map when current heating is active.
-- `current_density.png` - per-layer DC current density map (`A/mm²`) with peak-preserving pooling when current heating is active.
+- `joule_loss_map.png` - masked, auto-cropped, P99-scaled current-induced copper loss map (with copper underlay) when current heating is active.
+- `current_density.png` - masked, auto-cropped, P99-scaled per-layer Euclidean DC current density map (`A/mm²`, with copper underlay and both `P99` and `Peak` labels) when current heating is active.
 - `snap_*.png` - optional time-series snapshots (transient mode).
 - `summary.json` - semantic machine-readable summary (written by `headless_api` / CLI).
 
@@ -285,12 +286,12 @@ When current heating is enabled, the HTML report includes **Current Path Diagnos
 - **V_eq** - equivalent voltage drop, computed from `P / I_source`.
 - **Source/Sink Current** - source and sink totals per active net.
 - **Path Current** - useful current value for the path, not the doubled absolute terminal sum.
-- **Max Current Density** & **Peak Via Current** - peak `A/mm²` and highest loaded via current across active nets.
-- **Net Path Metrics** - terminals, balance, loss, resistance, voltage drop, cell count, edge count, via edges, and copper islands.
-- **Terminal Current Sharing & Voltage** - pad name, net, bus/role, actual solved current (`A`), potential (`mV`), matched grid cells, and island IDs.
-- **Top Vias by Current** - top 15 vias sorted by current (`A`) with coordinates, drill, spanned layers, and Joule power (`mW`).
-- **Mapped KiCad Primitives** - pads, tracks, vias/PTHs, zones, track length, and width summary.
-- **Joule Loss Map** & **Current Density Map** - per-layer static maps of current-induced copper loss (`W/cell`) and current density (`A/mm²`).
+- **P99 & Max Current Density** & **Peak Via Current** - Euclidean `P99` and peak `A/mm²` plus highest loaded via current across active nets.
+- **Net Path Metrics** - terminals, balance, loss, resistance, voltage drop, `P99 J` / `Peak J`, cell count, edge count, via edges, and copper islands.
+- **Terminal Current Sharing & Voltage** - pad name, net, bus/role, actual solved current (`A`), **`Share (%)`** for equipotential buses, potential (`mV`), matched grid cells, and island IDs.
+- **Top Vias by Current** - top 15 vias sorted by current (`A`) with coordinates, drill, spanned layers, barrel current density (**`Barrel J`** in `A/mm²`), overload **Status** (`OK` vs `High (>100 A/mm²)`), and Joule power (`mW`).
+- **Mapped KiCad Primitives** - collapsible summary of pads, tracks, vias/PTHs, zones, track length, and width distribution.
+- **Joule Loss Map** & **Current Density Map** - per-layer static maps with neutral masked non-copper background, optional copper underlay, auto-crop around active current paths, and robust `P99` color scaling (`extend="max"`).
 
 The report records requested and actual grid resolution, grid size, compute-budget preset, node budget, and the simulated percentage of the board.
 
@@ -359,7 +360,7 @@ python3 thermalsim_cli.py <command> ...
 
 - Input job schema: [`schema/job.schema.json`](schema/job.schema.json) (JSON Schema Draft 2020-12; can be passed via `--config job.json` and overridden with CLI flags).
 - Output summary schema: [`schema/summary.schema.json`](schema/summary.schema.json).
-- Every `run` writes `summary.json` containing global/per-layer `temperatures`, `heatsink` metrics, `components` & `top_components`, spatially separated `hotspots` with `nearest_component` attribution, `limits_check` pass/fail details, `electrical` metrics, and `solver` diagnostics.
+- Every `run` writes `summary.json` containing global/per-layer `temperatures`, `heatsink` metrics, per-pad `pad_rth` (`R_th` / `Z_th(t)`, plus exact isolated `rth_self_k_w` when legacy steady-state has `<= 12` pads or `compute_self_rth: true`), `components` & `top_components`, spatially separated `hotspots` with `nearest_component` attribution, `limits_check` pass/fail details, `electrical` metrics (`p99_current_density_a_mm2`, via `current_density_a_mm2`, terminal `share_pct`), and `solver` diagnostics.
 
 ---
 

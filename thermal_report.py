@@ -37,22 +37,26 @@ REPORT_STYLE = """
 
 REPORT_SCRIPT = """
 <script>
-(()=>{function c(v,min,max){return Math.max(min,Math.min(max,v));}function l(a,b,t){return a+(b-a)*t;}function h(hex){hex=hex.replace('#','');return{r:parseInt(hex.slice(0,2),16),g:parseInt(hex.slice(2,4),16),b:parseInt(hex.slice(4,6),16)};}function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&#34;',"'":'&#39;'})[ch]);}function color(val,vmin,vmax){if(val===null||val===undefined||!isFinite(val))return{r:220,g:226,b:232,a:255};const stops=[{t:0,c:h('#0b0c32')},{t:.18,c:h('#420a68')},{t:.36,c:h('#781c6d')},{t:.56,c:h('#bb3754')},{t:.76,c:h('#ec6824')},{t:1,c:h('#f6d645')}];const norm=vmax<=vmin?0:c((val-vmin)/(vmax-vmin),0,1);for(let i=1;i<stops.length;i++){if(norm<=stops[i].t){const p=stops[i-1],n=stops[i],t=(norm-p.t)/Math.max(n.t-p.t,1e-9);return{r:Math.round(l(p.c.r,n.c.r,t)),g:Math.round(l(p.c.g,n.c.g,t)),b:Math.round(l(p.c.b,n.c.b,t)),a:255};}}const end=stops[stops.length-1].c;return{r:end.r,g:end.g,b:end.b,a:255};}function fmt(v,d){if(v===null||v===undefined||!isFinite(v))return'n/a';return Number(v).toFixed(d);}function rect(a,b,layer){if(!a||!b||!layer)return null;return{col0:c(Math.min(a.col,b.col),0,layer.cols-1),col1:c(Math.max(a.col,b.col),0,layer.cols-1),row0:c(Math.min(a.row,b.row),0,layer.rows-1),row1:c(Math.max(a.row,b.row),0,layer.rows-1)};}
+(()=>{function c(v,min,max){return Math.max(min,Math.min(max,v));}function l(a,b,t){return a+(b-a)*t;}function h(hex){hex=hex.replace('#','');return{r:parseInt(hex.slice(0,2),16),g:parseInt(hex.slice(2,4),16),b:parseInt(hex.slice(4,6),16)};}function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&#34;',"'":'&#39;'})[ch]);}const INFERNO_STOPS=[{t:0,c:h('#0b0c32')},{t:.18,c:h('#420a68')},{t:.36,c:h('#781c6d')},{t:.56,c:h('#bb3754')},{t:.76,c:h('#ec6824')},{t:1,c:h('#f6d645')}];const PLASMA_STOPS=[{t:0,c:h('#0d0887')},{t:.2,c:h('#6a00a8')},{t:.4,c:h('#b12a90')},{t:.6,c:h('#e16462')},{t:.8,c:h('#fca636')},{t:1,c:h('#f0f921')}];function colorWith(val,vmin,vmax,stops,maskZero){if(val===null||val===undefined||!isFinite(val))return maskZero?{r:243,g:244,b:246,a:255}:{r:220,g:226,b:232,a:255};if(maskZero&&val<=0)return{r:243,g:244,b:246,a:255};const norm=vmax<=vmin?0:c((val-vmin)/(vmax-vmin),0,1);for(let i=1;i<stops.length;i++){if(norm<=stops[i].t){const p=stops[i-1],n=stops[i],t=(norm-p.t)/Math.max(n.t-p.t,1e-9);return{r:Math.round(l(p.c.r,n.c.r,t)),g:Math.round(l(p.c.g,n.c.g,t)),b:Math.round(l(p.c.b,n.c.b,t)),a:255};}}const end=stops[stops.length-1].c;return{r:end.r,g:end.g,b:end.b,a:255};}function fmt(v,d){if(v===null||v===undefined||!isFinite(v))return'n/a';return Number(v).toFixed(d);}function rect(a,b,layer){if(!a||!b||!layer)return null;return{col0:c(Math.min(a.col,b.col),0,layer.cols-1),col1:c(Math.max(a.col,b.col),0,layer.cols-1),row0:c(Math.min(a.row,b.row),0,layer.rows-1),row1:c(Math.max(a.row,b.row),0,layer.rows-1)};}
 document.addEventListener('DOMContentLoaded',()=>{const node=document.getElementById('interactive-heatmap-data');if(!node)return;let payload=null;try{payload=JSON.parse(node.textContent);}catch(err){console.error('Failed to parse interactive heatmap payload',err);return;}if(!payload||!payload.layers||!payload.layers.length)return;
-const sel=document.getElementById('heatmap-layer-select'),canvas=document.getElementById('heatmap-canvas'),overlay=document.getElementById('roi-overlay'),tip=document.getElementById('heatmap-tooltip'),tbody=document.getElementById('roi-table-body'),empty=document.getElementById('roi-empty-state'),clearCurrent=document.getElementById('clear-current-rois'),clearAll=document.getElementById('clear-all-rois'),active=document.getElementById('active-layer-name'),legendMin=document.getElementById('legend-min'),legendMax=document.getElementById('legend-max'),roiToggle=document.getElementById('roi-apply-all-layers');
-const state={rois:[],dragStart:null,dragCurrent:null,dragLayerIndex:null,nextRoiId:1,currentLayerIndex:payload.layers[0].index,applyToAllLayers:roiToggle?roiToggle.checked:true};const ctx=canvas.getContext('2d'),octx=overlay.getContext('2d');
-function getLayer(idx){return payload.layers.find(layer=>layer.index===idx)||payload.layers[0];}function currentLayer(){return getLayer(state.currentLayerIndex);}function setSizes(layer){canvas.width=layer.cols;canvas.height=layer.rows;overlay.width=layer.cols;overlay.height=layer.rows;}function cellValue(layer,row,col){return layer.data[row*layer.cols+col];}
+const sel=document.getElementById('heatmap-layer-select'),modeSel=document.getElementById('heatmap-mode-select'),legendBar=document.getElementById('heatmap-legend-bar'),canvas=document.getElementById('heatmap-canvas'),overlay=document.getElementById('roi-overlay'),tip=document.getElementById('heatmap-tooltip'),tbody=document.getElementById('roi-table-body'),empty=document.getElementById('roi-empty-state'),clearCurrent=document.getElementById('clear-current-rois'),clearAll=document.getElementById('clear-all-rois'),active=document.getElementById('active-layer-name'),legendMin=document.getElementById('legend-min'),legendMax=document.getElementById('legend-max'),roiToggle=document.getElementById('roi-apply-all-layers');
+const state={rois:[],dragStart:null,dragCurrent:null,dragLayerIndex:null,nextRoiId:1,currentLayerIndex:payload.layers[0].index,currentMode:modeSel?modeSel.value:'temperature',applyToAllLayers:roiToggle?roiToggle.checked:true};const ctx=canvas.getContext('2d'),octx=overlay.getContext('2d');
+function getLayer(idx){return payload.layers.find(layer=>layer.index===idx)||payload.layers[0];}function currentLayer(){return getLayer(state.currentLayerIndex);}function layerPosition(layer){const pos=payload.layers.indexOf(layer);return pos>=0?pos:0;}function setSizes(layer){canvas.width=layer.cols;canvas.height=layer.rows;overlay.width=layer.cols;overlay.height=layer.rows;}
+function normalizeGrid(raw,rows,cols){if(!raw)return null;if(Array.isArray(raw[0])){const flat=new Array(rows*cols);let k=0;for(let r=0;r<raw.length;r++){const rowArr=raw[r];for(let c0=0;c0<rowArr.length;c0++)flat[k++]=rowArr[c0];}return flat;}return raw;}
+function modeMeta(){if(state.currentMode==='current_density'&&payload.current_density_layers&&payload.current_density_layers.length){const p99=Number(payload.current_density_p99||0),mx=Number(payload.current_density_max||0);return{key:'current_density_layers',label:'Current Density',unit:'A/mm\\u00b2',vmin:0,vmax:p99>0?p99:(mx>0?mx:1),maxVal:mx,stops:PLASMA_STOPS,grad:'linear-gradient(90deg,#0d0887 0%,#6a00a8 20%,#b12a90 40%,#e16462 60%,#fca636 80%,#f0f921 100%)',maskZero:true,decimals:2};}if(state.currentMode==='joule_loss'&&payload.joule_loss_layers&&payload.joule_loss_layers.length){const p99=Number(payload.joule_loss_p99||0),mx=Number(payload.joule_loss_max||0);return{key:'joule_loss_layers',label:'Joule Loss',unit:'mW/mm\\u00b2',vmin:0,vmax:p99>0?p99:(mx>0?mx:1),maxVal:mx,stops:INFERNO_STOPS,grad:'linear-gradient(90deg,#0b0c32 0%,#420a68 18%,#781c6d 36%,#bb3754 56%,#ec6824 76%,#f6d645 100%)',maskZero:true,decimals:3};}return{key:null,label:'Temp',unit:'C',vmin:payload.vmin_c,vmax:payload.vmax_c,maxVal:payload.vmax_c,stops:INFERNO_STOPS,grad:'linear-gradient(90deg,#0b0c32 0%,#420a68 18%,#781c6d 36%,#bb3754 56%,#ec6824 76%,#f6d645 100%)',maskZero:false,decimals:2};}
+function activeLayerData(layer){const meta=modeMeta();if(!meta.key)return layer.data;const list=payload[meta.key],pos=layerPosition(layer);if(!list||pos>=list.length)return layer.data;return normalizeGrid(list[pos],layer.rows,layer.cols)||layer.data;}
+function cellValue(layer,row,col){const arr=activeLayerData(layer);return arr[row*layer.cols+col];}function tempValue(layer,row,col){return layer.data[row*layer.cols+col];}
 function buildOptions(){sel.innerHTML='';payload.layers.forEach(layer=>{const opt=document.createElement('option');opt.value=String(layer.index);opt.textContent=layer.name;if(layer.index===state.currentLayerIndex)opt.selected=true;sel.appendChild(opt);});}
-function drawHeatmap(){const layer=currentLayer();setSizes(layer);const img=ctx.createImageData(layer.cols,layer.rows);for(let i=0;i<layer.data.length;i++){const rgba=color(layer.data[i],payload.vmin_c,payload.vmax_c),off=i*4;img.data[off]=rgba.r;img.data[off+1]=rgba.g;img.data[off+2]=rgba.b;img.data[off+3]=rgba.a;}ctx.putImageData(img,0,0);active.textContent=layer.name;legendMin.textContent=fmt(payload.vmin_c,1)+' C';legendMax.textContent=fmt(payload.vmax_c,1)+' C';drawOverlay();}
+function drawHeatmap(){const layer=currentLayer(),meta=modeMeta(),arr=activeLayerData(layer);setSizes(layer);const img=ctx.createImageData(layer.cols,layer.rows);for(let i=0;i<arr.length;i++){const rgba=colorWith(arr[i],meta.vmin,meta.vmax,meta.stops,meta.maskZero),off=i*4;img.data[off]=rgba.r;img.data[off+1]=rgba.g;img.data[off+2]=rgba.b;img.data[off+3]=rgba.a;}ctx.putImageData(img,0,0);active.textContent=layer.name;if(legendBar)legendBar.style.background=meta.grad;const ld=meta.key?meta.decimals:1;legendMin.textContent=fmt(meta.vmin,ld)+' '+meta.unit;legendMax.textContent=meta.maskZero&&meta.maxVal>meta.vmax*1.05?fmt(meta.vmax,ld)+' '+meta.unit+' (P99; peak '+fmt(meta.maxVal,ld)+')':fmt(meta.vmax,ld)+' '+meta.unit;drawOverlay();}
 function canvasCell(evt){const layer=currentLayer(),r=canvas.getBoundingClientRect();if(!r.width||!r.height)return null;const x=c(evt.clientX-r.left,0,r.width-.0001),y=c(evt.clientY-r.top,0,r.height-.0001);return{col:c(Math.floor(x/r.width*layer.cols),0,layer.cols-1),row:c(Math.floor(y/r.height*layer.rows),0,layer.rows-1)};}
-function showTip(evt,cell){const layer=currentLayer();if(!cell){tip.style.display='none';return;}const value=cellValue(layer,cell.row,cell.col),xMm=payload.x_min_mm+(cell.col+0.5)*payload.res_mm,yMm=payload.y_min_mm+(cell.row+0.5)*payload.res_mm;tip.innerHTML='<strong>'+esc(layer.name)+'</strong><br>Temp: '+fmt(value,2)+' C<br>Row/Col: '+cell.row+' / '+cell.col+'<br>X/Y: '+fmt(xMm,3)+' / '+fmt(yMm,3)+' mm';tip.style.left=(evt.clientX+16)+'px';tip.style.top=(evt.clientY+16)+'px';tip.style.display='block';}
+function showTip(evt,cell){const layer=currentLayer();if(!cell){tip.style.display='none';return;}const meta=modeMeta(),value=cellValue(layer,cell.row,cell.col),tVal=tempValue(layer,cell.row,cell.col),xMm=payload.x_min_mm+(cell.col+0.5)*payload.res_mm,yMm=payload.y_min_mm+(cell.row+0.5)*payload.res_mm;const metricLine=meta.key?esc(meta.label)+': '+fmt(value,meta.decimals)+' '+esc(meta.unit)+'<br>Temp: '+fmt(tVal,2)+' C':'Temp: '+fmt(value,2)+' C';tip.innerHTML='<strong>'+esc(layer.name)+'</strong><br>'+metricLine+'<br>Row/Col: '+cell.row+' / '+cell.col+'<br>X/Y: '+fmt(xMm,3)+' / '+fmt(yMm,3)+' mm';tip.style.left=(evt.clientX+16)+'px';tip.style.top=(evt.clientY+16)+'px';tip.style.display='block';}
 function drawRect(r,stroke,fill,dashed){const w=r.col1-r.col0+1,h=r.row1-r.row0+1;octx.save();octx.strokeStyle=stroke;octx.fillStyle=fill;octx.lineWidth=1.25;octx.setLineDash(dashed?[3,2]:[]);octx.fillRect(r.col0,r.row0,w,h);octx.strokeRect(r.col0+.5,r.row0+.5,Math.max(w-1,1),Math.max(h-1,1));octx.restore();}
 function roiMatchesLayer(roi,layerIndex){return roi.mode==='all_layers'||roi.layerIndex===layerIndex;}
 function drawOverlay(){const layer=currentLayer();octx.clearRect(0,0,overlay.width,overlay.height);state.rois.forEach(roi=>{if(!roiMatchesLayer(roi,layer.index))return;drawRect(roi,'rgba(12,92,152,.95)','rgba(31,95,139,.18)',false);});if(state.dragStart&&state.dragCurrent&&state.dragLayerIndex===layer.index){const draft=rect(state.dragStart,state.dragCurrent,layer);if(draft)drawRect(draft,'rgba(155,44,44,.95)','rgba(155,44,44,.16)',true);}}
 function stats(layer,roi){let min=Infinity,max=-Infinity,sum=0,count=0;for(let row=roi.row0;row<=roi.row1;row++){for(let col=roi.col0;col<=roi.col1;col++){const value=cellValue(layer,row,col);if(value===null||value===undefined||!isFinite(value))continue;min=Math.min(min,value);max=Math.max(max,value);sum+=value;count++;}}return{min:count?min:null,max:count?max:null,avg:count?sum/count:null,cells:count};}
-function renderTable(){tbody.innerHTML='';if(!state.rois.length){empty.style.display='block';return;}empty.style.display='none';state.rois.forEach((roi,index)=>{const layers=roi.mode==='all_layers'?payload.layers:[getLayer(roi.layerIndex)];layers.forEach((layer,layerPos)=>{const s=stats(layer,roi),row=document.createElement('tr');if(layerPos===0)row.classList.add('roi-table__group-start');row.innerHTML='<td>ROI '+(index+1)+(roi.mode==='all_layers'?' (all layers)':'')+'</td><td>'+esc(layer.name)+'</td><td>'+roi.col0+', '+roi.row0+'</td><td>'+roi.col1+', '+roi.row1+'</td><td>'+(roi.col1-roi.col0+1)+' x '+(roi.row1-roi.row0+1)+'</td><td>'+s.cells+'</td><td>'+fmt(s.min,2)+' C</td><td>'+fmt(s.max,2)+' C</td><td>'+fmt(s.avg,2)+' C</td><td class=\"roi-action-col print-hide-col\"><button class=\"delete-btn\" data-roi-id=\"'+roi.id+'\">Delete</button></td>';tbody.appendChild(row);});});}
+function renderTable(){const meta=modeMeta();tbody.innerHTML='';if(!state.rois.length){empty.style.display='block';return;}empty.style.display='none';state.rois.forEach((roi,index)=>{const layers=roi.mode==='all_layers'?payload.layers:[getLayer(roi.layerIndex)];layers.forEach((layer,layerPos)=>{const s=stats(layer,roi),row=document.createElement('tr');if(layerPos===0)row.classList.add('roi-table__group-start');row.innerHTML='<td>ROI '+(index+1)+(roi.mode==='all_layers'?' (all layers)':'')+'</td><td>'+esc(layer.name)+'</td><td>'+roi.col0+', '+roi.row0+'</td><td>'+roi.col1+', '+roi.row1+'</td><td>'+(roi.col1-roi.col0+1)+' x '+(roi.row1-roi.row0+1)+'</td><td>'+s.cells+'</td><td>'+fmt(s.min,meta.decimals)+' '+esc(meta.unit)+'</td><td>'+fmt(s.max,meta.decimals)+' '+esc(meta.unit)+'</td><td>'+fmt(s.avg,meta.decimals)+' '+esc(meta.unit)+'</td><td class=\"roi-action-col print-hide-col\"><button class=\"delete-btn\" data-roi-id=\"'+roi.id+'\">Delete</button></td>';tbody.appendChild(row);});});}
 function finishDrag(){if(!state.dragStart||!state.dragCurrent){state.dragStart=null;state.dragCurrent=null;state.dragLayerIndex=null;drawOverlay();return;}const layer=getLayer(state.dragLayerIndex),r=rect(state.dragStart,state.dragCurrent,layer);if(r){r.id=state.nextRoiId++;r.mode=state.applyToAllLayers?'all_layers':'single_layer';r.layerIndex=state.applyToAllLayers?null:layer.index;state.rois.push(r);renderTable();}state.dragStart=null;state.dragCurrent=null;state.dragLayerIndex=null;drawOverlay();}
-sel.addEventListener('change',()=>{state.currentLayerIndex=parseInt(sel.value,10);drawHeatmap();});if(roiToggle){roiToggle.addEventListener('change',()=>{state.applyToAllLayers=roiToggle.checked;});}canvas.addEventListener('mousedown',evt=>{const cell=canvasCell(evt);state.dragStart=cell;state.dragCurrent=cell;state.dragLayerIndex=state.currentLayerIndex;drawOverlay();});canvas.addEventListener('mousemove',evt=>{const cell=canvasCell(evt);showTip(evt,cell);if(!state.dragStart)return;state.dragCurrent=cell;drawOverlay();});canvas.addEventListener('mouseleave',()=>{tip.style.display='none';});window.addEventListener('mouseup',()=>{if(state.dragStart)finishDrag();});tbody.addEventListener('click',evt=>{if(!evt.target.classList.contains('delete-btn'))return;const roiId=parseInt(evt.target.getAttribute('data-roi-id'),10);state.rois=state.rois.filter(roi=>roi.id!==roiId);renderTable();drawOverlay();});clearCurrent.addEventListener('click',()=>{state.rois=state.rois.filter(roi=>roi.mode==='all_layers'||roi.layerIndex!==state.currentLayerIndex);renderTable();drawOverlay();});clearAll.addEventListener('click',()=>{state.rois=[];renderTable();drawOverlay();});buildOptions();drawHeatmap();renderTable();});})();
+sel.addEventListener('change',()=>{state.currentLayerIndex=parseInt(sel.value,10);drawHeatmap();});if(modeSel){modeSel.addEventListener('change',()=>{state.currentMode=modeSel.value;drawHeatmap();renderTable();});}if(roiToggle){roiToggle.addEventListener('change',()=>{state.applyToAllLayers=roiToggle.checked;});}canvas.addEventListener('mousedown',evt=>{const cell=canvasCell(evt);state.dragStart=cell;state.dragCurrent=cell;state.dragLayerIndex=state.currentLayerIndex;drawOverlay();});canvas.addEventListener('mousemove',evt=>{const cell=canvasCell(evt);showTip(evt,cell);if(!state.dragStart)return;state.dragCurrent=cell;drawOverlay();});canvas.addEventListener('mouseleave',()=>{tip.style.display='none';});window.addEventListener('mouseup',()=>{if(state.dragStart)finishDrag();});tbody.addEventListener('click',evt=>{if(!evt.target.classList.contains('delete-btn'))return;const roiId=parseInt(evt.target.getAttribute('data-roi-id'),10);state.rois=state.rois.filter(roi=>roi.id!==roiId);renderTable();drawOverlay();});clearCurrent.addEventListener('click',()=>{state.rois=state.rois.filter(roi=>roi.mode==='all_layers'||roi.layerIndex!==state.currentLayerIndex);renderTable();drawOverlay();});clearAll.addEventListener('click',()=>{state.rois=[];renderTable();drawOverlay();});buildOptions();drawHeatmap();renderTable();});})();
 </script>
 """
 
@@ -308,6 +312,19 @@ def _build_interactive_viewer(interactive_heatmap):
     if not interactive_heatmap or not interactive_heatmap.get("layers"):
         return "<div class='empty-state'>Interactive heatmap data is not available for this run.</div>"
     payload_json = _json_for_script(interactive_heatmap)
+    has_j = bool(interactive_heatmap.get("current_density_layers"))
+    has_q = bool(interactive_heatmap.get("joule_loss_layers"))
+    mode_select_html = ""
+    if has_j or has_q:
+        mode_options = ["<option value='temperature' selected>Temperature (°C)</option>"]
+        if has_j:
+            mode_options.append("<option value='current_density'>Current Density (A/mm²)</option>")
+        if has_q:
+            mode_options.append("<option value='joule_loss'>Joule Loss (mW/mm²)</option>")
+        mode_select_html = (
+            "<label for='heatmap-mode-select'>Display</label>"
+            f"<select id='heatmap-mode-select' aria-label='Active display mode'>{''.join(mode_options)}</select>"
+        )
     downsample_note_html = ""
     if interactive_heatmap.get("downsampled"):
         first_layer = interactive_heatmap["layers"][0]
@@ -328,6 +345,7 @@ def _build_interactive_viewer(interactive_heatmap):
         "<div class='viewer-controls'>"
         "<label for='heatmap-layer-select'>Layer</label>"
         "<select id='heatmap-layer-select' aria-label='Active heatmap layer'></select>"
+        f"{mode_select_html}"
         "<label class='viewer-toggle' for='roi-apply-all-layers'>"
         "<input id='roi-apply-all-layers' type='checkbox' checked>"
         "<span>Apply ROI to all layers</span>"
@@ -335,9 +353,9 @@ def _build_interactive_viewer(interactive_heatmap):
         "<button id='clear-current-rois' type='button'>Clear current layer</button>"
         "<button id='clear-all-rois' type='button'>Clear all</button>"
         "</div>"
-        "<p class='viewer-help'>Hover to inspect cell temperature. Drag to create ROI rectangles. With the checkbox enabled, the same ROI is evaluated on every visible layer.</p>"
+        "<p class='viewer-help'>Hover to inspect cell values. Drag to create ROI rectangles. With the checkbox enabled, the same ROI is evaluated on every visible layer.</p>"
         f"{downsample_note_html}"
-        "<div class='legend-row'><div class='legend-bar' aria-hidden='true'></div>"
+        "<div class='legend-row'><div id='heatmap-legend-bar' class='legend-bar' aria-hidden='true'></div>"
         "<div class='legend-labels'><span id='legend-min'>n/a</span><span id='legend-max'>n/a</span></div></div>"
         "<div class='viewer-canvas-wrap'><canvas id='heatmap-canvas'></canvas><canvas id='roi-overlay'></canvas></div>"
         "<p class='small'>Active layer: <strong id='active-layer-name'>n/a</strong></p>"
@@ -633,6 +651,73 @@ def _build_warning_block(warnings):
     return f"<div class='warning-list'><strong>Warnings</strong><ul>{items}</ul></div>"
 
 
+def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
+    """Render Heat Source Pad Thermal Resistance table or fallback Power per Pad table."""
+    if not pad_rth_metrics:
+        pad_rows = [(str(name), _fmt(power, " W")) for name, power in pad_power]
+        return (
+            "<h3 class='section-title'>Power per Pad</h3>"
+            f"{_table_html(['Pad', 'Power'], pad_rows, empty_text='No pad power recorded.')}"
+        )
+
+    is_transient = any(
+        str(item.get("metric_kind", "")).startswith("Z_th")
+        for item in pad_rth_metrics
+    )
+    has_to_sink = any(item.get("rth_to_sink_k_w") is not None for item in pad_rth_metrics)
+    is_multi_source = len(pad_rth_metrics) > 1 or any(
+        item.get("is_isolated") is False for item in pad_rth_metrics
+    )
+    has_self = is_multi_source and any(
+        item.get("rth_self_k_w") is not None for item in pad_rth_metrics
+    )
+
+    eff_header = "Z_th(t)" if is_transient else "R_th,eff"
+    peak_header = "Z_th,peak(t)" if is_transient else "R_th,peak"
+    headers = ["Pad", "Power", "T_avg", "T_max", "ΔT_avg", eff_header, peak_header]
+    if has_to_sink:
+        headers.append("R_th,pad->sink")
+    if has_self:
+        headers.extend(["R_th,self", "Coupling ΔT"])
+
+    rows = []
+    for item in pad_rth_metrics:
+        pwr_val = item.get("power_w")
+        power_str = (
+            _fmt_num(pwr_val, 3, " W")
+            if pwr_val is not None
+            else str(item.get("power_label") or "n/a")
+        )
+        row = [
+            str(item.get("name", "")),
+            power_str,
+            _fmt_num(item.get("t_avg_c"), 2, " C"),
+            _fmt_num(item.get("t_max_c"), 2, " C"),
+            _fmt_num(item.get("delta_t_avg_c"), 2, " K"),
+            _fmt_num(item.get("rth_eff_k_w"), 2, " K/W"),
+            _fmt_num(item.get("rth_peak_k_w"), 2, " K/W"),
+        ]
+        if has_to_sink:
+            row.append(_fmt_num(item.get("rth_to_sink_k_w"), 2, " K/W"))
+        if has_self:
+            row.append(_fmt_num(item.get("rth_self_k_w"), 2, " K/W"))
+            row.append(_fmt_num(item.get("coupling_delta_t_c"), 2, " K"))
+        rows.append(row)
+
+    note = (
+        "<p class='section-note'>"
+        "R_th,eff = (T_avg - T_amb) / P equals exact isolated board R_th for a single heat source "
+        "and reflects loaded operating R_th (including thermal crosstalk) when multiple heat sources "
+        "or Joule heating are active."
+        "</p>"
+    )
+    return (
+        "<h3 class='section-title'>Heat Source Pad Thermal Resistance</h3>"
+        f"{_table_html(headers, rows, empty_text='No pad thermal resistance recorded.')}"
+        f"{note}"
+    )
+
+
 def _build_current_path_diagnostics(
     electrical_summary,
     k_norm_info,
@@ -641,6 +726,9 @@ def _build_current_path_diagnostics(
 ):
     """Render current-path diagnostics for the report."""
     if not electrical_summary or not electrical_summary.get("nets"):
+        warnings = list((electrical_summary or {}).get("warnings", []) or [])
+        if warnings:
+            return _build_warning_block(warnings)
         return "<div class='empty-state'>No current path diagnostics recorded.</div>"
 
     nets = electrical_summary.get("nets", []) or []
@@ -649,6 +737,7 @@ def _build_current_path_diagnostics(
     total_sink = sum(float(net.get("sink_current_a", 0.0) or 0.0) for net in nets)
     max_cell = max((float(net.get("max_node_power_w", 0.0) or 0.0) for net in nets), default=0.0)
     max_j = max((float(net.get("max_current_density_a_mm2", 0.0) or 0.0) for net in nets), default=0.0)
+    p99_j = max((float(net.get("p99_current_density_a_mm2", 0.0) or 0.0) for net in nets), default=0.0)
     max_via_i = max((float(net.get("max_via_current_a", 0.0) or 0.0) for net in nets), default=0.0)
     first_net = nets[0] if len(nets) == 1 else {}
     actual_res = (k_norm_info or {}).get("grid_res_mm")
@@ -673,7 +762,8 @@ def _build_current_path_diagnostics(
         )
         card_items.append(("Electro-Thermal Coupling", pass_label, detail_label))
     if max_j > 0.0:
-        card_items.append(("Max Current Density", f"{max_j:.2f} A/mm^2", "peak across nets"))
+        j_detail = f"P99: {p99_j:.2f} A/mm^2 | peak across nets" if p99_j > 0.0 else "peak across nets"
+        card_items.append(("Max Current Density", f"{max_j:.2f} A/mm^2", j_detail))
     if max_via_i > 0.0:
         card_items.append(("Peak Via Current", f"{max_via_i:.3f} A", "highest loaded via"))
 
@@ -681,15 +771,28 @@ def _build_current_path_diagnostics(
 
     net_rows = []
     for net in nets:
+        source_current = net.get("source_current_a")
+        sink_current = net.get("sink_current_a")
+        try:
+            src = float(source_current or 0.0)
+            snk = float(sink_current or 0.0)
+            path_current = min(src, snk) if src > 0.0 and snk > 0.0 else max(src, snk)
+        except Exception:
+            path_current = None
+        net_p99_j = net.get("p99_current_density_a_mm2")
+        net_peak_j = net.get("max_current_density_a_mm2")
         net_rows.append((
             net.get("net", net.get("net_name", "")),
             net.get("terminal_count", ""),
-            f"{_fmt_num(net.get('source_current_a'), 4, ' A')} / {_fmt_num(net.get('sink_current_a'), 4, ' A')}",
+            _fmt_num(path_current, 4, " A"),
+            f"{_fmt_num(source_current, 4, ' A')} / {_fmt_num(sink_current, 4, ' A')}",
             _fmt_compact(net.get("current_balance_a"), " A"),
             _fmt_compact(net.get("total_loss_w"), " W"),
             _fmt_compact(net.get("effective_resistance_ohm"), " ohm"),
             _fmt_compact(net.get("equivalent_voltage_drop_v"), " V"),
             _fmt_compact(net.get("pad_resistance_ohm"), " ohm"),
+            f"{float(net_p99_j):.2f} A/mm²" if net_p99_j is not None else "n/a",
+            f"{float(net_peak_j):.2f} A/mm²" if net_peak_j is not None else "n/a",
             net.get("copper_cell_count", ""),
             net.get("edge_count", ""),
             net.get("via_edge_count", ""),
@@ -709,6 +812,8 @@ def _build_current_path_diagnostics(
                 role_label = "Sink (Fixed)"
             else:
                 role_label = "Terminal"
+            share_pct = term.get("share_pct")
+            share_label = f"{float(share_pct):.1f}%" if share_pct is not None else "n/a"
             mean_v = term.get("mean_potential_v")
             mv_label = f"{float(mean_v) * 1000.0:.3f} mV" if mean_v is not None else "n/a"
             comps = term.get("component_ids", [])
@@ -717,6 +822,7 @@ def _build_current_path_diagnostics(
                 net.get("net", net.get("net_name", "")),
                 role_label,
                 _fmt_num(term.get("current_a"), 4, " A"),
+                share_label,
                 mv_label,
                 term.get("layer", ""),
                 f"{_fmt_num(term.get('x_mm'), 3)}, {_fmt_num(term.get('y_mm'), 3)} mm",
@@ -734,13 +840,23 @@ def _build_current_path_diagnostics(
     for _, net_label, via in all_vias[:15]:
         pwr_w = via.get("power_w")
         pwr_mw = f"{float(pwr_w) * 1000.0:.3f} mW" if pwr_w is not None else "n/a"
+        barrel_j = via.get("current_density_a_mm2")
+        if barrel_j is not None:
+            barrel_j_val = float(barrel_j)
+            barrel_j_label = f"{barrel_j_val:.2f} A/mm²"
+            status_label = "High (>100 A/mm²)" if barrel_j_val > 100.0 else "OK"
+        else:
+            barrel_j_label = "n/a"
+            status_label = "n/a"
         top_via_rows.append((
             via.get("net_name") or net_label,
             f"{_fmt_num(via.get('x_mm'), 3)}, {_fmt_num(via.get('y_mm'), 3)} mm",
             _fmt_num(via.get("drill_mm"), 3, " mm"),
             via.get("layers", ""),
             _fmt_num(via.get("current_a"), 4, " A"),
+            barrel_j_label,
             pwr_mw,
+            status_label,
         ))
 
     primitive_rows = []
@@ -780,17 +896,22 @@ def _build_current_path_diagnostics(
         else:
             image_html = f"<div class='spacer-sm'></div>{image_cards[0]}"
 
+    primitives_table = _table_html(
+        ['Net', 'Type', 'Layer', 'Count', 'Track Length', 'Width min/avg/max', 'BBox Area', 'Mapped Cells'],
+        primitive_rows,
+        empty_text='No primitive diagnostics recorded.',
+    )
+
     return (
         f"{cards}<div class='spacer-sm'></div>"
         f"{_build_warning_block(_current_path_warnings(electrical_summary, k_norm_info))}"
         "<h3 class='section-title'>Net Path Metrics</h3>"
-        f"{_table_html(['Net', 'Terminals', 'Source/Sink', 'Balance', 'Loss', 'R_eff', 'V_eq', 'Pad R', 'Cells', 'Edges', 'Via Edges', 'Islands'], net_rows, empty_text='No net path metrics recorded.')}"
+        f"{_table_html(['Net', 'Terminals', 'Path Current', 'Source/Sink', 'Balance', 'Loss', 'R_eff', 'V_eq', 'Pad R', 'P99 J', 'Peak J', 'Cells', 'Edges', 'Via Edges', 'Islands'], net_rows, empty_text='No net path metrics recorded.')}"
         "<div class='spacer-sm'></div><h3 class='section-title'>Terminal Current Sharing &amp; Voltage</h3>"
-        f"{_table_html(['Pad', 'Net', 'Bus / Role', 'Solved Current', 'Potential', 'Layer', 'Position', 'Cells', 'Island'], terminal_rows, empty_text='No terminal diagnostics recorded.')}"
+        f"{_table_html(['Pad', 'Net', 'Bus / Role', 'Solved Current', 'Share (%)', 'Potential', 'Layer', 'Position', 'Cells', 'Island'], terminal_rows, empty_text='No terminal diagnostics recorded.')}"
         "<div class='spacer-sm'></div><h3 class='section-title'>Top Vias by Current</h3>"
-        f"{_table_html(['Net', 'Coordinates', 'Drill', 'Layers', 'Current', 'Joule Power'], top_via_rows, empty_text='No via current diagnostics recorded.')}"
-        "<div class='spacer-sm'></div><h3 class='section-title'>Mapped KiCad Primitives</h3>"
-        f"{_table_html(['Net', 'Type', 'Layer', 'Count', 'Track Length', 'Width min/avg/max', 'BBox Area', 'Mapped Cells'], primitive_rows, empty_text='No primitive diagnostics recorded.')}"
+        f"{_table_html(['Net', 'Coordinates', 'Drill', 'Layers', 'Current', 'Barrel J', 'Joule Power', 'Status'], top_via_rows, empty_text='No via current diagnostics recorded.')}"
+        f"{_details_block(f'Mapped KiCad Primitives ({len(primitive_rows)})', primitives_table, open_by_default=False)}"
         f"{image_html}"
     )
 
@@ -811,6 +932,7 @@ def write_html_report(
     electrical_summary=None,
     joule_map_path=None,
     current_density_path=None,
+    pad_rth_metrics=None,
 ):
     """Generate an HTML report for the thermal simulation."""
     out_dir = out_dir or os.path.dirname(__file__)
@@ -845,26 +967,6 @@ def write_html_report(
         fr4_eff_rows.append((layer_names[i] if i < len(layer_names) else f"Layer {i}", _fmt(value, " mm")))
 
     settings_rows = [(str(key), str(value)) for key, value in settings.items()]
-    pad_rows = [(str(name), _fmt(power, " W")) for name, power in pad_power]
-    current_rows = []
-    for net_item in electrical_summary.get("nets", []) or []:
-        source_current = net_item.get("source_current_a")
-        sink_current = net_item.get("sink_current_a")
-        try:
-            src = float(source_current or 0.0)
-            snk = float(sink_current or 0.0)
-            path_current = min(src, snk) if src > 0.0 and snk > 0.0 else max(src, snk)
-        except Exception:
-            path_current = None
-        current_rows.append((
-            str(net_item.get("net", "")),
-            str(net_item.get("terminal_count", "")),
-            _fmt(path_current, " A"),
-            f"{_fmt(source_current, ' A')} / {_fmt(sink_current, ' A')}",
-            _fmt(net_item.get("total_loss_w"), " W"),
-            _fmt(net_item.get("max_node_power_w"), " W"),
-        ))
-    current_warning_rows = [(str(idx + 1), str(msg)) for idx, msg in enumerate(electrical_summary.get("warnings", []) or [])]
     thickness_summary_rows = [
         ("Board thickness (stackup)", _fmt(board_thick_mm, " mm")),
         ("Total thickness used", _fmt(total_thick_mm, " mm")),
@@ -937,11 +1039,7 @@ def write_html_report(
         "<div class='spacer-sm'></div><h3 class='section-title'>Boundary &amp; Via Model</h3>"
         f"{_table_html(['Parameter', 'Value'], physics_rows)}"
         f"{_build_thermal_pad_section(settings, k_norm_info)}<div class='spacer-sm'></div>"
-        "<h3 class='section-title'>Power per Pad</h3>"
-        f"{_table_html(['Pad', 'Power'], pad_rows, empty_text='No pad power recorded.')}"
-        "<div class='spacer-sm'></div><h3 class='section-title'>Current Heating</h3>"
-        f"{_table_html(['Net', 'Terminals', 'Path Current', 'Source/Sink Current', 'Copper Loss', 'Max Cell Loss'], current_rows, empty_text='No current heating recorded.')}"
-        f"{_table_html(['#', 'Warning'], current_warning_rows, empty_text='No current heating warnings.')}"
+        f"{_build_pad_rth_section(pad_power, pad_rth_metrics=pad_rth_metrics)}"
         "<div class='spacer-sm'></div><h3 class='section-title'>Current Path Diagnostics</h3>"
         f"{_build_current_path_diagnostics(electrical_summary, k_norm_info, joule_map_path, current_density_path=current_density_path)}"
         "</div></div>"

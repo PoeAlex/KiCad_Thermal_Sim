@@ -322,6 +322,11 @@ try:
 except ImportError:  # pragma: no cover
     save_current_density_map = None
 from .thermal_report import write_html_report
+from .headless_api import (
+    compute_self_rth_by_pad_sparse,
+    resolve_pad_rth_heatsink_temp_c,
+    serialize_electrical_net_summary,
+)
 from .workflow import (
     AreaEstimate,
     BoardSnapshot,
@@ -356,6 +361,7 @@ from .simulation_core import (
     calculate_suggested_resolution,
     call_with_supported_kwargs,
     coarsen_grid_resolution,
+    compute_pad_rth_metrics,
     derive_stackup_thicknesses,
     effective_fr4_control_volume_thicknesses as _effective_fr4_control_volume_thicknesses,
     estimate_simulation_area as _estimate_simulation_area,
@@ -503,10 +509,7 @@ def _build_factorization_cache_key(operator_key, config, steady_state, settings)
 
 def _electrical_net_summary_dict(summary):
     """Convert electrical net diagnostics to report-friendly dictionaries."""
-    data = asdict(summary)
-    data.pop("current_density_a_mm2", None)
-    data["net"] = data.get("net_name", "")
-    return data
+    return serialize_electrical_net_summary(summary)
 
 
 def _supports_kwarg(fn, kw_name):
@@ -2903,6 +2906,21 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         "warnings": et_warnings,
                         "nets": [_electrical_net_summary_dict(item) for item in electrical_result.net_summaries],
                     }
+
+                self_rth_by_pad = None
+                joule_loss_w = (
+                    float(electrical_summary.get("total_loss_w", 0.0) or 0.0)
+                    if electrical_summary is not None
+                    else 0.0
+                )
+                if steady_state and not use_fast_engine and not getattr(result, "aborted", False):
+                    self_rth_by_pad = compute_self_rth_by_pad_sparse(
+                        K_matrix,
+                        pad_sources,
+                        pad_contributions,
+                        heatsink_model=heatsink_model,
+                        joule_loss_w=joule_loss_w,
+                    )
             finally:
                 if K_matrix is not None and hasattr(K_matrix, "clear_caches"):
                     K_matrix.clear_caches()
@@ -2955,6 +2973,20 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         "heatsink_inactive_reason": "No User.Eco1 thermal pad shapes found on board",
                     })
 
+            heatsink_temp_c_for_rth = resolve_pad_rth_heatsink_temp_c(
+                result.k_norm_info, settings, H_map, amb
+            )
+            pad_rth_metrics = compute_pad_rth_metrics(
+                result.T,
+                pad_contributions,
+                pad_power,
+                amb,
+                steady_state=steady_state,
+                heatsink_temp_c=heatsink_temp_c_for_rth,
+                joule_loss_w=joule_loss_w,
+                self_rth_by_pad=self_rth_by_pad,
+            )
+
             # Save results & build HTML report (88-100 %)
             set_dialog_state("running", "Rendering layer heatmaps...")
             if not reporter.update(88, "Rendering layer heatmaps...", force=True):
@@ -2974,10 +3006,27 @@ class ThermalPlugin(pcbnew.ActionPlugin):
 
             joule_map_path = None
             current_density_path = None
+            current_density_map = (
+                getattr(electrical_result, "current_density_map", None)
+                if electrical_result is not None
+                else None
+            )
+            active_current_density_map = (
+                current_density_map
+                if (current_density_map is not None and np.any(current_density_map))
+                else None
+            )
+            q_joule_3d = (
+                np.asarray(q_joule, dtype=np.float64).reshape((layer_count, rows, cols))
+                if (q_joule is not None and np.any(q_joule))
+                else None
+            )
+
             if q_joule is not None and np.any(q_joule):
                 if not reporter.update(90, "Rendering Joule loss map...", force=True):
                     raise GeometryCancelledError("Simulation cancelled.")
-                joule_map_path = save_joule_loss_map(
+                joule_map_path = call_with_supported_kwargs(
+                    save_joule_loss_map,
                     q_joule,
                     layer_count=layer_count,
                     rows=rows,
@@ -2988,25 +3037,22 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     res_mm=res,
                     electrical_summary=electrical_summary,
                     out_dir=run_dir,
+                    optional_kwargs={"copper_mask": copper_mask},
                 )
                 if reporter.cancelled:
                     raise GeometryCancelledError("Simulation cancelled.")
-            current_density_map = (
-                getattr(electrical_result, "current_density_map", None)
-                if electrical_result is not None
-                else None
-            )
             if (
                 save_current_density_map is not None
-                and current_density_map is not None
-                and np.any(current_density_map)
+                and active_current_density_map is not None
             ):
                 if not reporter.update(91, "Rendering current density map...", force=True):
                     raise GeometryCancelledError("Simulation cancelled.")
-                current_density_path = save_current_density_map(
-                    current_density_map,
+                current_density_path = call_with_supported_kwargs(
+                    save_current_density_map,
+                    active_current_density_map,
                     layer_names=layer_names,
                     out_dir=run_dir,
+                    optional_kwargs={"copper_mask": copper_mask},
                 )
                 if reporter.cancelled:
                     raise GeometryCancelledError("Simulation cancelled.")
@@ -3026,14 +3072,19 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 raise GeometryCancelledError("Simulation cancelled.")
 
             interactive_heatmap = reporter.run_in_background(
-                lambda: build_interactive_heatmap_payload(
+                lambda: call_with_supported_kwargs(
+                    build_interactive_heatmap_payload,
                     result.T,
                     amb=amb,
                     layer_names=layer_names,
                     res_mm=res,
                     x_min_mm=x_min,
                     y_min_mm=y_min,
-                    show_all=bool(settings.get('show_all', True))
+                    show_all=bool(settings.get('show_all', True)),
+                    optional_kwargs={
+                        "current_density_map": active_current_density_map,
+                        "joule_loss_map": q_joule_3d,
+                    },
                 ),
                 94,
                 97,
@@ -3068,7 +3119,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             }
 
             report_path = reporter.run_in_background(
-                lambda: write_html_report(
+                lambda: call_with_supported_kwargs(
+                    write_html_report,
                     settings=settings,
                     stack_info=stack_info,
                     stackup_derived=stackup_derived,
@@ -3084,6 +3136,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     electrical_summary=electrical_summary,
                     joule_map_path=joule_map_path,
                     current_density_path=current_density_path,
+                    optional_kwargs={"pad_rth_metrics": pad_rth_metrics},
                 ),
                 97,
                 99,

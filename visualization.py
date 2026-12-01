@@ -16,6 +16,7 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
 from matplotlib.patches import Rectangle
 
 import pcbnew
@@ -77,6 +78,119 @@ def _layer_to_json_list(layer):
     return result
 
 
+def _layer_to_json_2d(layer, decimals=3):
+    """Convert a 2D layer array into a nested 2D JSON-safe list."""
+    arr = np.asarray(layer, dtype=np.float64)
+    if arr.size == 0:
+        return []
+    finite = np.isfinite(arr)
+    if np.all(finite):
+        return np.round(arr, decimals).tolist()
+
+    safe = np.where(finite, arr, 0.0)
+    rounded = np.round(safe, decimals).tolist()
+    rows, cols = arr.shape
+    for r in range(rows):
+        for c in range(cols):
+            if not finite[r, c]:
+                rounded[r][c] = None
+    return rounded
+
+
+def _get_masked_cmap(name, bad_color="#f3f4f6"):
+    """Return a copy of a Matplotlib colormap with masked cells set to bad_color."""
+    if hasattr(matplotlib, "colormaps"):
+        cmap = matplotlib.colormaps[name].copy()
+    else:
+        cmap = plt.get_cmap(name).copy()
+    cmap.set_bad(bad_color)
+    return cmap
+
+
+def _compute_active_crop_slice(arr, min_margin=8, pad_frac=0.10, area_threshold=0.60):
+    """Compute bounding-box crop indices when active non-zero cells occupy <60% of the board."""
+    _, rows, cols = arr.shape
+    active = np.any(np.isfinite(arr) & (arr > 0.0), axis=0)
+    ys, xs = np.nonzero(active)
+    if ys.size == 0 or rows <= 0 or cols <= 0:
+        return 0, rows, 0, cols, False
+
+    r0, r1 = int(ys.min()), int(ys.max())
+    c0, c1 = int(xs.min()), int(xs.max())
+    pad_r = max(int(min_margin), int(math.ceil(pad_frac * (r1 - r0 + 1))))
+    pad_c = max(int(min_margin), int(math.ceil(pad_frac * (c1 - c0 + 1))))
+
+    cr0 = max(0, r0 - pad_r)
+    cr1 = min(rows, r1 + pad_r + 1)
+    cc0 = max(0, c0 - pad_c)
+    cc1 = min(cols, c1 + pad_c + 1)
+
+    full_area = rows * cols
+    crop_area = (cr1 - cr0) * (cc1 - cc0)
+    if full_area > 0 and crop_area < area_threshold * full_area:
+        return cr0, cr1, cc0, cc1, True
+    return 0, rows, 0, cols, False
+
+
+def _normalize_copper_mask(copper_mask, layer_count, rows, cols):
+    """Normalize an optional 2D/3D copper mask to shape (layer_count, rows, cols)."""
+    if copper_mask is None:
+        return None
+    cm = np.asarray(copper_mask, dtype=bool)
+    if cm.ndim == 2 and cm.shape == (rows, cols):
+        return np.broadcast_to(cm[np.newaxis, :, :], (layer_count, rows, cols))
+    if cm.ndim == 3 and cm.shape == (layer_count, rows, cols):
+        return cm
+    return None
+
+
+def _compute_layer_p99_vmax(layer, fallback_vmax=1e-18):
+    """Compute P99, Peak, colorbar vmax, and extend mode over positive finite cells."""
+    finite_pos = layer[np.isfinite(layer) & (layer > 0.0)]
+    if finite_pos.size == 0:
+        return 0.0, 0.0, max(float(fallback_vmax), 1e-18), "neither"
+    max_val = float(np.max(finite_pos))
+    p99_val = float(np.percentile(finite_pos, 99.0))
+    if p99_val <= 0.0:
+        p99_val = max_val
+    if max_val > p99_val * 1.05:
+        return p99_val, max_val, max(p99_val, 1e-18), "max"
+    return p99_val, max_val, max(max_val, 1e-18), "neither"
+
+
+def _plot_masked_layer_with_copper(ax, plot_layer, copper_disp, cmap, vmax, extent):
+    """Plot positive cells with neutral-gray masking and optional copper underlay."""
+    ax.set_facecolor("#f3f4f6")
+    active_disp = np.isfinite(plot_layer) & (plot_layer > 0.0)
+    masked_layer = np.ma.masked_where(~active_disp, plot_layer)
+    im = ax.imshow(
+        masked_layer,
+        cmap=cmap,
+        origin="upper",
+        vmin=0.0,
+        vmax=vmax,
+        interpolation="nearest",
+        extent=extent,
+    )
+    if copper_disp is not None:
+        unexcited_copper = np.asarray(copper_disp, dtype=bool) & (~active_disp)
+        if np.any(unexcited_copper):
+            cu_overlay = np.ma.masked_where(
+                ~unexcited_copper,
+                np.ones(plot_layer.shape, dtype=np.float64),
+            )
+            ax.imshow(
+                cu_overlay,
+                cmap=ListedColormap(["#e2e8f0"]),
+                origin="upper",
+                vmin=0.0,
+                vmax=1.0,
+                interpolation="nearest",
+                extent=extent,
+            )
+    return im
+
+
 def build_interactive_heatmap_payload(
     T,
     amb,
@@ -87,6 +201,8 @@ def build_interactive_heatmap_payload(
     show_all=True,
     max_delta_c=250.0,
     max_dim=320,
+    current_density_map=None,
+    joule_loss_map=None,
 ):
     """
     Build a JSON-safe payload for the interactive HTML heatmap viewer.
@@ -113,6 +229,10 @@ def build_interactive_heatmap_payload(
         Maximum grid dimension along the longer axis before hotspot-preserving
         block-max downsampling is applied. Defaults to 320. Set to None or <= 0
         to disable downsampling.
+    current_density_map : np.ndarray, optional
+        Optional current density array of shape ``(layers, rows, cols)`` in A/mm^2.
+    joule_loss_map : np.ndarray, optional
+        Optional Joule loss array of shape ``(layers, rows, cols)`` in W/cell.
 
     Returns
     -------
@@ -179,7 +299,7 @@ def build_interactive_heatmap_payload(
             "data": flat_data,
         })
 
-    return {
+    payload = {
         "ambient_c": round(float(amb), 3),
         "vmin_c": round(float(amb), 3),
         "vmax_c": round(vmax, 3),
@@ -194,6 +314,50 @@ def build_interactive_heatmap_payload(
         "visible_layer_indices": visible_indices,
         "layers": layers,
     }
+
+    if current_density_map is not None:
+        j_arr = np.asarray(current_density_map, dtype=np.float64)
+        if j_arr.ndim == 2:
+            j_arr = j_arr[np.newaxis, :, :]
+        if j_arr.shape == (layer_count, rows, cols):
+            j_nz = j_arr[np.isfinite(j_arr) & (j_arr > 0.0)]
+            j_max = float(np.max(j_nz)) if j_nz.size > 0 else 0.0
+            j_p99 = float(np.percentile(j_nz, 99.0)) if j_nz.size > 0 else 0.0
+            if j_p99 <= 0.0:
+                j_p99 = j_max
+            j_layers = []
+            for index in visible_indices:
+                j_layer = j_arr[index]
+                disp_j = _downsample_layer_block_max(j_layer, stride) if downsampled else j_layer
+                j_layers.append(_layer_to_json_2d(disp_j, decimals=3))
+            payload["current_density_layers"] = j_layers
+            payload["current_density_p99"] = round(j_p99, 4)
+            payload["current_density_max"] = round(j_max, 4)
+
+    if joule_loss_map is not None:
+        q_arr = np.asarray(joule_loss_map, dtype=np.float64)
+        if q_arr.ndim == 1 and q_arr.size == layer_count * rows * cols:
+            q_arr = q_arr.reshape((layer_count, rows, cols))
+        elif q_arr.ndim == 2:
+            q_arr = q_arr[np.newaxis, :, :]
+        if q_arr.shape == (layer_count, rows, cols):
+            cell_area_mm2 = max(orig_res_mm * orig_res_mm, 1e-9)
+            q_mw_mm2 = q_arr * 1000.0 / cell_area_mm2
+            q_nz = q_mw_mm2[np.isfinite(q_mw_mm2) & (q_mw_mm2 > 0.0)]
+            q_max = float(np.max(q_nz)) if q_nz.size > 0 else 0.0
+            q_p99 = float(np.percentile(q_nz, 99.0)) if q_nz.size > 0 else 0.0
+            if q_p99 <= 0.0:
+                q_p99 = q_max
+            q_layers = []
+            for index in visible_indices:
+                q_layer = q_mw_mm2[index]
+                disp_q = _downsample_layer_block_max(q_layer, stride) if downsampled else q_layer
+                q_layers.append(_layer_to_json_2d(disp_q, decimals=4))
+            payload["joule_loss_layers"] = q_layers
+            payload["joule_loss_p99"] = round(q_p99, 4)
+            payload["joule_loss_max"] = round(q_max, 4)
+
+    return payload
 
 
 def save_stackup_plot(T, H, amb, layer_names, fname, t_elapsed=None):
@@ -312,15 +476,16 @@ def save_snapshot(T, H, amb, layer_names, idx, t_elapsed, out_dir=None):
 
 def save_joule_loss_map(
     q_joule,
-    layer_count,
-    rows,
-    cols,
-    layer_names,
+    layer_count=None,
+    rows=None,
+    cols=None,
+    layer_names=None,
     x_min_mm=0.0,
     y_min_mm=0.0,
     res_mm=1.0,
     electrical_summary=None,
     out_dir=None,
+    copper_mask=None,
 ):
     """
     Save a per-layer Joule-loss map for current-path diagnostics.
@@ -328,12 +493,12 @@ def save_joule_loss_map(
     Parameters
     ----------
     q_joule : np.ndarray
-        Flattened Joule heat source vector in watts per thermal node.
-    layer_count : int
+        Flattened or 3D Joule heat source vector in watts per thermal node.
+    layer_count : int, optional
         Number of copper layers.
-    rows, cols : int
+    rows, cols : int, optional
         Grid dimensions.
-    layer_names : list of str
+    layer_names : list of str, optional
         Names for each layer.
     x_min_mm, y_min_mm : float, optional
         Grid origin in millimeters.
@@ -343,26 +508,51 @@ def save_joule_loss_map(
         Current-path diagnostics containing terminal positions.
     out_dir : str, optional
         Output directory.
+    copper_mask : np.ndarray, optional
+        Optional boolean copper mask of shape ``(layers, rows, cols)`` or ``(rows, cols)``.
 
     Returns
     -------
     str or None
         Path to saved image, or None when no Joule data is available.
     """
+    if q_joule is None:
+        return None
     q_arr = np.asarray(q_joule, dtype=np.float64)
-    expected = int(layer_count) * int(rows) * int(cols)
+    if layer_names is None and isinstance(layer_count, (list, tuple)):
+        layer_names = list(layer_count)
+        layer_count = None
+    if q_arr.ndim == 3 and (layer_count is None or rows is None or cols is None):
+        layer_count, rows, cols = q_arr.shape
+    if layer_count is None or rows is None or cols is None:
+        return None
+    layer_count = int(layer_count)
+    rows = int(rows)
+    cols = int(cols)
+    expected = layer_count * rows * cols
     if q_arr.size != expected or expected <= 0:
         return None
+    layer_names = list(layer_names) if layer_names is not None else []
+    res_mm_val = 1.0 if res_mm is None else float(res_mm)
+
     q_layers = q_arr.reshape((layer_count, rows, cols))
     if not np.any(np.isfinite(q_layers)) or float(np.nanmax(q_layers)) <= 0.0:
         return None
 
     out_dir = out_dir or os.path.dirname(__file__)
+    os.makedirs(out_dir, exist_ok=True)
     output_file = os.path.join(out_dir, "joule_loss_map.png")
-    vmax = float(np.nanmax(q_layers))
-    vmax = max(vmax, 1e-18)
 
-    count = int(layer_count)
+    cm_norm = _normalize_copper_mask(copper_mask, layer_count, rows, cols)
+    cr0, cr1, cc0, cc1, cropped = _compute_active_crop_slice(q_layers)
+    q_view = q_layers[:, cr0:cr1, cc0:cc1]
+    cm_view = cm_norm[:, cr0:cr1, cc0:cc1] if cm_norm is not None else None
+    crop_rows, crop_cols = q_view.shape[1], q_view.shape[2]
+
+    nz_global = q_view[np.isfinite(q_view) & (q_view > 0.0)]
+    global_p99 = float(np.percentile(nz_global, 99.0)) if nz_global.size > 0 else 1e-18
+
+    count = layer_count
     if count == 1:
         fig, ax = plt.subplots(1, 1, figsize=(8, 6))
         axes = [ax]
@@ -379,49 +569,70 @@ def save_joule_loss_map(
     for net in (electrical_summary or {}).get("nets", []) or []:
         terminals.extend(net.get("terminal_diagnostics", []) or [])
 
+    cmap = _get_masked_cmap("magma", "#f3f4f6")
     for i in range(count):
         ax = axes[i]
         name = layer_names[i] if i < len(layer_names) else f"Layer {i}"
-        layer = q_layers[i]
+        layer = q_view[i]
         plot_layer, extent = _downsample_for_plot(layer)
-        im = ax.imshow(
-            plot_layer,
-            cmap="magma",
-            origin="upper",
-            vmin=0.0,
-            vmax=vmax,
-            interpolation="nearest",
-            extent=extent,
-        )
-        max_mw = float(np.nanmax(layer)) * 1e3 if np.any(np.isfinite(layer)) else 0.0
-        ax.set_title(f"{name} Joule Loss - Max: {max_mw:.3f} mW/cell")
+        copper_disp = None
+        if cm_view is not None:
+            cm_layer = cm_view[i]
+            if extent is not None:
+                stride = int(math.ceil(max(crop_rows, crop_cols) / 800))
+                copper_disp = _downsample_layer_block_max(cm_layer.astype(np.float64), stride) > 0.0
+            else:
+                copper_disp = cm_layer
+
+        p99_l, max_l, vmax_l, extend_mode = _compute_layer_p99_vmax(layer, fallback_vmax=global_p99)
+        im = _plot_masked_layer_with_copper(ax, plot_layer, copper_disp, cmap, vmax_l, extent)
+        p99_mw = p99_l * 1e3
+        max_mw = max_l * 1e3
+        ax.set_title(f"{name} Joule Loss — P99: {p99_mw:.3f} | Peak: {max_mw:.3f} mW/cell")
         for term in terminals:
             term_layer = str(term.get("layer", ""))
             if term_layer not in (name, "All copper (PTH)", "All copper"):
                 continue
             try:
-                col = (float(term["x_mm"]) - float(x_min_mm)) / float(res_mm)
-                row = (float(term["y_mm"]) - float(y_min_mm)) / float(res_mm)
+                col = (float(term["x_mm"]) - float(x_min_mm)) / res_mm_val - cc0
+                row = (float(term["y_mm"]) - float(y_min_mm)) / res_mm_val - cr0
             except Exception:
+                continue
+            if col < -2.0 or col > crop_cols + 2.0 or row < -2.0 or row > crop_rows + 2.0:
                 continue
             current = float(term.get("current_a", 0.0) or 0.0)
             marker = "^" if current >= 0.0 else "v"
             color = "#e31a1c" if current >= 0.0 else "#1f78b4"
-            ax.scatter([col], [row], marker=marker, s=52, c=color, edgecolors="white", linewidths=0.8)
-            ax.text(col + 1.5, row + 1.5, str(term.get("name", "")), color="white", fontsize=7)
-        plt.colorbar(im, ax=ax, label="Cell loss (W)")
+            ax.scatter([col], [row], marker=marker, s=52, c=color, edgecolors="white", linewidths=0.8, zorder=5)
+            ax.text(
+                col + 1.5,
+                row + 1.5,
+                str(term.get("name", "")),
+                color="#0f172a",
+                fontsize=7,
+                bbox=dict(boxstyle="round,pad=0.15", facecolor="white", alpha=0.75, edgecolor="none"),
+                zorder=6,
+            )
+        plt.colorbar(im, ax=ax, label="Cell loss (W)", extend=extend_mode)
         ax.axis("off")
 
     for j in range(count, len(axes)):
         axes[j].axis("off")
 
-    plt.tight_layout()
+    if cropped:
+        fig.suptitle(
+            f"Joule Loss (cropped to active path: {crop_rows}x{crop_cols} of {rows}x{cols} cells)",
+            fontsize=10,
+        )
+        plt.tight_layout(rect=(0, 0, 1, 0.95))
+    else:
+        plt.tight_layout()
     plt.savefig(output_file, dpi=150)
     plt.close()
     return output_file
 
 
-def save_current_density_map(current_density_map, layer_names, out_dir=None):
+def save_current_density_map(current_density_map, layer_names, out_dir=None, copper_mask=None):
     """
     Save a per-layer DC current-density map (A/mm^2) with peak-preserving pooling.
 
@@ -433,6 +644,8 @@ def save_current_density_map(current_density_map, layer_names, out_dir=None):
         Names for each copper layer.
     out_dir : str, optional
         Output directory. Defaults to module directory.
+    copper_mask : np.ndarray, optional
+        Optional boolean copper mask of shape ``(layers, rows, cols)`` or ``(rows, cols)``.
 
     Returns
     -------
@@ -450,14 +663,23 @@ def save_current_density_map(current_density_map, layer_names, out_dir=None):
     finite_mask = np.isfinite(j_arr)
     if not np.any(finite_mask):
         return None
-    vmax = float(np.nanmax(j_arr))
-    if vmax <= 0.0:
+    vmax_global = float(np.nanmax(j_arr))
+    if vmax_global <= 0.0:
         return None
 
-    layer_count = int(j_arr.shape[0])
+    layer_count, rows, cols = int(j_arr.shape[0]), int(j_arr.shape[1]), int(j_arr.shape[2])
     out_dir = out_dir or os.path.dirname(__file__)
     os.makedirs(out_dir, exist_ok=True)
     output_file = os.path.join(out_dir, "current_density.png")
+
+    cm_norm = _normalize_copper_mask(copper_mask, layer_count, rows, cols)
+    cr0, cr1, cc0, cc1, cropped = _compute_active_crop_slice(j_arr)
+    j_view = j_arr[:, cr0:cr1, cc0:cc1]
+    cm_view = cm_norm[:, cr0:cr1, cc0:cc1] if cm_norm is not None else None
+    crop_rows, crop_cols = j_view.shape[1], j_view.shape[2]
+
+    nz_global = j_view[np.isfinite(j_view) & (j_view > 0.0)]
+    global_p99 = float(np.percentile(nz_global, 99.0)) if nz_global.size > 0 else vmax_global
 
     if layer_count == 1:
         fig, ax = plt.subplots(1, 1, figsize=(8, 6))
@@ -471,29 +693,38 @@ def save_current_density_map(current_density_map, layer_names, out_dir=None):
         fig, axes = plt.subplots(rows_grid, cols_grid, figsize=(12, 4 * rows_grid))
         axes = axes.flatten()
 
+    cmap = _get_masked_cmap("plasma", "#f3f4f6")
     for i in range(layer_count):
         ax = axes[i]
         name = layer_names[i] if i < len(layer_names) else f"Layer {i}"
-        layer = j_arr[i]
+        layer = j_view[i]
         plot_layer, extent = _downsample_for_plot(layer)
-        im = ax.imshow(
-            plot_layer,
-            cmap="plasma",
-            origin="upper",
-            vmin=0.0,
-            vmax=max(vmax, 1e-18),
-            interpolation="nearest",
-            extent=extent,
-        )
-        max_j = float(np.nanmax(layer)) if np.any(np.isfinite(layer)) else 0.0
-        ax.set_title(f"{name} Current Density - Max: {max_j:.2f} A/mm^2")
-        plt.colorbar(im, ax=ax, label="Current density (A/mm^2)")
+        copper_disp = None
+        if cm_view is not None:
+            cm_layer = cm_view[i]
+            if extent is not None:
+                stride = int(math.ceil(max(crop_rows, crop_cols) / 800))
+                copper_disp = _downsample_layer_block_max(cm_layer.astype(np.float64), stride) > 0.0
+            else:
+                copper_disp = cm_layer
+
+        p99_l, max_l, vmax_l, extend_mode = _compute_layer_p99_vmax(layer, fallback_vmax=global_p99)
+        im = _plot_masked_layer_with_copper(ax, plot_layer, copper_disp, cmap, vmax_l, extent)
+        ax.set_title(f"{name} Current Density — P99: {p99_l:.2f} | Peak: {max_l:.2f} A/mm^2")
+        plt.colorbar(im, ax=ax, label="Current density (A/mm^2)", extend=extend_mode)
         ax.axis("off")
 
     for j in range(layer_count, len(axes)):
         axes[j].axis("off")
 
-    plt.tight_layout()
+    if cropped:
+        fig.suptitle(
+            f"Current Density (cropped to active path: {crop_rows}x{crop_cols} of {rows}x{cols} cells)",
+            fontsize=10,
+        )
+        plt.tight_layout(rect=(0, 0, 1, 0.95))
+    else:
+        plt.tight_layout()
     plt.savefig(output_file, dpi=150)
     plt.close()
     return output_file

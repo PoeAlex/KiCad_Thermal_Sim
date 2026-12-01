@@ -421,6 +421,11 @@
       "type": "boolean",
       "default": false,
       "description": "Automatically refill unfilled copper zones in memory via pcbnew.ZONE_FILLER before simulating."
+    },
+    "compute_self_rth": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true in steady-state mode (up to 12 constant-power pads), compute exact isolated per-pad self thermal resistance R_th,self via unit-power solves."
     }
   }
 }

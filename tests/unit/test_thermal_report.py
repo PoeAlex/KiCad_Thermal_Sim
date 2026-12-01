@@ -1204,3 +1204,266 @@ class TestWriteHtmlReportDynamicHeatsink:
         assert "current_density.png" in content
         assert "joule_loss_map.png" in content
         assert "38.40 A/mm^2" in content
+
+
+class TestV051ReportEnhancements:
+    """Tests for v0.5.1 Pad R_th/Z_th(t) table, mode switcher, and streamlined current-path diagnostics."""
+
+    def test_pad_rth_table_steady_state_multisource_and_transient(self, temp_dir):
+        interactive_heatmap = build_interactive_heatmap_payload(
+            create_uniform_temperature(2, 4, 4, temperature=65.0),
+            amb=25.0,
+            layer_names=['F.Cu', 'B.Cu'],
+            res_mm=0.5,
+        )
+        base_kwargs = {
+            'settings': {'power_str': '5.0', 'time': 60.0, 'amb': 25.0, 'res': 0.5},
+            'stack_info': {},
+            'stackup_derived': {
+                'total_thick_mm_used': 1.6,
+                'stack_board_thick_mm': 1.6,
+                'copper_thickness_mm_used': [0.035, 0.035],
+                'gap_mm_used': [1.53],
+                'gap_fallback_used': False,
+            },
+            'pad_power': [('U1:1', 2.0), ('U2:1', 3.0)],
+            'layer_names': ['F.Cu', 'B.Cu'],
+            'preview_path': None,
+            'heatmap_path': None,
+            'out_dir': temp_dir,
+            'interactive_heatmap': interactive_heatmap,
+        }
+
+        # Steady-state multi-source with heatsink + self R_th
+        out_ss = write_html_report(
+            **base_kwargs,
+            pad_rth_metrics=[
+                {
+                    'name': 'U1:1',
+                    'power_w': 2.0,
+                    'power_label': '2.000 W',
+                    't_avg_c': 65.0,
+                    't_max_c': 70.0,
+                    'delta_t_avg_c': 40.0,
+                    'delta_t_max_c': 45.0,
+                    'rth_eff_k_w': 20.0,
+                    'rth_peak_k_w': 22.5,
+                    'rth_to_sink_k_w': 12.5,
+                    'rth_self_k_w': 16.0,
+                    'coupling_delta_t_c': 8.0,
+                    'metric_kind': 'R_th',
+                    'is_isolated': False,
+                },
+                {
+                    'name': 'U2:1',
+                    'power_w': 3.0,
+                    'power_label': '3.000 W',
+                    't_avg_c': 73.0,
+                    't_max_c': 79.0,
+                    'delta_t_avg_c': 48.0,
+                    'delta_t_max_c': 54.0,
+                    'rth_eff_k_w': 16.0,
+                    'rth_peak_k_w': 18.0,
+                    'rth_to_sink_k_w': 11.0,
+                    'rth_self_k_w': 13.0,
+                    'coupling_delta_t_c': 9.0,
+                    'metric_kind': 'R_th',
+                    'is_isolated': False,
+                },
+            ],
+        )
+        with open(out_ss, 'r', encoding='utf-8') as f:
+            ss_html = f.read()
+
+        assert "Heat Source Pad Thermal Resistance" in ss_html
+        assert "R_th,eff" in ss_html
+        assert "R_th,peak" in ss_html
+        assert "R_th,pad-&gt;sink" in ss_html
+        assert "R_th,self" in ss_html
+        assert "Coupling ΔT" in ss_html
+        assert "20.00 K/W" in ss_html
+        assert "12.50 K/W" in ss_html
+        assert "16.00 K/W" in ss_html
+        assert "8.00 K" in ss_html
+        assert "R_th,eff = (T_avg - T_amb) / P" in ss_html
+
+        # Transient single-source -> Z_th(t) without redundant multi-source columns
+        out_tr = write_html_report(
+            **base_kwargs,
+            pad_rth_metrics=[
+                {
+                    'name': 'U1:1',
+                    'power_w': 2.0,
+                    'power_label': '2.000 W',
+                    't_avg_c': 45.0,
+                    't_max_c': 50.0,
+                    'delta_t_avg_c': 20.0,
+                    'delta_t_max_c': 25.0,
+                    'rth_eff_k_w': 10.0,
+                    'rth_peak_k_w': 12.5,
+                    'rth_to_sink_k_w': None,
+                    'rth_self_k_w': 10.0,
+                    'coupling_delta_t_c': 0.0,
+                    'metric_kind': 'Z_th(t)',
+                    'is_isolated': True,
+                }
+            ],
+        )
+        with open(out_tr, 'r', encoding='utf-8') as f:
+            tr_html = f.read()
+
+        assert "Z_th(t)" in tr_html
+        assert "R_th,self" not in tr_html
+        assert "R_th,pad-&gt;sink" not in tr_html
+
+    def test_interactive_mode_switcher_and_streamlined_current_path(self, temp_dir):
+        import numpy as np
+
+        T = create_uniform_temperature(2, 4, 4, temperature=50.0)
+        j_map = np.zeros((2, 4, 4), dtype=np.float64)
+        j_map[0, 1, 1] = 25.0
+        q_map = np.zeros((2, 4, 4), dtype=np.float64)
+        q_map[0, 1, 1] = 0.01
+
+        payload = build_interactive_heatmap_payload(
+            T,
+            amb=25.0,
+            layer_names=['F.Cu', 'B.Cu'],
+            res_mm=0.5,
+            current_density_map=j_map,
+            joule_loss_map=q_map,
+        )
+
+        out = write_html_report(
+            settings={'power_str': '1.0', 'time': 10.0, 'amb': 25.0, 'res': 0.5},
+            stack_info={},
+            stackup_derived={
+                'total_thick_mm_used': 1.6,
+                'stack_board_thick_mm': 1.6,
+                'copper_thickness_mm_used': [0.035, 0.035],
+                'gap_mm_used': [1.53],
+                'gap_fallback_used': False,
+            },
+            pad_power=[],
+            layer_names=['F.Cu', 'B.Cu'],
+            preview_path=None,
+            heatmap_path=None,
+            out_dir=temp_dir,
+            interactive_heatmap=payload,
+            electrical_summary={
+                'total_loss_w': 0.5,
+                'warnings': [],
+                'nets': [
+                    {
+                        'net': '+5V',
+                        'net_name': '+5V',
+                        'terminal_count': 2,
+                        'source_current_a': 5.0,
+                        'sink_current_a': 5.0,
+                        'current_balance_a': 0.0,
+                        'total_loss_w': 0.5,
+                        'max_node_power_w': 0.01,
+                        'effective_resistance_ohm': 0.02,
+                        'equivalent_voltage_drop_v': 0.1,
+                        'pad_resistance_ohm': 0.02,
+                        'p99_current_density_a_mm2': 18.5,
+                        'max_current_density_a_mm2': 25.0,
+                        'copper_cell_count': 40,
+                        'edge_count': 70,
+                        'via_edge_count': 2,
+                        'connected_component_count': 1,
+                        'terminal_diagnostics': [
+                            {
+                                'name': 'U1.1',
+                                'net_name': '+5V',
+                                'bus_name': 'LoadBus (To)',
+                                'current_a': -3.0,
+                                'share_pct': 60.0,
+                                'layer': 'F.Cu',
+                                'x_mm': 5.0,
+                                'y_mm': 5.0,
+                                'cell_count': 4,
+                                'component_ids': [0],
+                                'mean_potential_v': 0.0,
+                            },
+                            {
+                                'name': 'U1.2',
+                                'net_name': '+5V',
+                                'bus_name': 'LoadBus (To)',
+                                'current_a': -2.0,
+                                'share_pct': 40.0,
+                                'layer': 'F.Cu',
+                                'x_mm': 6.0,
+                                'y_mm': 5.0,
+                                'cell_count': 4,
+                                'component_ids': [0],
+                                'mean_potential_v': 0.0,
+                            },
+                        ],
+                        'top_vias': [
+                            {
+                                'net_name': '+5V',
+                                'x_mm': 3.0,
+                                'y_mm': 5.0,
+                                'drill_mm': 0.3,
+                                'layers': 'F.Cu-B.Cu',
+                                'current_a': 3.2,
+                                'current_density_a_mm2': 142.5,
+                                'power_w': 0.012,
+                            },
+                            {
+                                'net_name': '+5V',
+                                'x_mm': 4.0,
+                                'y_mm': 5.0,
+                                'drill_mm': 0.4,
+                                'layers': 'F.Cu-B.Cu',
+                                'current_a': 1.8,
+                                'current_density_a_mm2': 45.0,
+                                'power_w': 0.004,
+                            },
+                        ],
+                        'primitive_diagnostics': [
+                            {
+                                'net_name': '+5V',
+                                'primitive_type': 'Track',
+                                'layer': 'F.Cu',
+                                'count': 2,
+                                'track_length_mm': 10.0,
+                                'track_width_min_mm': 1.0,
+                                'track_width_avg_mm': 1.0,
+                                'track_width_max_mm': 1.0,
+                                'bbox_area_mm2': 10.0,
+                                'mapped_cell_count': 40,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        with open(out, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        # Interactive mode switcher HTML & JS
+        assert "id='heatmap-mode-select'" in content
+        assert "Temperature (°C)" in content
+        assert "Current Density (A/mm²)" in content
+        assert "Joule Loss (mW/mm²)" in content
+        assert "modeSel.addEventListener('change'" in content
+        assert "PLASMA_STOPS" in content
+        assert "current_density_layers" in content
+        assert "joule_loss_layers" in content
+
+        # Streamlined Current Path Diagnostics
+        assert "P99 J" in content
+        assert "Peak J" in content
+        assert "18.50 A/mm²" in content
+        assert "25.00 A/mm²" in content
+        assert "Share (%)" in content
+        assert "60.0%" in content
+        assert "40.0%" in content
+        assert "Barrel J" in content
+        assert "142.50 A/mm²" in content
+        assert "High (&gt;100 A/mm²)" in content
+        assert "45.00 A/mm²" in content
+        assert "<details><summary>Mapped KiCad Primitives (1)</summary>" in content
+        assert "Current Heating" not in content

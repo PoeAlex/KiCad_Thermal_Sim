@@ -925,3 +925,125 @@ def build_sparse_power_vector(
         values = np.empty(0, dtype=np.float64)
     spv_cls = SparsePowerVector if sparse_power_cls is None else sparse_power_cls
     return spv_cls(indices=indices, values=values, size=total_nodes)
+
+
+def _parse_pad_power_entry(pwr: Any) -> Tuple[Optional[float], bool, str]:
+    """Parse a pad power entry into ``(numeric_w, is_pwl, power_label)``."""
+    if pwr is None:
+        return None, False, "n/a"
+    if isinstance(pwr, (int, float, np.integer, np.floating)) and not isinstance(pwr, bool):
+        val = float(pwr)
+        if math.isfinite(val):
+            return val, False, f"{val:.4f} W"
+        return None, False, str(pwr)
+    if isinstance(pwr, str):
+        stripped = pwr.strip()
+        if not stripped:
+            return None, False, "n/a"
+        try:
+            val = float(stripped)
+            if math.isfinite(val):
+                return val, False, f"{val:.4f} W"
+        except ValueError:
+            pass
+        return None, True, stripped
+    return None, True, str(pwr)
+
+
+def compute_pad_rth_metrics(
+    T_final: np.ndarray,
+    pad_contributions: Sequence[SparsePadContribution],
+    pad_power: Sequence[Tuple[str, Any]],
+    amb: float,
+    *,
+    steady_state: bool = False,
+    heatsink_temp_c: Optional[float] = None,
+    joule_loss_w: float = 0.0,
+    self_rth_by_pad: Optional[Dict[int, float]] = None,
+) -> List[Dict[str, Any]]:
+    """Compute per-pad effective/peak/self thermal resistance (or transient Z_th(t)) metrics."""
+    T_flat = np.asarray(T_final, dtype=np.float64).reshape(-1)
+    amb_f = float(amb)
+    sink_f = float(heatsink_temp_c) if heatsink_temp_c is not None else None
+    metric_kind = "R_th" if steady_state else "Z_th(t)"
+
+    parsed_entries: List[Tuple[int, str, SparsePadContribution, Optional[float], str]] = []
+    n_active_const = 0
+    n_pwl = 0
+    for idx, (name, pwr) in enumerate(pad_power):
+        if idx >= len(pad_contributions):
+            continue
+        contribution = pad_contributions[idx]
+        if contribution.indices.size == 0:
+            continue
+        power_val, is_pwl, power_label = _parse_pad_power_entry(pwr)
+        if power_val is not None and power_val > 0.0:
+            n_active_const += 1
+        elif is_pwl:
+            n_pwl += 1
+        parsed_entries.append((idx, str(name), contribution, power_val, power_label))
+
+    is_isolated = (
+        n_active_const == 1
+        and n_pwl == 0
+        and float(joule_loss_w or 0.0) <= 1e-9
+    )
+
+    metrics: List[Dict[str, Any]] = []
+    for idx, name, contribution, power_val, power_label in parsed_entries:
+        indices = np.asarray(contribution.indices, dtype=np.int64)
+        t_cells = T_flat[indices]
+        weights = np.asarray(contribution.weights, dtype=np.float64)
+        w_sum = float(np.sum(weights)) if weights.size == t_cells.size else 0.0
+        t_avg_c = (
+            float(np.sum(t_cells * weights) / w_sum)
+            if w_sum > 0.0
+            else float(np.mean(t_cells))
+        )
+        t_max_c = float(np.max(t_cells))
+        delta_t_avg_c = t_avg_c - amb_f
+        delta_t_max_c = t_max_c - amb_f
+
+        if power_val is not None and power_val > 0.0:
+            power_w: Optional[float] = float(power_val)
+            rth_eff_k_w: Optional[float] = delta_t_avg_c / power_w
+            rth_peak_k_w: Optional[float] = delta_t_max_c / power_w
+            rth_to_sink_k_w: Optional[float] = (
+                (t_avg_c - sink_f) / power_w if sink_f is not None else None
+            )
+        else:
+            power_w = 0.0 if power_val is not None else None
+            rth_eff_k_w = None
+            rth_peak_k_w = None
+            rth_to_sink_k_w = None
+
+        if self_rth_by_pad is not None and idx in self_rth_by_pad:
+            rth_self_k_w: Optional[float] = float(self_rth_by_pad[idx])
+        elif is_isolated and rth_eff_k_w is not None:
+            rth_self_k_w = rth_eff_k_w
+        else:
+            rth_self_k_w = None
+
+        if rth_self_k_w is not None and power_w is not None and power_w > 0.0:
+            coupling_delta_t_c: Optional[float] = delta_t_avg_c - rth_self_k_w * power_w
+        else:
+            coupling_delta_t_c = None
+
+        metrics.append({
+            "name": name,
+            "power_w": power_w,
+            "power_label": power_label,
+            "t_avg_c": t_avg_c,
+            "t_max_c": t_max_c,
+            "delta_t_avg_c": delta_t_avg_c,
+            "delta_t_max_c": delta_t_max_c,
+            "rth_eff_k_w": rth_eff_k_w,
+            "rth_peak_k_w": rth_peak_k_w,
+            "rth_to_sink_k_w": rth_to_sink_k_w,
+            "rth_self_k_w": rth_self_k_w,
+            "coupling_delta_t_c": coupling_delta_t_c,
+            "metric_kind": metric_kind,
+            "is_isolated": bool(is_isolated),
+        })
+
+    return metrics

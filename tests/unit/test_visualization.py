@@ -654,6 +654,8 @@ class TestFastLargeGridPngExport:
         recorded_imshow.clear()
         recorded_titles.clear()
         q = np.zeros((2, 1200, 1200), dtype=np.float64)
+        q[0, 50, 50] = 1e-4
+        q[0, 1150, 1150] = 1e-4
         q[0, 500, 600] = 0.012345  # 12.345 mW/cell
         out_j = save_joule_loss_map(
             q, 2, 1200, 1200, ["F.Cu", "B.Cu"], out_dir=temp_dir
@@ -774,6 +776,8 @@ class TestSaveCurrentDensityMap:
         from ThermalSim.visualization import save_current_density_map
 
         j_map = np.zeros((2, 1200, 1200), dtype=np.float32)
+        j_map[0, 50, 50] = 1.0
+        j_map[0, 1150, 1150] = 1.0
         j_map[0, 321, 654] = 42.5
         j_map[1, 100, 200] = 12.25
 
@@ -800,5 +804,166 @@ class TestSaveCurrentDensityMap:
             assert fh.read(4) == b"\x89PNG"
         assert len(recorded_imshow) == 2
         assert all(shape == (600, 600) and extent == [-0.5, 1199.5, 1199.5, -0.5] for shape, extent in recorded_imshow)
-        assert any("42.50 A/mm^2" in title for title in recorded_titles)
-        assert any("12.25 A/mm^2" in title for title in recorded_titles)
+        assert any("42.50 A/mm^2" in title and "P99:" in title and "Peak:" in title for title in recorded_titles)
+        assert any("12.25 A/mm^2" in title and "P99:" in title and "Peak:" in title for title in recorded_titles)
+
+    def test_v051_zero_masking_p99_scaling_autocrop_and_copper_mask(self, temp_dir, monkeypatch):
+        """save_current_density_map masks zeros to #f3f4f6, uses P99 vmax+extend, auto-crops, and draws copper_mask."""
+        import matplotlib.axes
+        import matplotlib.colors
+        import matplotlib.pyplot as plt
+        from ThermalSim.visualization import save_current_density_map
+
+        j_map = np.zeros((2, 200, 200), dtype=np.float32)
+        # Localized 20x20 active trace (<60% of 200x200) with 200 uniform cells at 10.0 and 1 spike at 100.0
+        j_map[0, 40:60, 40:50] = 10.0
+        j_map[0, 50, 45] = 100.0
+        copper_mask = np.zeros((2, 200, 200), dtype=bool)
+        copper_mask[0, 35:65, 35:65] = True
+
+        recorded_calls = []
+        recorded_cbars = []
+        recorded_titles = []
+        recorded_suptitles = []
+        orig_imshow = matplotlib.axes.Axes.imshow
+        orig_colorbar = plt.colorbar
+        orig_set_title = matplotlib.axes.Axes.set_title
+        orig_suptitle = matplotlib.figure.Figure.suptitle
+
+        def spy_imshow(self, X, *args, **kwargs):
+            recorded_calls.append({
+                "shape": np.asarray(X).shape,
+                "masked": np.ma.isMaskedArray(X),
+                "bad": kwargs["cmap"].get_bad() if kwargs.get("cmap") is not None else None,
+                "vmax": kwargs.get("vmax"),
+            })
+            return orig_imshow(self, X, *args, **kwargs)
+
+        def spy_colorbar(mappable, *args, **kwargs):
+            recorded_cbars.append(kwargs.get("extend"))
+            return orig_colorbar(mappable, *args, **kwargs)
+
+        def spy_set_title(self, label, *args, **kwargs):
+            recorded_titles.append(label)
+            return orig_set_title(self, label, *args, **kwargs)
+
+        def spy_suptitle(self, t, *args, **kwargs):
+            recorded_suptitles.append(t)
+            return orig_suptitle(self, t, *args, **kwargs)
+
+        monkeypatch.setattr(matplotlib.axes.Axes, "imshow", spy_imshow)
+        monkeypatch.setattr(plt, "colorbar", spy_colorbar)
+        monkeypatch.setattr(matplotlib.axes.Axes, "set_title", spy_set_title)
+        monkeypatch.setattr(matplotlib.figure.Figure, "suptitle", spy_suptitle)
+
+        out = save_current_density_map(
+            j_map, ["F.Cu", "B.Cu"], out_dir=temp_dir, copper_mask=copper_mask
+        )
+        assert out is not None and os.path.exists(out)
+
+        # Auto-cropped bounding box: rows 40..59 + pad 8 -> 32..68 (36), cols 40..49 + pad 8 -> 32..58 (26)
+        assert recorded_calls[0]["shape"] == (36, 26)
+        assert recorded_calls[0]["masked"] is True
+        expected_gray = matplotlib.colors.to_rgba("#f3f4f6")
+        assert tuple(recorded_calls[0]["bad"]) == pytest.approx(expected_gray)
+        # P99 should clamp vmax near 10.0 rather than 100.0, with extend="max"
+        assert recorded_calls[0]["vmax"] < 20.0
+        assert recorded_cbars[0] == "max"
+        assert any("cropped to active path" in s for s in recorded_suptitles)
+        # Copper underlay was drawn as an additional masked imshow call on F.Cu
+        assert len(recorded_calls) == 3
+        assert any("P99:" in t and "Peak: 100.00 A/mm^2" in t for t in recorded_titles)
+
+    def test_v051_joule_loss_map_masked_p99_autocrop_and_copper_mask(self, temp_dir, monkeypatch):
+        """save_joule_loss_map masks zero cells, uses P99 scaling + extend='max', and auto-crops."""
+        import matplotlib.axes
+        import matplotlib.colors
+        import matplotlib.pyplot as plt
+        from ThermalSim.visualization import save_joule_loss_map
+
+        q = np.zeros((2, 200, 200), dtype=np.float64)
+        q[0, 80:100, 80:95] = 0.002  # 2.000 mW/cell
+        q[0, 90, 88] = 0.050          # 50.000 mW/cell spike
+        cm = np.zeros((2, 200, 200), dtype=bool)
+        cm[0, 75:105, 75:105] = True
+
+        recorded_calls = []
+        recorded_cbars = []
+        recorded_titles = []
+        orig_imshow = matplotlib.axes.Axes.imshow
+        orig_colorbar = plt.colorbar
+        orig_set_title = matplotlib.axes.Axes.set_title
+
+        def spy_imshow(self, X, *args, **kwargs):
+            recorded_calls.append({
+                "shape": np.asarray(X).shape,
+                "masked": np.ma.isMaskedArray(X),
+                "bad": kwargs["cmap"].get_bad() if kwargs.get("cmap") is not None else None,
+                "vmax": kwargs.get("vmax"),
+            })
+            return orig_imshow(self, X, *args, **kwargs)
+
+        def spy_colorbar(mappable, *args, **kwargs):
+            recorded_cbars.append(kwargs.get("extend"))
+            return orig_colorbar(mappable, *args, **kwargs)
+
+        def spy_set_title(self, label, *args, **kwargs):
+            recorded_titles.append(label)
+            return orig_set_title(self, label, *args, **kwargs)
+
+        monkeypatch.setattr(matplotlib.axes.Axes, "imshow", spy_imshow)
+        monkeypatch.setattr(plt, "colorbar", spy_colorbar)
+        monkeypatch.setattr(matplotlib.axes.Axes, "set_title", spy_set_title)
+
+        out = save_joule_loss_map(
+            q, 2, 200, 200, ["F.Cu", "B.Cu"], res_mm=0.5, out_dir=temp_dir, copper_mask=cm
+        )
+        assert out is not None and os.path.exists(out)
+        assert recorded_calls[0]["shape"] == (36, 31)
+        assert recorded_calls[0]["masked"] is True
+        assert tuple(recorded_calls[0]["bad"]) == pytest.approx(matplotlib.colors.to_rgba("#f3f4f6"))
+        assert recorded_calls[0]["vmax"] < 0.01
+        assert recorded_cbars[0] == "max"
+        assert any("P99:" in t and "50.000 mW/cell" in t for t in recorded_titles)
+
+
+class TestInteractivePayloadElectricalLayers:
+    """Tests for v0.5.1 interactive payload current_density_map and joule_loss_map."""
+
+    def test_payload_includes_downsampled_current_density_and_joule_loss(self):
+        T = np.full((2, 6, 8), 30.0, dtype=np.float64)
+        j_map = np.zeros((2, 6, 8), dtype=np.float64)
+        j_map[0, 1, 2] = 15.25
+        j_map[0, 4, 5] = 44.5
+        j_map[1, 0, 0] = 3.0
+
+        # 0.01 W/cell on 0.5 mm grid -> 0.01 * 1000 / 0.25 = 40.0 mW/mm^2
+        q_map = np.zeros((2, 6, 8), dtype=np.float64)
+        q_map[0, 4, 5] = 0.01
+
+        payload = build_interactive_heatmap_payload(
+            T,
+            amb=25.0,
+            layer_names=["F.Cu", "B.Cu"],
+            res_mm=0.5,
+            show_all=True,
+            max_dim=4,  # stride = ceil(8 / 4) = 2 -> 3x4 output
+            current_density_map=j_map,
+            joule_loss_map=q_map,
+        )
+
+        assert payload["downsample_stride"] == 2
+        assert payload["current_density_max"] == 44.5
+        assert payload["current_density_p99"] > 0.0
+        assert len(payload["current_density_layers"]) == 2
+        assert len(payload["current_density_layers"][0]) == 3
+        assert len(payload["current_density_layers"][0][0]) == 4
+        assert payload["current_density_layers"][0][4 // 2][5 // 2] == 44.5
+        assert payload["current_density_layers"][1][0][0] == 3.0
+
+        assert payload["joule_loss_max"] == 40.0
+        assert payload["joule_loss_p99"] == 40.0
+        assert len(payload["joule_loss_layers"]) == 2
+        assert len(payload["joule_loss_layers"][0]) == 3
+        assert len(payload["joule_loss_layers"][0][0]) == 4
+        assert payload["joule_loss_layers"][0][4 // 2][5 // 2] == 40.0
