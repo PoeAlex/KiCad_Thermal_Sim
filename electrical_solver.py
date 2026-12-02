@@ -6,9 +6,11 @@ solves the copper potential for configured pad currents and converts the edge
 losses into a thermal heat-source vector.
 """
 
+import concurrent.futures
 from dataclasses import dataclass, field
 import math
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import os
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -37,8 +39,8 @@ from .geometry_mapper import (
 )
 from .stackup_parser import parse_stackup_from_board_file
 
-_ELECTRICAL_ITERATIVE_NODE_THRESHOLD = 150_000
-_ELECTRICAL_ITERATIVE_RTOL = 1e-8
+_ELECTRICAL_ITERATIVE_NODE_THRESHOLD = 25_000
+_ELECTRICAL_ITERATIVE_RTOL = 1e-6
 _ELECTRICAL_ITERATIVE_MAXITER = 4000
 
 
@@ -310,6 +312,22 @@ class ElectricalNetSummary:
 
 
 @dataclass
+class ElectricalGeometryBundle:
+    """Reusable rasterized electrical geometry and via conductance maps for active nets."""
+
+    net_masks: Dict[str, np.ndarray]
+    via_masks: Dict[str, np.ndarray]
+    via_g_maps: Dict[str, Optional[np.ndarray]]
+    width_scales: Dict[str, np.ndarray]
+    planar_masks: Dict[str, np.ndarray]
+    via_owner_maps: Dict[str, np.ndarray]
+    via_records: Dict[str, List[_ViaRecord]]
+    primitive_summaries: Dict[str, List[ElectricalPrimitiveDiagnostics]]
+    collision_count: int
+    relevant_nets: Set[str]
+
+
+@dataclass
 class ElectricalResult:
     """
     Result of the electrical Joule-heating solve.
@@ -326,6 +344,10 @@ class ElectricalResult:
         Blocking validation failures.
     current_density_map : np.ndarray or None
         Maximum current density (A/mm^2) across solved nets with shape ``(L, R, C)``.
+    prepared_bundle : ElectricalGeometryBundle or None
+        Cached rasterized net geometry bundle for reuse across coupling passes.
+    potentials_by_net : dict of str to np.ndarray or None
+        Solved supernode potential vectors keyed by net key for iterative warm-starts.
     """
 
     q_joule: np.ndarray
@@ -333,6 +355,8 @@ class ElectricalResult:
     warnings: List[str]
     errors: List[str]
     current_density_map: Optional[np.ndarray] = None
+    prepared_bundle: Optional[ElectricalGeometryBundle] = None
+    potentials_by_net: Optional[Dict[str, np.ndarray]] = None
 
     @property
     def valid(self) -> bool:
@@ -414,6 +438,9 @@ def solve_electrical_heating(
     cancel_check: Optional[Callable[[], bool]] = None,
     equipotential_buses: Optional[List[EquipotentialBus]] = None,
     temperature_field: Optional[np.ndarray] = None,
+    prepared_bundle: Optional[ElectricalGeometryBundle] = None,
+    initial_potentials: Optional[Dict[str, np.ndarray]] = None,
+    max_workers: Optional[int] = None,
 ) -> ElectricalResult:
     """
     Solve electrical DC current flow and return Joule heat per thermal node.
@@ -434,6 +461,12 @@ def solve_electrical_heating(
         Multi-pad equipotential bus groups sharing current naturally by copper resistance.
     temperature_field : np.ndarray, optional
         Optional 3D ``(L, R, C)`` board temperature field in Celsius for local copper TCR.
+    prepared_bundle : ElectricalGeometryBundle, optional
+        Cached geometry bundle from a previous solve to skip geometry rasterization.
+    initial_potentials : dict of str to np.ndarray, optional
+        Per-net supernode potential warm-starts from a previous coupling pass.
+    max_workers : int, optional
+        Optional thread pool size override for solving multiple independent nets.
 
     Returns
     -------
@@ -507,73 +540,146 @@ def solve_electrical_heating(
     if errors:
         return ElectricalResult(q_total, summaries, warnings, errors)
 
-    mask_progress_cb = None
-    if progress_callback is not None:
-        def _mask_progress(done, total, msg):
-            scaled = int(50 * done / max(1, total))
-            tracker.emit(scaled, 100, msg, force=True)
-        mask_progress_cb = _mask_progress
+    if (
+        prepared_bundle is not None
+        and relevant_nets.issubset(prepared_bundle.relevant_nets)
+    ):
+        bundle = prepared_bundle
+        tracker.emit(50, 100, "Reusing cached electrical geometry...", force=True)
+    else:
+        mask_progress_cb = None
+        if progress_callback is not None:
+            def _mask_progress(done, total, msg):
+                scaled = int(50 * done / max(1, total))
+                tracker.emit(scaled, 100, msg, force=True)
+            mask_progress_cb = _mask_progress
 
-    (
-        net_masks,
-        via_masks,
-        via_g_maps,
-        width_scales,
-        via_records,
-        primitive_summaries,
-        collision_count,
-        planar_masks,
-        via_owner_maps,
-    ) = _build_relevant_net_bundle(
-        board,
-        config,
-        relevant_nets,
-        progress_callback=mask_progress_cb,
-        cancel_check=cancel_check,
-        compute_via_conductance=True,
-    )
-    if collision_count:
+        (
+            net_masks,
+            via_masks,
+            via_g_maps,
+            width_scales,
+            via_records,
+            primitive_summaries,
+            collision_count,
+            planar_masks,
+            via_owner_maps,
+        ) = _build_relevant_net_bundle(
+            board,
+            config,
+            relevant_nets,
+            progress_callback=mask_progress_cb,
+            cancel_check=cancel_check,
+            compute_via_conductance=True,
+        )
+        bundle = ElectricalGeometryBundle(
+            net_masks=net_masks,
+            via_masks=via_masks,
+            via_g_maps=via_g_maps,
+            width_scales=width_scales,
+            planar_masks=planar_masks,
+            via_owner_maps=via_owner_maps,
+            via_records=via_records,
+            primitive_summaries=primitive_summaries,
+            collision_count=collision_count,
+            relevant_nets=set(relevant_nets),
+        )
+
+    if bundle.collision_count:
         errors.append(
             "Copper cells from multiple active nets overlap at the current "
-            f"resolution ({collision_count} grid cells). Use a finer resolution."
+            f"resolution ({bundle.collision_count} grid cells). Use a finer resolution."
         )
         return ElectricalResult(q_total, summaries, warnings, errors)
 
     ordered_nets = list(dict.fromkeys(list(terms_by_net.keys()) + list(buses_by_net.keys())))
     total_nets = max(1, len(ordered_nets))
     current_density_map: Optional[np.ndarray] = None
-    for net_idx, key in enumerate(ordered_nets):
-        terms = terms_by_net.get(key, [])
-        buses = buses_by_net.get(key, [])
-        net_label = net_display.get(key, key)
+    potentials_by_net: Dict[str, np.ndarray] = {}
+
+    def _solve_net_for_key(net_key: str) -> ElectricalResult:
+        return _solve_one_net(
+            net_key,
+            net_display.get(net_key, net_key),
+            bundle.net_masks[net_key],
+            bundle.via_masks.get(net_key),
+            terms_by_net.get(net_key, []),
+            config,
+            bundle.primitive_summaries.get(net_key, []),
+            cancel_check=cancel_check,
+            via_g_map=bundle.via_g_maps.get(net_key),
+            buses=buses_by_net.get(net_key, []),
+            width_scale=bundle.width_scales.get(net_key),
+            via_records=bundle.via_records.get(net_key, []),
+            sigma_grid=sigma_grid,
+            planar_mask=bundle.planar_masks.get(net_key),
+            via_owner=bundle.via_owner_maps.get(net_key),
+            initial_potentials=(
+                initial_potentials.get(net_key)
+                if initial_potentials is not None
+                else None
+            ),
+        )
+
+    if max_workers is None:
+        workers = min(len(ordered_nets), os.cpu_count() or 1, 8)
+    else:
+        workers = min(len(ordered_nets), max(1, int(max_workers)))
+
+    results_by_key: Dict[str, ElectricalResult] = {}
+    if len(ordered_nets) <= 1 or workers <= 1:
+        for net_idx, key in enumerate(ordered_nets):
+            net_label = net_display.get(key, key)
+            tracker.emit(
+                50 + int(50 * net_idx / total_nets),
+                100,
+                f"Solving electrical net {net_idx + 1} / {total_nets} ({net_label})...",
+                force=True,
+            )
+            copper_mask = bundle.net_masks.get(key)
+            if copper_mask is None or not np.any(copper_mask):
+                continue
+            results_by_key[key] = _solve_net_for_key(key)
+    else:
         tracker.emit(
-            50 + int(50 * net_idx / total_nets),
+            50,
             100,
-            f"Solving electrical net {net_idx + 1} / {total_nets} ({net_label})...",
+            f"Solving electrical nets ({total_nets} nets, {workers} workers)...",
             force=True,
         )
-        copper_mask = net_masks.get(key)
-        if copper_mask is None or not np.any(copper_mask):
+        completed_count = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_info: Dict[concurrent.futures.Future, Tuple[str, str]] = {}
+            for key in ordered_nets:
+                net_label = net_display.get(key, key)
+                copper_mask = bundle.net_masks.get(key)
+                if copper_mask is None or not np.any(copper_mask):
+                    completed_count += 1
+                    continue
+                fut = executor.submit(_solve_net_for_key, key)
+                future_to_info[fut] = (key, net_label)
+            try:
+                for fut in concurrent.futures.as_completed(future_to_info):
+                    key, net_label = future_to_info[fut]
+                    results_by_key[key] = fut.result()
+                    completed_count += 1
+                    tracker.emit(
+                        50 + int(50 * completed_count / total_nets),
+                        100,
+                        f"Solving electrical net {completed_count} / {total_nets} ({net_label})...",
+                        force=True,
+                    )
+            except Exception:
+                for pending in future_to_info:
+                    pending.cancel()
+                raise
+
+    for key in ordered_nets:
+        result = results_by_key.get(key)
+        if result is None:
+            net_label = net_display.get(key, key)
             errors.append(f"Net {net_label} has no mapped copper.")
             continue
-
-        result = _solve_one_net(
-            key,
-            net_label,
-            copper_mask,
-            via_masks.get(key),
-            terms,
-            config,
-            primitive_summaries.get(key, []),
-            cancel_check=cancel_check,
-            via_g_map=via_g_maps.get(key),
-            buses=buses,
-            width_scale=width_scales.get(key),
-            via_records=via_records.get(key, []),
-            sigma_grid=sigma_grid,
-            planar_mask=planar_masks.get(key),
-            via_owner=via_owner_maps.get(key),
-        )
         q_total += result.q_joule
         summaries.extend(result.net_summaries)
         warnings.extend(result.warnings)
@@ -583,6 +689,8 @@ def solve_electrical_heating(
                 current_density_map = result.current_density_map.copy()
             else:
                 np.maximum(current_density_map, result.current_density_map, out=current_density_map)
+        if result.potentials_by_net:
+            potentials_by_net.update(result.potentials_by_net)
 
     tracker.emit(100, 100, "Electrical solve complete.", force=True)
     return ElectricalResult(
@@ -591,6 +699,8 @@ def solve_electrical_heating(
         warnings,
         errors,
         current_density_map=current_density_map,
+        prepared_bundle=bundle,
+        potentials_by_net=potentials_by_net,
     )
 
 
@@ -630,6 +740,7 @@ def _solve_one_net(
     sigma_grid: Optional[np.ndarray] = None,
     planar_mask: Optional[np.ndarray] = None,
     via_owner: Optional[np.ndarray] = None,
+    initial_potentials: Optional[np.ndarray] = None,
 ) -> ElectricalResult:
     """Solve one isolated net and return a full-size heat vector."""
     layer_count = len(config.copper_ids)
@@ -639,27 +750,56 @@ def _solve_one_net(
     errors: List[str] = []
     warnings: List[str] = []
 
-    flat_mask = copper_mask.reshape(-1)
-    global_indices = np.flatnonzero(flat_mask)
-    node_count = int(global_indices.size)
+    any_copper_2d = np.any(copper_mask, axis=0)
+    if not np.any(any_copper_2d):
+        errors.append(f"Net {net_name} has no active copper nodes.")
+        return ElectricalResult(q_full, [], warnings, errors)
+
+    r_idx = np.flatnonzero(np.any(any_copper_2d, axis=1))
+    c_idx = np.flatnonzero(np.any(any_copper_2d, axis=0))
+    r0 = int(r_idx[0])
+    r1 = int(r_idx[-1]) + 1
+    c0 = int(c_idx[0])
+    c1 = int(c_idx[-1]) + 1
+
+    copper_sub = copper_mask[:, r0:r1, c0:c1]
+    via_sub = via_mask[r0:r1, c0:c1] if via_mask is not None else None
+    via_g_sub = via_g_map[:, r0:r1, c0:c1] if via_g_map is not None else None
+    width_sub = width_scale[:, r0:r1, c0:c1] if width_scale is not None else None
+    planar_sub = planar_mask[:, r0:r1, c0:c1] if planar_mask is not None else None
+    via_owner_sub = via_owner[:, r0:r1, c0:c1] if via_owner is not None else None
+    sigma_sub = sigma_grid[:, r0:r1, c0:c1] if sigma_grid is not None else None
+
+    sub_rows = r1 - r0
+    sub_cols = c1 - c0
+    sub_rc = sub_rows * sub_cols
+    flat_sub = copper_sub.reshape(-1)
+    local_indices = np.flatnonzero(flat_sub)
+    node_count = int(local_indices.size)
     if node_count == 0:
         errors.append(f"Net {net_name} has no active copper nodes.")
         return ElectricalResult(q_full, [], warnings, errors)
 
-    node_ids = np.full(flat_mask.shape, -1, dtype=np.int64)
-    node_ids[global_indices] = np.arange(node_count, dtype=np.int64)
-    node_ids = node_ids.reshape(copper_mask.shape)
+    l_sub = local_indices // sub_rc
+    rem_sub = local_indices % sub_rc
+    r_sub = rem_sub // sub_cols
+    c_sub = rem_sub % sub_cols
+    global_indices = (l_sub * config.rows + (r_sub + r0)) * config.cols + (c_sub + c0)
+
+    node_ids_sub = np.full(flat_sub.shape, -1, dtype=np.int64)
+    node_ids_sub[local_indices] = np.arange(node_count, dtype=np.int64)
+    node_ids_sub = node_ids_sub.reshape(copper_sub.shape)
 
     edge_i, edge_j, edge_g, edge_axis, via_edge_count = _build_net_edges_detailed(
-        copper_mask,
-        via_mask,
-        node_ids,
+        copper_sub,
+        via_sub,
+        node_ids_sub,
         config,
-        via_g_map=via_g_map,
-        width_scale=width_scale,
-        sigma_grid=sigma_grid,
-        planar_mask=planar_mask,
-        via_owner=via_owner,
+        via_g_map=via_g_sub,
+        width_scale=width_sub,
+        sigma_grid=sigma_sub,
+        planar_mask=planar_sub,
+        via_owner=via_owner_sub,
     )
 
     merged_terms = _merge_duplicate_terminals(terms)
@@ -689,7 +829,7 @@ def _solve_one_net(
 
     term_entries: List[Tuple[CurrentTerminal, np.ndarray]] = []
     for term in merged_terms:
-        pad_nodes = _pad_node_indices(term.pad, node_ids, config)
+        pad_nodes = _pad_node_indices(term.pad, node_ids_sub, config, row_offset=r0, col_offset=c0)
         if pad_nodes.size == 0:
             errors.append(f"{term.name}: no copper cell found for current injection on net {net_name}.")
             continue
@@ -703,7 +843,7 @@ def _solve_one_net(
         pad_list: List[Tuple[Any, str, np.ndarray]] = []
         all_nodes_parts: List[np.ndarray] = []
         for pad_obj, pad_label in bus.pads:
-            pad_nodes = _pad_node_indices(pad_obj, node_ids, config)
+            pad_nodes = _pad_node_indices(pad_obj, node_ids_sub, config, row_offset=r0, col_offset=c0)
             if pad_nodes.size == 0:
                 errors.append(
                     f"{pad_label}: no copper cell found for equipotential bus "
@@ -725,8 +865,11 @@ def _solve_one_net(
     roots = np.arange(node_count, dtype=np.int64)
     for node in touched_nodes:
         roots[node] = _find(node)
-    _, supernode_of = np.unique(roots, return_inverse=True)
+    _, first_node_idx, supernode_of = np.unique(roots, return_index=True, return_inverse=True)
     super_count = int(np.max(supernode_of)) + 1 if node_count > 0 else 0
+    super_l = l_sub[first_node_idx]
+    super_r = r_sub[first_node_idx]
+    super_c = c_sub[first_node_idx]
 
     if edge_i.size:
         su = supernode_of[edge_i]
@@ -826,6 +969,12 @@ def _solve_one_net(
         lap = sp.csr_matrix((super_count, super_count), dtype=np.float64)
 
     potentials_super = np.zeros(super_count, dtype=np.float64)
+    init_pots: Optional[np.ndarray] = None
+    if initial_potentials is not None:
+        init_arr = np.asarray(initial_potentials, dtype=np.float64).reshape(-1)
+        if init_arr.shape == (super_count,) and np.all(np.isfinite(init_arr)):
+            init_pots = init_arr
+
     active_nodes = np.flatnonzero(np.abs(rhs_super) > 0.0)
     active_components = sorted({int(labels[node]) for node in active_nodes})
 
@@ -840,7 +989,18 @@ def _solve_one_net(
         try:
             sub_lap = lap[solve_nodes][:, solve_nodes]
             sub_rhs = rhs_super[solve_nodes]
-            potentials_super[solve_nodes] = _solve_electrical_system(sub_lap, sub_rhs)
+            x0_sub = (init_pots[solve_nodes] - init_pots[ref]) if init_pots is not None else None
+            node_coords_sub = (
+                super_l[solve_nodes],
+                super_r[solve_nodes],
+                super_c[solve_nodes],
+            )
+            potentials_super[solve_nodes] = _solve_electrical_system(
+                sub_lap,
+                sub_rhs,
+                node_coords=node_coords_sub,
+                x0=x0_sub,
+            )
         except Exception as exc:
             errors.append(f"Electrical solve failed for net {net_name}: {exc}")
             return ElectricalResult(q_full, [], warnings, errors)
@@ -877,16 +1037,18 @@ def _solve_one_net(
             np.add.at(i_y_sum, edge_j[y_mask], half_iy)
     i_mag = np.hypot(i_x_sum, i_y_sum)
 
-    if width_scale is not None:
-        ws_flat = np.maximum(width_scale.reshape(-1)[global_indices].astype(np.float64), 1e-6)
+    if width_sub is not None:
+        ws_flat = np.maximum(width_sub.reshape(-1)[local_indices].astype(np.float64), 1e-6)
     else:
         ws_flat = np.ones(node_count, dtype=np.float64)
-    layer_of_node = global_indices // rc
+    layer_of_node = l_sub
     t_cu_mm_of_node = np.asarray(config.t_cu, dtype=np.float64)[layer_of_node] * 1e3
     area_mm2 = np.maximum(float(config.res) * ws_flat * t_cu_mm_of_node, 1e-18)
     j_nodes = (i_mag / area_mm2).astype(np.float32)
+    current_density_sub = np.zeros(copper_sub.shape, dtype=np.float32)
+    current_density_sub.reshape(-1)[local_indices] = j_nodes
     current_density_a_mm2 = np.zeros(copper_mask.shape, dtype=np.float32)
-    current_density_a_mm2.reshape(-1)[global_indices] = j_nodes
+    current_density_a_mm2[:, r0:r1, c0:c1] = current_density_sub
     max_current_density_a_mm2 = float(np.max(j_nodes)) if j_nodes.size else 0.0
     j_nonzero = j_nodes[j_nodes > 0.0]
     p99_current_density_a_mm2 = (
@@ -988,30 +1150,44 @@ def _solve_one_net(
             gap_currents: List[float] = []
             gap_labels: List[str] = []
             total_via_power = 0.0
-            for gap_offset, g_idx in enumerate(range(vr.min_l, vr.max_l)):
-                g_ref = vr.g_per_gap[gap_offset]
-                u_ids = node_ids[g_idx, vr.rs:vr.re, vr.cs:vr.ce][vr.mask_v]
-                v_ids = node_ids[g_idx + 1, vr.rs:vr.re, vr.cs:vr.ce][vr.mask_v]
-                valid = (u_ids >= 0) & (v_ids >= 0)
-                if not np.any(valid):
-                    continue
-                u_v = u_ids[valid]
-                v_v = v_ids[valid]
-                dv = potentials[u_v] - potentials[v_v]
-                if sigma_grid is not None:
-                    s_g = sigma_grid[g_idx, vr.rs:vr.re, vr.cs:vr.ce][vr.mask_v][valid]
-                    s_g1 = sigma_grid[g_idx + 1, vr.rs:vr.re, vr.cs:vr.ce][vr.mask_v][valid]
-                    s_gap = (2.0 * s_g * s_g1) / np.maximum(s_g + s_g1, 1e-30)
-                    g_pix = g_ref * (s_gap / sigma_ref)
-                else:
-                    g_pix = g_ref
-                i_gap = float(np.sum(g_pix * dv))
-                p_gap = float(np.sum(g_pix * dv * dv))
-                gap_currents.append(abs(i_gap))
-                l0 = _layer_label(config.copper_ids[g_idx], config)
-                l1 = _layer_label(config.copper_ids[g_idx + 1], config)
-                gap_labels.append(f"{l0} -> {l1}")
-                total_via_power += p_gap
+            v_rs = max(vr.rs, r0)
+            v_re = min(vr.re, r1)
+            v_cs = max(vr.cs, c0)
+            v_ce = min(vr.ce, c1)
+            if v_rs < v_re and v_cs < v_ce:
+                mask_v_clip = vr.mask_v[
+                    (v_rs - vr.rs):(v_re - vr.rs),
+                    (v_cs - vr.cs):(v_ce - vr.cs),
+                ]
+                sub_rs = v_rs - r0
+                sub_re = v_re - r0
+                sub_cs = v_cs - c0
+                sub_ce = v_ce - c0
+                if np.any(mask_v_clip):
+                    for gap_offset, g_idx in enumerate(range(vr.min_l, vr.max_l)):
+                        g_ref = vr.g_per_gap[gap_offset]
+                        u_ids = node_ids_sub[g_idx, sub_rs:sub_re, sub_cs:sub_ce][mask_v_clip]
+                        v_ids = node_ids_sub[g_idx + 1, sub_rs:sub_re, sub_cs:sub_ce][mask_v_clip]
+                        valid = (u_ids >= 0) & (v_ids >= 0)
+                        if not np.any(valid):
+                            continue
+                        u_v = u_ids[valid]
+                        v_v = v_ids[valid]
+                        dv = potentials[u_v] - potentials[v_v]
+                        if sigma_sub is not None:
+                            s_g = sigma_sub[g_idx, sub_rs:sub_re, sub_cs:sub_ce][mask_v_clip][valid]
+                            s_g1 = sigma_sub[g_idx + 1, sub_rs:sub_re, sub_cs:sub_ce][mask_v_clip][valid]
+                            s_gap = (2.0 * s_g * s_g1) / np.maximum(s_g + s_g1, 1e-30)
+                            g_pix = g_ref * (s_gap / sigma_ref)
+                        else:
+                            g_pix = g_ref
+                        i_gap = float(np.sum(g_pix * dv))
+                        p_gap = float(np.sum(g_pix * dv * dv))
+                        gap_currents.append(abs(i_gap))
+                        l0 = _layer_label(config.copper_ids[g_idx], config)
+                        l1 = _layer_label(config.copper_ids[g_idx + 1], config)
+                        gap_labels.append(f"{l0} -> {l1}")
+                        total_via_power += p_gap
             via_current = max(gap_currents) if gap_currents else 0.0
             via_noise_tol = max(1e-12, 1e-11 * merged_abs)
             if gap_currents and via_current > via_noise_tol:
@@ -1049,14 +1225,14 @@ def _solve_one_net(
     for l_idx in range(layer_count):
         l_loss = float(layer_loss_w[l_idx])
         l_share = (100.0 * l_loss / total_loss) if total_loss > 0.0 else 0.0
-        j_layer = current_density_a_mm2[l_idx]
+        j_layer = current_density_sub[l_idx]
         l_max_j = float(np.max(j_layer)) if j_layer.size else 0.0
         j_layer_nz = j_layer[j_layer > 0.0]
         l_p99_j = float(np.percentile(j_layer_nz, 99.0)) if j_layer_nz.size else 0.0
         l_cells = int(
-            np.count_nonzero(planar_mask[l_idx])
-            if planar_mask is not None
-            else np.count_nonzero(copper_mask[l_idx])
+            np.count_nonzero(planar_sub[l_idx])
+            if planar_sub is not None
+            else np.count_nonzero(copper_sub[l_idx])
         )
         layer_diagnostics.append(ElectricalLayerDiagnostics(
             layer=_layer_label(config.copper_ids[l_idx], config),
@@ -1160,6 +1336,7 @@ def _solve_one_net(
         warnings,
         errors,
         current_density_map=current_density_a_mm2,
+        potentials_by_net={net_key: potentials_super},
     )
 
 
@@ -1177,21 +1354,124 @@ def _relative_residual(
     return float(np.linalg.norm(residual) / max(norm_b, 1e-30))
 
 
+def _build_mg_preconditioner(
+    a_csr: sp.csr_matrix,
+    node_l: np.ndarray,
+    node_r: np.ndarray,
+    node_c: np.ndarray,
+) -> spla.LinearOperator:
+    """Build a symmetric Geometric-Aggregation Galerkin Multigrid V-cycle preconditioner."""
+    levels: List[Tuple[sp.csr_matrix, np.ndarray, np.ndarray, int]] = []
+    cur_A = a_csr
+    cur_l = node_l
+    cur_r = node_r
+    cur_c = node_c
+    omega = 0.67
+
+    for lv in range(6):
+        n = int(cur_A.shape[0])
+        if n <= 3000:
+            break
+        cr = cur_r >> 1
+        cc = cur_c >> 1
+        cl = (cur_l >> 1) if (lv >= 1 and int(cur_l.max()) > 0) else cur_l
+
+        max_r = int(cr.max()) + 1
+        max_c = int(cc.max()) + 1
+        keys = (cl * max_r + cr) * max_c + cc
+        uniq_keys, agg = np.unique(keys, return_inverse=True)
+        agg32 = agg.astype(np.int32)
+        nc = int(uniq_keys.size)
+        if nc >= 0.7 * n:
+            break
+
+        diag = np.asarray(cur_A.diagonal(), dtype=np.float64)
+        omega_inv_diag = np.divide(
+            omega,
+            diag,
+            out=np.zeros_like(diag),
+            where=np.abs(diag) > 1e-30,
+        )
+        P = sp.csr_matrix(
+            (np.ones(n, dtype=np.float64), (np.arange(n, dtype=np.int32), agg32)),
+            shape=(n, nc),
+        )
+        R = P.T.tocsr()
+        next_A = (R @ cur_A @ P).tocsr()
+
+        levels.append((cur_A, omega_inv_diag, agg32, nc))
+        cur_A = next_A
+        cur_c = uniq_keys % max_c
+        tmp = uniq_keys // max_c
+        cur_r = tmp % max_r
+        cur_l = tmp // max_r
+
+    coarsest_lu = spla.splu(cur_A.tocsc())
+
+    def _v_cycle(lv_idx: int, b_vec: np.ndarray) -> np.ndarray:
+        if lv_idx >= len(levels):
+            return np.asarray(coarsest_lu.solve(b_vec), dtype=np.float64)
+        mat, w_inv_d, agg32, nc = levels[lv_idx]
+        x = w_inv_d * b_vec
+        x += w_inv_d * (b_vec - mat.dot(x))
+        res = b_vec - mat.dot(x)
+        bc = np.bincount(agg32, weights=res, minlength=nc)
+        ec = _v_cycle(lv_idx + 1, bc)
+        x += ec[agg32]
+        x += w_inv_d * (b_vec - mat.dot(x))
+        x += w_inv_d * (b_vec - mat.dot(x))
+        return x
+
+    return spla.LinearOperator(
+        a_csr.shape,
+        matvec=lambda vec: _v_cycle(0, np.asarray(vec, dtype=np.float64).reshape(-1)),
+        dtype=np.float64,
+    )
+
+
+def _run_cg(
+    matrix: sp.csr_matrix,
+    rhs: np.ndarray,
+    preconditioner: spla.LinearOperator,
+    *,
+    rtol: float,
+    maxiter: int,
+    x0: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, int]:
+    """Run SciPy CG with ``rtol``/``tol`` compatibility across SciPy versions."""
+    kwargs: Dict[str, Any] = {
+        "M": preconditioner,
+        "atol": 0.0,
+        "maxiter": maxiter,
+    }
+    if x0 is not None:
+        kwargs["x0"] = x0
+    try:
+        solution, info = spla.cg(matrix, rhs, rtol=rtol, **kwargs)
+    except TypeError:
+        solution, info = spla.cg(matrix, rhs, tol=rtol, **kwargs)
+    return np.asarray(solution, dtype=np.float64).reshape(-1), int(info)
+
+
 def _solve_electrical_system(
     sub_lap: sp.spmatrix,
     sub_rhs: np.ndarray,
     *,
     iterative_threshold: Optional[int] = None,
+    node_coords: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+    x0: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Solve one grounded connected-component Laplacian system ``A x = b``.
 
     The grounded copper-network Laplacian is symmetric positive definite.
     Solver selection order:
-    1. For large systems (``N >= iterative_threshold``), Jacobi-preconditioned
-       Conjugate Gradients (``spla.cg``) verified against a tight relative
-       residual (``<= 1e-8``).
-    2. Direct SciPy SuperLU (``spla.spsolve``) on a CSC matrix as default for
-       smaller systems and safe fallback.
+    1. For large systems (``N >= iterative_threshold``) with ``node_coords``,
+       Geometric-Aggregation Galerkin Multigrid-preconditioned Conjugate
+       Gradients (``MG-PCG``) verified against a relative residual (``<= 1e-6``).
+    2. Jacobi-preconditioned Conjugate Gradients (``spla.cg``) verified against
+       the relative residual tolerance as fallback.
+    3. Direct SciPy SuperLU (``spla.spsolve``) on a CSC matrix as default for
+       smaller systems and final safe fallback.
     """
     rhs = np.asarray(sub_rhs, dtype=np.float64).reshape(-1)
     n_nodes = int(sub_lap.shape[0])
@@ -1206,12 +1486,49 @@ def _solve_electrical_system(
         sub_lap if getattr(sub_lap, "format", None) == "csr" else sub_lap.tocsr()
     )
 
+    valid_x0: Optional[np.ndarray] = None
+    if x0 is not None:
+        x0_arr = np.asarray(x0, dtype=np.float64).reshape(-1)
+        if x0_arr.shape == (n_nodes,) and np.all(np.isfinite(x0_arr)):
+            valid_x0 = x0_arr
+
     threshold = (
         _ELECTRICAL_ITERATIVE_NODE_THRESHOLD
         if iterative_threshold is None
         else int(iterative_threshold)
     )
     if n_nodes >= threshold:
+        if node_coords is not None:
+            try:
+                node_l, node_r, node_c = node_coords
+                cur_l = np.asarray(node_l, dtype=np.int64).reshape(-1)
+                cur_r = np.asarray(node_r, dtype=np.int64).reshape(-1)
+                cur_c = np.asarray(node_c, dtype=np.int64).reshape(-1)
+                if (
+                    cur_l.shape == (n_nodes,)
+                    and cur_r.shape == (n_nodes,)
+                    and cur_c.shape == (n_nodes,)
+                ):
+                    m_mg = _build_mg_preconditioner(sub_lap_csr, cur_l, cur_r, cur_c)
+                    solution, info = _run_cg(
+                        sub_lap_csr,
+                        rhs,
+                        m_mg,
+                        rtol=1e-7,
+                        maxiter=160,
+                        x0=valid_x0,
+                    )
+                    if (
+                        info == 0
+                        and solution.shape == (n_nodes,)
+                        and np.all(np.isfinite(solution))
+                        and _relative_residual(sub_lap_csr, solution, rhs, rhs_norm)
+                        <= _ELECTRICAL_ITERATIVE_RTOL
+                    ):
+                        return solution
+            except Exception:
+                pass
+
         try:
             diag = np.asarray(sub_lap_csr.diagonal(), dtype=np.float64)
             inv_diag = np.divide(
@@ -1225,26 +1542,14 @@ def _solve_electrical_system(
                 matvec=lambda vec: inv_diag * vec,
                 dtype=np.float64,
             )
-            cg_rtol = min(_ELECTRICAL_ITERATIVE_RTOL * 0.1, 1e-9)
-            try:
-                solution, info = spla.cg(
-                    sub_lap_csr,
-                    rhs,
-                    M=preconditioner,
-                    rtol=cg_rtol,
-                    atol=0.0,
-                    maxiter=_ELECTRICAL_ITERATIVE_MAXITER,
-                )
-            except TypeError:
-                solution, info = spla.cg(
-                    sub_lap_csr,
-                    rhs,
-                    M=preconditioner,
-                    tol=cg_rtol,
-                    atol=0.0,
-                    maxiter=_ELECTRICAL_ITERATIVE_MAXITER,
-                )
-            solution = np.asarray(solution, dtype=np.float64).reshape(-1)
+            solution, info = _run_cg(
+                sub_lap_csr,
+                rhs,
+                preconditioner,
+                rtol=1e-7,
+                maxiter=_ELECTRICAL_ITERATIVE_MAXITER,
+                x0=valid_x0,
+            )
             if (
                 info == 0
                 and solution.shape == (n_nodes,)
@@ -2057,12 +2362,23 @@ def _build_net_edges(
     return edge_i, edge_j, edge_g, via_edge_count
 
 
-def _pad_node_indices(pad: Any, node_ids: np.ndarray, config: ElectricalConfig) -> np.ndarray:
-    """Return electrical node IDs under a pad."""
+def _pad_node_indices(
+    pad: Any,
+    node_ids: np.ndarray,
+    config: ElectricalConfig,
+    row_offset: int = 0,
+    col_offset: int = 0,
+) -> np.ndarray:
+    """Return electrical node IDs under a pad, clipped to an optional 2D bbox sub-grid."""
     lid_to_idx = {lid: idx for idx, lid in enumerate(config.copper_ids)}
     layers = get_pad_copper_layer_indices(pad, config.copper_ids, lid_to_idx)
     if not layers:
         return np.empty(0, dtype=np.int64)
+
+    sub_rows = int(node_ids.shape[1])
+    sub_cols = int(node_ids.shape[2])
+    r_bound = row_offset + sub_rows
+    c_bound = col_offset + sub_cols
 
     nodes = []
     if hasattr(pad, "GetSize") and hasattr(pad, "GetShape"):
@@ -2077,17 +2393,38 @@ def _pad_node_indices(pad: Any, node_ids: np.ndarray, config: ElectricalConfig) 
                 config.res,
                 layer_id=lid,
             )
-            if rs < re and cs < ce and np.any(mask_2d):
-                sub = node_ids[layer_idx, rs:re, cs:ce][mask_2d]
-                valid = sub[sub >= 0]
-                if valid.size:
-                    nodes.append(valid.reshape(-1))
+            rs_clip = max(rs, row_offset)
+            re_clip = min(re, r_bound)
+            cs_clip = max(cs, col_offset)
+            ce_clip = min(ce, c_bound)
+            if rs_clip < re_clip and cs_clip < ce_clip:
+                mask_clip = mask_2d[
+                    (rs_clip - rs):(re_clip - rs),
+                    (cs_clip - cs):(ce_clip - cs),
+                ]
+                if np.any(mask_clip):
+                    sub = node_ids[
+                        layer_idx,
+                        (rs_clip - row_offset):(re_clip - row_offset),
+                        (cs_clip - col_offset):(ce_clip - col_offset),
+                    ][mask_clip]
+                    valid = sub[sub >= 0]
+                    if valid.size:
+                        nodes.append(valid.reshape(-1))
     else:
         rs, re, cs, ce = _bbox_indices(pad.GetBoundingBox(), config)
-        if rs >= re or cs >= ce:
+        rs_clip = max(rs, row_offset)
+        re_clip = min(re, r_bound)
+        cs_clip = max(cs, col_offset)
+        ce_clip = min(ce, c_bound)
+        if rs_clip >= re_clip or cs_clip >= ce_clip:
             return np.empty(0, dtype=np.int64)
         for layer_idx in layers:
-            sub = node_ids[layer_idx, rs:re, cs:ce]
+            sub = node_ids[
+                layer_idx,
+                (rs_clip - row_offset):(re_clip - row_offset),
+                (cs_clip - col_offset):(ce_clip - col_offset),
+            ]
             valid = sub[sub >= 0]
             if valid.size:
                 nodes.append(valid.reshape(-1))

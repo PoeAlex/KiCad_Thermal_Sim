@@ -3804,3 +3804,144 @@ class TestV052PluginHeatsinkSplitAndElectricalSerialization:
         )
         assert captured["rth_kwargs"]["heatsink_mask"] is None
         assert captured["rth_kwargs"]["layer_count"] == 2
+
+
+class TestV053CouplingBundleAndWarmStart:
+    """Tests for v0.5.3 coupling-pass bundle reuse and initial_potentials forwarding in plugin."""
+
+    def test_plugin_coupling_forwards_prepared_bundle_and_initial_potentials(self, tmp_path, monkeypatch):
+        import ThermalSim.thermal_plugin as plugin_mod
+        from ThermalSim.electrical_solver import ElectricalNetSummary, ElectricalResult
+        from ThermalSim.thermal_solver import SolverResult
+        from ThermalSim.workflow import GeometryCache
+
+        suite = TestCompactLowRamPluginWiring()
+        plugin, board, pad, settings = suite._setup_plugin_env(tmp_path, monkeypatch, with_eco1=False)
+        plugin.geometry_cache = GeometryCache(cache_dir=str(tmp_path / "geom_cache"))
+
+        u2 = MockPad(
+            position=VECTOR2I(7_000_000, 5_000_000),
+            layer=F_Cu,
+            bbox=EDA_RECT(6_500_000, 4_500_000, 1_000_000, 1_000_000),
+            net_code=1,
+            net_name="VIN",
+            number="2",
+        )
+        board.Footprints()[0].Pads().append(u2)
+        d1 = plugin._pad_descriptor(board, "U1", pad)
+        d2 = plugin._pad_descriptor(board, "U1", u2)
+
+        settings["compute_engine"] = "legacy"
+        settings["steady_state"] = True
+        settings["current_enabled"] = True
+        settings["electro_thermal_coupling"] = True
+        settings["current_flows"] = [
+            {
+                "name": "FlowBus",
+                "net_name": "VIN",
+                "net_code": 1,
+                "total_current_a": 10.0,
+                "from_sharing": "equipotential",
+                "to_sharing": "equipotential",
+                "from_pads": [d1],
+                "to_pads": [d2],
+            }
+        ]
+
+        sentinel_bundle = object()
+        pot_pass1 = {"net:1": np.array([0.1, 0.2], dtype=np.float64)}
+        pot_pass2 = {"net:1": np.array([0.2, 0.3], dtype=np.float64)}
+        recorded_calls = []
+
+        def spy_solve_electrical(
+            b,
+            terminals,
+            config,
+            equipotential_buses=None,
+            temperature_field=None,
+            prepared_bundle=None,
+            initial_potentials=None,
+            **kwargs,
+        ):
+            call_idx = len(recorded_calls) + 1
+            recorded_calls.append({
+                "call_idx": call_idx,
+                "temperature_field": temperature_field,
+                "prepared_bundle": prepared_bundle,
+                "initial_potentials": initial_potentials,
+            })
+            n = len(config.copper_ids) * config.rows * config.cols
+            loss = {1: 2.0, 2: 2.4, 3: 2.41}[call_idx]
+            q = np.zeros(n, dtype=np.float64)
+            q[0] = loss
+            res_obj = ElectricalResult(
+                q_joule=q,
+                net_summaries=[ElectricalNetSummary(
+                    net_key="net:1",
+                    net_name="VIN",
+                    terminal_count=2,
+                    total_current_a=10.0,
+                    total_abs_current_a=20.0,
+                    total_loss_w=loss,
+                    max_node_power_w=loss,
+                    connected_component_count=1,
+                    source_current_a=10.0,
+                    sink_current_a=10.0,
+                    current_balance_a=0.0,
+                    effective_resistance_ohm=loss / 100.0,
+                    equivalent_voltage_drop_v=loss / 10.0,
+                    pad_resistance_ohm=None,
+                    copper_cell_count=10,
+                    edge_count=10,
+                    via_edge_count=0,
+                )],
+                warnings=[],
+                errors=[],
+            )
+            if call_idx == 1:
+                res_obj.prepared_bundle = sentinel_bundle
+                res_obj.potentials_by_net = pot_pass1
+            elif call_idx == 2:
+                res_obj.prepared_bundle = None
+                res_obj.potentials_by_net = pot_pass2
+            else:
+                res_obj.prepared_bundle = sentinel_bundle
+                res_obj.potentials_by_net = pot_pass2
+            return res_obj
+
+        def spy_run_sim(config, K, C, Q, b, hA, lc, r, c, *args, **kwargs):
+            return SolverResult(
+                T=np.full((lc, r, c), 65.0),
+                aborted=False,
+                step_counter=1,
+                total_solve_time=0.01,
+                total_factor_time=0.0,
+                factor_count=1,
+                snapshot_stats=[],
+                snapshot_files=[],
+                phase_metrics=[],
+                balance_history=[],
+                k_norm_info={},
+            )
+
+        monkeypatch.setattr(plugin_mod, "solve_electrical_heating", spy_solve_electrical)
+        monkeypatch.setattr(plugin_mod, "run_simulation", spy_run_sim)
+        monkeypatch.setattr(
+            plugin_mod,
+            "write_html_report",
+            lambda *a, **k: str(tmp_path / "rep.html"),
+        )
+
+        plugin._run_simulation(
+            board, [F_Cu, B_Cu], ["F.Cu", "B.Cu"],
+            EDA_RECT(0, 0, 10_000_000, 10_000_000),
+            [pad, u2], settings, {}, ["U1-1", "U1-2"],
+        )
+
+        assert len(recorded_calls) == 3
+        assert recorded_calls[0]["prepared_bundle"] is None
+        assert recorded_calls[0]["initial_potentials"] is None
+        assert recorded_calls[1]["prepared_bundle"] is sentinel_bundle
+        assert recorded_calls[1]["initial_potentials"] is pot_pass1
+        assert recorded_calls[2]["prepared_bundle"] is sentinel_bundle
+        assert recorded_calls[2]["initial_potentials"] is pot_pass2

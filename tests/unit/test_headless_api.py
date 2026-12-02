@@ -128,7 +128,7 @@ class TestHeadlessIsolationAndJson:
 
     def test_constants(self):
         assert headless_api.SCHEMA_VERSION == "1.0"
-        assert headless_api.PLUGIN_VERSION == "0.5.2"
+        assert headless_api.PLUGIN_VERSION == "0.5.3"
 
     def test_no_wx_or_gui_imports_in_ast(self):
         for mod in (headless_api, simulation_core):
@@ -2152,3 +2152,110 @@ class TestV052HeatsinkRthSplitAndElectricalDiagnostics:
         with open(os.path.join(schema_dir, "summary.schema.json"), "r", encoding="utf-8") as fh:
             summary_schema = json.load(fh)
         jsonschema.validate(res, summary_schema)
+
+
+class TestV053CouplingBundleAndWarmStart:
+    """Tests for v0.5.3 coupling-pass bundle reuse and initial_potentials forwarding."""
+
+    def test_coupling_passes_forward_prepared_bundle_and_initial_potentials(self, monkeypatch):
+        from ThermalSim.electrical_solver import ElectricalNetSummary, ElectricalResult
+
+        board = _make_board(None, with_eco1=False)
+        sentinel_bundle = object()
+        pot_pass1 = {"net:1": np.array([0.1, 0.2], dtype=np.float64)}
+        pot_pass2 = {"net:1": np.array([0.15, 0.25], dtype=np.float64)}
+        pot_pass3 = {"net:1": np.array([0.16, 0.26], dtype=np.float64)}
+        recorded_calls = []
+
+        def spy_solve_electrical(
+            b,
+            terminals,
+            config,
+            equipotential_buses=None,
+            temperature_field=None,
+            prepared_bundle=None,
+            initial_potentials=None,
+        ):
+            call_idx = len(recorded_calls) + 1
+            recorded_calls.append({
+                "call_idx": call_idx,
+                "temperature_field": temperature_field,
+                "prepared_bundle": prepared_bundle,
+                "initial_potentials": initial_potentials,
+            })
+            n = len(config.copper_ids) * config.rows * config.cols
+            q = np.zeros(n, dtype=np.float64)
+            loss = {1: 2.0, 2: 2.4, 3: 2.41}[call_idx]
+            q[0] = loss
+            res_obj = ElectricalResult(
+                q_joule=q,
+                net_summaries=[ElectricalNetSummary(
+                    net_key="net:1",
+                    net_name="VIN",
+                    terminal_count=2,
+                    total_current_a=5.0,
+                    total_abs_current_a=10.0,
+                    total_loss_w=loss,
+                    max_node_power_w=loss,
+                    connected_component_count=1,
+                    source_current_a=5.0,
+                    sink_current_a=5.0,
+                    current_balance_a=0.0,
+                    effective_resistance_ohm=loss / 25.0,
+                    equivalent_voltage_drop_v=loss / 5.0,
+                    pad_resistance_ohm=loss / 25.0,
+                    copper_cell_count=10,
+                    edge_count=10,
+                    via_edge_count=0,
+                )],
+                warnings=[],
+                errors=[],
+            )
+            if call_idx == 1:
+                res_obj.prepared_bundle = sentinel_bundle
+                res_obj.potentials_by_net = pot_pass1
+            elif call_idx == 2:
+                # Keep prepared_bundle across pass 3 even if pass 2 omits it
+                res_obj.prepared_bundle = None
+                res_obj.potentials_by_net = pot_pass2
+            else:
+                res_obj.prepared_bundle = sentinel_bundle
+                res_obj.potentials_by_net = pot_pass3
+            return res_obj
+
+        monkeypatch.setattr(headless_api, "solve_electrical_heating", spy_solve_electrical)
+
+        res = headless_api.run_headless_simulation(
+            board,
+            {
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "current_enabled": True,
+                "electro_thermal_coupling": True,
+                "current_flows": [{"from": ["U1.1"], "to": {"C1.1": 5.0}}],
+            },
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res["status"] == "ok"
+        assert len(recorded_calls) == 3
+
+        # Pass 1: cold solve
+        assert recorded_calls[0]["temperature_field"] is None
+        assert recorded_calls[0]["prepared_bundle"] is None
+        assert recorded_calls[0]["initial_potentials"] is None
+
+        # Pass 2: receives Pass 1 prepared_bundle and potentials_by_net
+        assert recorded_calls[1]["temperature_field"] is not None
+        assert recorded_calls[1]["prepared_bundle"] is sentinel_bundle
+        assert recorded_calls[1]["initial_potentials"] is pot_pass1
+
+        # Pass 3: preserves prepared_bundle and refreshes initial_potentials from Pass 2
+        assert recorded_calls[2]["temperature_field"] is not None
+        assert recorded_calls[2]["prepared_bundle"] is sentinel_bundle
+        assert recorded_calls[2]["initial_potentials"] is pot_pass2
+
+        # Ensure JSON serialization remains intact (no non-JSON fields leaked into summary)
+        json.dumps(res)

@@ -2052,3 +2052,434 @@ def test_compute_pad_rth_metrics_housing_cooled_tim_split():
     )
     assert flat_rows[0]["rth_top_to_bottom_k_w"] == pytest.approx(15.0)
     assert flat_rows[0]["rth_tim_k_w"] == pytest.approx(10.0)
+
+
+def _build_multilayer_via_laplacian(layers=2, rows=44, cols=44):
+    """Build a grounded multilayer resistor-network Laplacian with stitched vias."""
+    rc = rows * cols
+    n_total = layers * rc
+    edges_i = []
+    edges_j = []
+    edges_g = []
+
+    for l_idx in range(layers):
+        base = l_idx * rc
+        # Horizontal edges
+        r_h, c_h = np.meshgrid(np.arange(rows), np.arange(cols - 1), indexing="ij")
+        u_h = base + (r_h * cols + c_h).reshape(-1)
+        edges_i.append(u_h)
+        edges_j.append(u_h + 1)
+        edges_g.append(np.full(u_h.size, 15.0, dtype=np.float64))
+        # Vertical edges
+        r_v, c_v = np.meshgrid(np.arange(rows - 1), np.arange(cols), indexing="ij")
+        u_v = base + (r_v * cols + c_v).reshape(-1)
+        edges_i.append(u_v)
+        edges_j.append(u_v + cols)
+        edges_g.append(np.full(u_v.size, 15.0, dtype=np.float64))
+
+    # Stitched vias every 6 cells in r and c
+    vr, vc = np.meshgrid(np.arange(2, rows, 6), np.arange(2, cols, 6), indexing="ij")
+    via_rc = (vr * cols + vc).reshape(-1)
+    for l_idx in range(layers - 1):
+        u_z = l_idx * rc + via_rc
+        v_z = (l_idx + 1) * rc + via_rc
+        edges_i.append(u_z)
+        edges_j.append(v_z)
+        edges_g.append(np.full(u_z.size, 40.0, dtype=np.float64))
+
+    ei = np.concatenate(edges_i).astype(np.int64)
+    ej = np.concatenate(edges_j).astype(np.int64)
+    eg = np.concatenate(edges_g).astype(np.float64)
+    lap = sp.coo_matrix(
+        (
+            np.concatenate([eg, eg, -eg, -eg]),
+            (
+                np.concatenate([ei, ej, ei, ej]),
+                np.concatenate([ei, ej, ej, ei]),
+            ),
+        ),
+        shape=(n_total, n_total),
+    ).tocsr()
+
+    all_idx = np.arange(n_total, dtype=np.int64)
+    node_l = all_idx // rc
+    rem = all_idx % rc
+    node_r = rem // cols
+    node_c = rem % cols
+
+    solve_nodes = np.arange(1, n_total, dtype=np.int64)
+    sub_lap = lap[solve_nodes][:, solve_nodes].tocsr()
+    sub_rhs = np.zeros(solve_nodes.size, dtype=np.float64)
+    src_global = 0 * rc + 4 * cols + 4
+    sink_global = (layers - 1) * rc + (rows - 5) * cols + (cols - 5)
+    sub_rhs[src_global - 1] = 5.0
+    sub_rhs[sink_global - 1] = -5.0
+    coords = (node_l[solve_nodes], node_r[solve_nodes], node_c[solve_nodes])
+    return sub_lap, sub_rhs, coords
+
+
+def test_mg_pcg_multilayer_stitched_via_accuracy_and_warm_start(monkeypatch):
+    """MG-PCG achieves <1e-6 relative error vs SuperLU on multilayer stitched-via systems and supports warm-start x0."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=44, cols=44)
+    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+
+    cg_calls = []
+    spsolve_calls = []
+    real_cg = spla.cg
+    real_spsolve = spla.spsolve
+
+    def spy_cg(*args, **kwargs):
+        iter_count = [0]
+        user_cb = kwargs.get("callback")
+
+        def _cb(xk):
+            iter_count[0] += 1
+            if user_cb is not None:
+                user_cb(xk)
+
+        kwargs["callback"] = _cb
+        sol, info = real_cg(*args, **kwargs)
+        cg_calls.append((iter_count[0], kwargs.get("x0") is not None, kwargs.get("maxiter")))
+        return sol, info
+
+    def spy_spsolve(*args, **kwargs):
+        spsolve_calls.append(True)
+        return real_spsolve(*args, **kwargs)
+
+    monkeypatch.setattr(electrical_solver.spla, "cg", spy_cg)
+    monkeypatch.setattr(electrical_solver.spla, "spsolve", spy_spsolve)
+
+    sol_mg = _solve_electrical_system(
+        sub_lap,
+        sub_rhs,
+        iterative_threshold=100,
+        node_coords=coords,
+    )
+    rel_err = float(np.linalg.norm(sol_mg - expected) / np.linalg.norm(expected))
+    assert rel_err < 1e-6
+    assert spsolve_calls == []
+    assert len(cg_calls) == 1
+    cold_iters, has_x0, maxiter = cg_calls[0]
+    assert not has_x0
+    assert maxiter == 160
+    assert cold_iters < 80
+
+    # Warm-start from near-solution converges in significantly fewer CG iterations
+    cg_calls.clear()
+    sol_warm = _solve_electrical_system(
+        sub_lap,
+        sub_rhs,
+        iterative_threshold=100,
+        node_coords=coords,
+        x0=expected * 0.99,
+    )
+    rel_err_warm = float(np.linalg.norm(sol_warm - expected) / np.linalg.norm(expected))
+    assert rel_err_warm < 1e-6
+    assert spsolve_calls == []
+    assert len(cg_calls) == 1
+    warm_iters, has_x0_warm, _ = cg_calls[0]
+    assert has_x0_warm
+    assert warm_iters <= cold_iters
+
+
+def test_tight_2d_bbox_cropping_matches_full_grid_reference(monkeypatch):
+    """Tight 2D bbox cropping in _solve_one_net matches full-grid reference exactly."""
+    rows, cols = 40, 50
+    res = 0.5
+    config = ElectricalConfig(
+        copper_ids=[F_Cu, B_Cu],
+        rows=rows,
+        cols=cols,
+        x_min=0.0,
+        y_min=0.0,
+        res=res,
+        t_cu=np.array([35e-6, 35e-6], dtype=np.float64),
+    )
+
+    # Localized net in the middle of the board: x in [9, 17] mm, y in [7, 13] mm
+    pad_a = MockPad(
+        position=VECTOR2I(int(9.5e6), int(8.5e6)),
+        layer=F_Cu,
+        bbox=EDA_RECT(int(9.0e6), int(8.0e6), int(1.0e6), int(1.0e6)),
+        net_code=1,
+        net_name="LOC",
+        number="1",
+    )
+    pad_b = MockPad(
+        position=VECTOR2I(int(16.0e6), int(12.0e6)),
+        layer=B_Cu,
+        bbox=EDA_RECT(int(15.5e6), int(11.5e6), int(1.0e6), int(1.0e6)),
+        net_code=1,
+        net_name="LOC",
+        number="2",
+    )
+    track_f = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(int(9.5e6), int(8.2e6), int(3.5e6), int(0.6e6)),
+        start=VECTOR2I(int(9.5e6), int(8.5e6)),
+        end=VECTOR2I(int(13.0e6), int(8.5e6)),
+        width=int(0.6e6),
+        net_code=1,
+        net_name="LOC",
+    )
+    via = MockVia(
+        bbox=EDA_RECT(int(12.6e6), int(8.1e6), int(0.8e6), int(0.8e6)),
+        layers=[F_Cu, B_Cu],
+        net_code=1,
+        net_name="LOC",
+    )
+    track_b = MockTrack(
+        layer=B_Cu,
+        bbox=EDA_RECT(int(12.7e6), int(8.5e6), int(3.5e6), int(3.5e6)),
+        start=VECTOR2I(int(13.0e6), int(8.5e6)),
+        end=VECTOR2I(int(16.0e6), int(12.0e6)),
+        width=int(0.6e6),
+        net_code=1,
+        net_name="LOC",
+    )
+    zone_b = MockZone(
+        layers=[B_Cu],
+        bbox=EDA_RECT(int(14.5e6), int(10.5e6), int(2.5e6), int(2.5e6)),
+        filled=True,
+        net_code=1,
+        net_name="LOC",
+    )
+    board = MockBoard(
+        footprints=[MockFootprint(pads=[pad_a, pad_b])],
+        tracks=[track_f, via, track_b],
+        zones=[zone_b],
+    )
+    terminals = [
+        CurrentTerminal(pad_a, "J1-1", "LOC", 1, 3.0),
+        CurrentTerminal(pad_b, "J2-1", "LOC", 1, -3.0),
+    ]
+
+    # Non-uniform temperature field across the full board
+    yy, xx = np.meshgrid(np.linspace(25.0, 95.0, rows), np.linspace(25.0, 85.0, cols), indexing="ij")
+    t_field = np.stack([yy + 5.0, xx], axis=0)
+    rho_local = np.maximum(config.rho_cu * (1.0 + 0.00393 * (t_field - 20.0)), 1e-20)
+    sigma_grid = 1.0 / rho_local
+
+    # Build bundle once to run direct full-grid vs tight-bbox _solve_one_net comparison
+    (
+        net_masks,
+        via_masks,
+        via_g_maps,
+        width_scales,
+        via_records,
+        primitive_summaries,
+        collision_count,
+        planar_masks,
+        via_owner_maps,
+    ) = electrical_solver._build_relevant_net_bundle(board, config, {"C:1"})
+    assert collision_count == 0
+
+    observed_shapes = []
+    real_build_edges = electrical_solver._build_net_edges_detailed
+
+    def spy_build_edges(mask, *args, **kwargs):
+        observed_shapes.append(mask.shape)
+        return real_build_edges(mask, *args, **kwargs)
+
+    monkeypatch.setattr(electrical_solver, "_build_net_edges_detailed", spy_build_edges)
+    res_cropped = solve_electrical_heating(
+        board,
+        terminals,
+        config,
+        temperature_field=t_field,
+    )
+    assert res_cropped.valid, res_cropped.errors
+    assert len(observed_shapes) == 1
+    assert observed_shapes[0][0] == 2
+    assert observed_shapes[0][1] < rows
+    assert observed_shapes[0][2] < cols
+
+    # Force full-grid bbox in reference by adding two isolated corner cells to copper_mask
+    full_mask = net_masks["C:1"].copy()
+    full_mask[0, 0, 0] = True
+    full_mask[0, rows - 1, cols - 1] = True
+    res_full = electrical_solver._solve_one_net(
+        "C:1",
+        "LOC",
+        full_mask,
+        via_masks["C:1"],
+        terminals,
+        config,
+        primitive_summaries["C:1"],
+        via_g_map=via_g_maps["C:1"],
+        width_scale=width_scales["C:1"],
+        via_records=via_records["C:1"],
+        sigma_grid=sigma_grid,
+        planar_mask=planar_masks["C:1"],
+        via_owner=via_owner_maps["C:1"],
+    )
+    assert res_full.valid, res_full.errors
+    assert observed_shapes[1] == (2, rows, cols)
+
+    np.testing.assert_allclose(res_cropped.q_joule, res_full.q_joule, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res_cropped.total_loss_w, res_full.total_loss_w, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res_cropped.current_density_map,
+        res_full.current_density_map,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert res_cropped.net_summaries[0].effective_resistance_ohm == pytest.approx(
+        res_full.net_summaries[0].effective_resistance_ohm, rel=1e-12
+    )
+    assert res_cropped.net_summaries[0].top_vias[0].current_a == pytest.approx(
+        res_full.net_summaries[0].top_vias[0].current_a, rel=1e-12
+    )
+
+
+def test_prepared_bundle_reuse_and_warm_start_pass2(monkeypatch):
+    """Pass 2 reuses ElectricalGeometryBundle without rasterizing and warm-starts potentials."""
+    pad_a = _pad(0.25, 1.25, "1", layer=F_Cu)
+    pad_b = _pad(9.25, 1.25, "2", layer=B_Cu)
+    track_f = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(250000, 1000000, 5000000, 600000),
+        start=VECTOR2I(500000, 1500000),
+        end=VECTOR2I(5000000, 1500000),
+        width=600000,
+        net_code=1,
+        net_name="PWR",
+    )
+    via = MockVia(
+        bbox=EDA_RECT(4600000, 1100000, 800000, 800000),
+        layers=[F_Cu, B_Cu],
+        net_code=1,
+        net_name="PWR",
+    )
+    track_b = MockTrack(
+        layer=B_Cu,
+        bbox=EDA_RECT(5000000, 1000000, 4500000, 600000),
+        start=VECTOR2I(5000000, 1500000),
+        end=VECTOR2I(9500000, 1500000),
+        width=600000,
+        net_code=1,
+        net_name="PWR",
+    )
+    board = MockBoard(
+        footprints=[MockFootprint(pads=[pad_a, pad_b])],
+        tracks=[track_f, via, track_b],
+    )
+    terminals = [
+        CurrentTerminal(pad_a, "J1-1", "PWR", 1, 2.5),
+        CurrentTerminal(pad_b, "J2-1", "PWR", 1, -2.5),
+    ]
+    config = _config(layers=[F_Cu, B_Cu], rows=6, cols=12, res=1.0)
+    t_pass1 = np.full((2, 6, 12), 25.0, dtype=np.float64)
+    t_pass2 = np.full((2, 6, 12), 85.0, dtype=np.float64)
+
+    monkeypatch.setattr(electrical_solver, "_ELECTRICAL_ITERATIVE_NODE_THRESHOLD", 10)
+    res1 = solve_electrical_heating(board, terminals, config, temperature_field=t_pass1)
+    assert res1.valid, res1.errors
+    assert res1.prepared_bundle is not None
+    assert res1.potentials_by_net is not None
+    assert "C:1" in res1.potentials_by_net
+
+    res2_cold = solve_electrical_heating(board, terminals, config, temperature_field=t_pass2)
+    assert res2_cold.valid, res2_cold.errors
+
+    seen_x0 = []
+    real_solve_sys = electrical_solver._solve_electrical_system
+
+    def spy_solve_sys(sub_lap, sub_rhs, **kwargs):
+        seen_x0.append(kwargs.get("x0"))
+        return real_solve_sys(sub_lap, sub_rhs, **kwargs)
+
+    monkeypatch.setattr(
+        electrical_solver,
+        "_build_relevant_net_bundle",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("_build_relevant_net_bundle must be skipped when reusing prepared_bundle")
+        ),
+    )
+    monkeypatch.setattr(electrical_solver, "_solve_electrical_system", spy_solve_sys)
+
+    res2_warm = solve_electrical_heating(
+        board,
+        terminals,
+        config,
+        temperature_field=t_pass2,
+        prepared_bundle=res1.prepared_bundle,
+        initial_potentials=res1.potentials_by_net,
+    )
+    assert res2_warm.valid, res2_warm.errors
+    assert res2_warm.prepared_bundle is res1.prepared_bundle
+    assert len(seen_x0) == 1 and seen_x0[0] is not None
+    np.testing.assert_allclose(res2_warm.q_joule, res2_cold.q_joule, rtol=1e-7, atol=1e-12)
+    np.testing.assert_allclose(res2_warm.total_loss_w, res2_cold.total_loss_w, rtol=1e-7, atol=1e-12)
+    assert res2_warm.net_summaries[0].pad_voltage_drop_v == pytest.approx(
+        res2_cold.net_summaries[0].pad_voltage_drop_v, rel=1e-7
+    )
+
+
+def test_parallel_multi_net_solve_deterministic_order_and_parity():
+    """Parallel multi-net solve preserves deterministic ordered_nets order and matches sequential."""
+    config = ElectricalConfig(
+        copper_ids=[F_Cu],
+        rows=16,
+        cols=16,
+        x_min=0.0,
+        y_min=0.0,
+        res=1.0,
+        t_cu=np.array([35e-6], dtype=np.float64),
+    )
+    pads = []
+    tracks = []
+    terminals = []
+    for idx in range(4):
+        y_mm = 1.5 + idx * 3.0
+        y_nm = int(y_mm * 1e6)
+        net_code = idx + 1
+        net_name = f"NET_{idx + 1}"
+        p_a = _pad(1.25, y_mm, f"{idx}A", net_code=net_code, net_name=net_name)
+        p_b = _pad(13.25, y_mm, f"{idx}B", net_code=net_code, net_name=net_name)
+        pads.extend([p_a, p_b])
+        tracks.append(
+            MockTrack(
+                layer=F_Cu,
+                bbox=EDA_RECT(1000000, y_nm - 300000, 13000000, 600000),
+                start=VECTOR2I(1250000, y_nm),
+                end=VECTOR2I(13250000, y_nm),
+                width=600000,
+                net_code=net_code,
+                net_name=net_name,
+            )
+        )
+        current = 1.5 * (idx + 1)
+        terminals.append(CurrentTerminal(p_a, f"J{idx}-1", net_name, net_code, current))
+        terminals.append(CurrentTerminal(p_b, f"J{idx}-2", net_name, net_code, -current))
+
+    board = MockBoard(footprints=[MockFootprint(pads=pads)], tracks=tracks)
+
+    res_seq = solve_electrical_heating(board, terminals, config, max_workers=1)
+    events = []
+    res_par = solve_electrical_heating(
+        board,
+        terminals,
+        config,
+        progress_callback=lambda done, total, msg: events.append((done, total, msg)) or True,
+        max_workers=4,
+    )
+
+    assert res_seq.valid and res_par.valid
+    assert [s.net_key for s in res_seq.net_summaries] == ["C:1", "C:2", "C:3", "C:4"]
+    assert [s.net_key for s in res_par.net_summaries] == ["C:1", "C:2", "C:3", "C:4"]
+    np.testing.assert_allclose(res_par.q_joule, res_seq.q_joule, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res_par.total_loss_w, res_seq.total_loss_w, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res_par.current_density_map, res_seq.current_density_map, rtol=1e-12, atol=1e-12
+    )
+    for s_par, s_seq in zip(res_par.net_summaries, res_seq.net_summaries):
+        assert s_par.total_loss_w == pytest.approx(s_seq.total_loss_w, rel=1e-12)
+    for key in ("C:1", "C:2", "C:3", "C:4"):
+        np.testing.assert_allclose(
+            res_par.potentials_by_net[key],
+            res_seq.potentials_by_net[key],
+            rtol=1e-12,
+            atol=1e-12,
+        )
+    assert any(done == 100 for done, _, _ in events)

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-ThermalSim (**v0.5.2**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v4** Compact Low-RAM Multigrid & Fused PCG core (with pure NumPy/SciPy fallback), and BDF2 time integration.
+ThermalSim (**v0.5.3**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v4** Compact Low-RAM Multigrid & Fused PCG core (with pure NumPy/SciPy fallback), and BDF2 time integration.
 
 ## Dependencies
 
@@ -58,7 +58,7 @@ KiCad_Thermal_Sim/
 | `stackup_parser.py` | Parse copper/dielectric layers and thicknesses from `.kicad_pcb` S-expressions |
 | `gui_dialogs.py` | Resizable wxPython `SettingsDialog` (Overview, Heat Sources, Current Heating, Advanced) |
 | `geometry_mapper.py` | Rasterize continuous sub-grid tracks, arcs, rotated/offset SMD/THT pads (`GetLayerSet()`), vias, fast scanline zone polygons, and `User.Eco1` thermal pads into `GeometryState` / `FillContext` |
-| `electrical_solver.py` | Solve DC current flow per net (including arc-accurate `PCB_ARC` discretization, copper-midplane-to-midplane via barrel length, empty-layer via-to-via isolation, Euclidean `hypot(Ix, Iy)` current density with P99 stats, per-layer `layer_diagnostics`, terminal `share_pct`, and via barrel `A/mm²` + `peak_gap` diagnostics) and compute copper Joule losses |
+| `electrical_solver.py` | Solve DC current flow per net (including arc-accurate `PCB_ARC` discretization, copper-midplane-to-midplane via barrel length, empty-layer via-to-via isolation, Geometric-Aggregation Multigrid PCG, per-net tight 2D bbox cropping, parallel multi-net solving, `ElectricalGeometryBundle` reuse + warm-start across coupling passes, Euclidean `hypot(Ix, Iy)` current density with P99 stats, per-layer `layer_diagnostics`, terminal `share_pct`, and via barrel `A/mm²` + `peak_gap` diagnostics) and compute copper Joule losses |
 | `thermal_solver.py` | Direct steady-state, FMG-preconditioned PCG, mixed-precision multigrid, geometric matrix-free transient BDF2 (with PWL breakpoint/step-average integration and exact fixed-sink energy balance), and Dynamic 0D Heatsink (`_HeatsinkPhaseState` via Sherman-Morrison) |
 | `workflow.py` | Safe compressed `.npz` disk `GeometryCache`, `ThermalOperatorCache`, `ThermalFactorizationCache`, `PreflightResult`, `CancellationToken` |
 | `pwl_parser.py` | Parse LTspice-style time-varying PWL power profiles |
@@ -187,6 +187,7 @@ THERMALSIM_HEADLESS=1 python3 benchmark_real_board.py /path/to/board.kicad_pcb -
 - **Geometric Matrix-Free Transient (`_build_geometric_phase_plan`)**: 5-phase geometrically growing BDF2 time stepping for `time_stepping="auto"` / `"geometric"` in matrix-free transient runs (reusing the cached MG hierarchy per phase and stopping losslessly when steady state is reached). For PWL profiles, solver steps align with PWL breakpoints and use exact step-averaged power quadrature with integrated energy balance diagnostics. Legacy direct solver supports `auto`, `multi_phase`, `two_phase`, and `uniform` BDF2.
 - **Exact In-Plane Sheet Conductance & Energy Balance**: Copper/FR4 interface conductances use exact series harmonic mean of effective cell sheet conductances (including parallel FR4 on copper cells), and fixed-temperature thermal-pad energy balance evaluates heat flow against `pad_sink_temp_c`.
 - **Dynamic 0D Heatsink via Sherman-Morrison (`_HeatsinkPhaseState`)**: Couples the lumped 0D heatsink node ($R_{\text{th}}$, $C_{\text{hs}}$) to the PCB `User.Eco1` thermal pad via an exact rank-1 Sherman-Morrison update $(A + \alpha u v^T)^{-1}$ using one precomputed solve per phase/steady solve.
+- **Fast Electrical DC Solver (`electrical_solver.py`)**: Uses Geometric-Aggregation Galerkin Multigrid PCG (`MG-PCG`, falling back to Jacobi-CG / SuperLU) on large nets (`>= 25,000` nodes), per-net tight 2D bounding-box cropping with full-board coordinate alignment, parallel multi-net solving via `ThreadPoolExecutor`, and `ElectricalGeometryBundle` + `initial_potentials` warm-start reuse across electro-thermal coupling passes.
 
 ## Output Files
 

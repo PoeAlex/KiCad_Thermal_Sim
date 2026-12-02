@@ -2843,12 +2843,22 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     and _supports_kwarg(solve_electrical_heating, "temperature_field")
                 ):
                     did_not_converge = False
+                    prepared_bundle = getattr(electrical_result, "prepared_bundle", None)
+                    prev_potentials = getattr(electrical_result, "potentials_by_net", None)
                     for pass_idx in (2, 3):
                         pass_pct = 82 if pass_idx == 2 else 85
                         et_msg = f"Electro-thermal coupling pass {pass_idx}: updating rho_cu(T)..."
                         set_dialog_state("running", et_msg)
                         if not reporter.update(pass_pct, et_msg, force=True):
                             raise GeometryCancelledError("Simulation cancelled.")
+                        et_optional_kwargs = {
+                            "equipotential_buses": buses or None,
+                            "temperature_field": result.T,
+                        }
+                        if prepared_bundle is not None:
+                            et_optional_kwargs["prepared_bundle"] = prepared_bundle
+                        if prev_potentials is not None:
+                            et_optional_kwargs["initial_potentials"] = prev_potentials
                         next_electrical = _call_with_optional_progress_kwargs(
                             solve_electrical_heating,
                             board,
@@ -2858,10 +2868,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                                 pass_pct, pass_pct + 1, et_msg
                             ),
                             cancel_check=reporter.make_cancel_check(),
-                            optional_kwargs={
-                                "equipotential_buses": buses or None,
-                                "temperature_field": result.T,
-                            },
+                            optional_kwargs=et_optional_kwargs,
                         )
                         if reporter.cancelled:
                             raise GeometryCancelledError("Simulation cancelled.")
@@ -2870,6 +2877,10 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         loss_prev = coupled_loss_w
                         loss_new = float(next_electrical.total_loss_w)
                         electrical_result = next_electrical
+                        next_bundle = getattr(next_electrical, "prepared_bundle", None)
+                        if next_bundle is not None:
+                            prepared_bundle = next_bundle
+                        prev_potentials = getattr(next_electrical, "potentials_by_net", None)
                         coupled_loss_w = loss_new
                         electro_thermal_passes = pass_idx
                         q_joule = electrical_result.q_joule

@@ -116,7 +116,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.5.2"
+PLUGIN_VERSION = "0.5.3"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -3179,22 +3179,33 @@ def run_headless_simulation(
             and _supports_kwarg(solve_electrical_heating, "temperature_field")
         ):
             did_not_converge = False
+            prepared_bundle = getattr(electrical_result, "prepared_bundle", None)
+            prev_potentials = getattr(electrical_result, "potentials_by_net", None)
             for pass_idx in (2, 3):
+                et_optional_kwargs = {
+                    "equipotential_buses": buses or None,
+                    "temperature_field": result.T,
+                }
+                if prepared_bundle is not None:
+                    et_optional_kwargs["prepared_bundle"] = prepared_bundle
+                if prev_potentials is not None:
+                    et_optional_kwargs["initial_potentials"] = prev_potentials
                 next_electrical = call_with_supported_kwargs(
                     solve_electrical_heating,
                     board,
                     terminals,
                     electrical_config,
-                    optional_kwargs={
-                        "equipotential_buses": buses or None,
-                        "temperature_field": result.T,
-                    },
+                    optional_kwargs=et_optional_kwargs,
                 )
                 if not next_electrical.valid:
                     break
                 loss_prev = coupled_loss_w
                 loss_new = float(next_electrical.total_loss_w)
                 electrical_result = next_electrical
+                next_bundle = getattr(next_electrical, "prepared_bundle", None)
+                if next_bundle is not None:
+                    prepared_bundle = next_bundle
+                prev_potentials = getattr(next_electrical, "potentials_by_net", None)
                 coupled_loss_w = loss_new
                 electro_thermal_passes = pass_idx
                 q_joule = electrical_result.q_joule
