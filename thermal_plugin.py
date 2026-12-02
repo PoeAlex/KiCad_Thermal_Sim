@@ -2976,7 +2976,9 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             heatsink_temp_c_for_rth = resolve_pad_rth_heatsink_temp_c(
                 result.k_norm_info, settings, H_map, amb
             )
-            pad_rth_metrics = compute_pad_rth_metrics(
+            use_heatsink_for_rth = bool(settings.get("use_heatsink"))
+            pad_rth_metrics = call_with_supported_kwargs(
+                compute_pad_rth_metrics,
                 result.T,
                 pad_contributions,
                 pad_power,
@@ -2985,6 +2987,14 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 heatsink_temp_c=heatsink_temp_c_for_rth,
                 joule_loss_w=joule_loss_w,
                 self_rth_by_pad=self_rth_by_pad,
+                optional_kwargs={
+                    "heatsink_mask": (
+                        H_map
+                        if (use_heatsink_for_rth and H_map is not None and np.any(H_map))
+                        else None
+                    ),
+                    "layer_count": layer_count,
+                },
             )
 
             # Save results & build HTML report (88-100 %)

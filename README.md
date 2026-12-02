@@ -28,8 +28,8 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - Optional **Thermal Pad (`User.Eco1`)** geometry with **Fixed temperature** (exact energy balance against `pad_sink_temp_c`) or **Dynamic heatsink (0D)** ($R_{\text{th}}$, mass/material presets, live $C_{\text{hs}}$ & $\tau$, plus **Heatsink Temp** and **Heat Removal Split** in reports).
 - **Calibrated RAM & runtime estimates** across Compact Native C++ and Legacy solver modes (~80–125 MB per 1M nodes; 25M+ nodes in ~2 GB RAM).
 - **Fast scanline zone polygon rasterization** and **continuous cancellable progress** (with elapsed time and English phase ETA) across both **Preview** and **Run**.
-- Current-path diagnostics: Euclidean ($\sqrt{I_x^2 + I_y^2}$) copper current density (`A/mm²`) with `P99` & peak metrics, effective resistance, equivalent voltage drop, terminal current sharing (`Share %`) & potentials (`mV`), **Top Vias by Current** (with barrel `A/mm²` overload diagnostics), **Joule loss map**, and **Current density map (`A/mm²`)**.
-- Per-pad **Thermal Resistance (`R_th` / `Z_th(t)`)** reporting in both HTML reports and `summary.json` (`R_th,eff`, `R_th,peak`, `R_th,pad->sink`, and exact isolated `R_th,self` + `Coupling ΔT` thermal crosstalk).
+- Current-path diagnostics: Euclidean ($\sqrt{I_x^2 + I_y^2}$) copper current density (`A/mm²`) with `P99` & peak metrics, per-layer loss & density breakdown, effective resistance, equivalent voltage drop, terminal current sharing (`Share %`) & potentials (`mV`), **Top Vias by Current** (with `Peak Gap` & barrel `A/mm²` overload diagnostics), **Joule loss map**, and **Current density map (`A/mm²`)**.
+- Per-pad **Thermal Resistance (`R_th` / `Z_th(t)`)** reporting in both HTML reports and `summary.json` (`R_th,eff`, `R_th,peak`, `R_th,pad->sink`, housing-cooled `R_th,Top->Bot` / `R_th,TIM` split, and exact isolated `R_th,self` + `Coupling ΔT` thermal crosstalk).
 - Persistent compressed `.npz` disk geometry cache and hotspot-preserving downsampled HTML interactive heatmaps for million-node grids.
 - **Headless CLI & AI Agent JSON API** (`inspect`, `validate`, `run`, `sweep`, `compare`, `summary.json`, `schema/*.json`).
 
@@ -236,7 +236,7 @@ The preflight status shows the effective dimensions and percentage of the board.
 
 - **Convection top (W/m2K)** - effective top-surface heat transfer coefficient (convection + radiation: insulated ~0–2, still air ~8–12, fan ~25–100; minimum `0.0`). Default is `10.0`.
 - **Convection bottom (W/m2K)** - effective bottom-surface heat transfer coefficient (convection + radiation; minimum `0.0`). Default is `10.0` (in headless/legacy configs, omitting `h_conv_bottom` falls back to `h_conv`).
-- **Via plating (um)** - via and PTH barrel copper plating wall thickness (`5.0`–`100.0 um`, default `25.0 um`). Automatically disabled when **Copper-filled** is selected. ThermalSim reads actual KiCad drill diameters (`GetDrillValue()` / `GetDrillSize()`) and computes resolution-invariant physical barrel conductance across all grid cell sizes, with additive overlapping-via accumulation and per-layer-gap blind/buried via isolation.
+- **Via plating (um)** - via and PTH barrel copper plating wall thickness (`5.0`–`100.0 um`, default `25.0 um`). Automatically disabled when **Copper-filled** is selected. ThermalSim reads actual KiCad drill diameters (`GetDrillValue()` / `GetDrillSize()`) and computes resolution-invariant physical barrel conductance across all grid cell sizes, with additive overlapping-via accumulation, per-layer-gap blind/buried via isolation, copper-midplane-to-midplane barrel length, and empty-layer via-to-via isolation.
 - **Via fill** - choose between **Plated (standard)** (hollow/resin-filled plated barrel) and **Copper-filled** (solid copper VIPPO barrel).
 - **PCB Thickness (mm)** - overall board thickness. Automatically filled and locked from the parsed PCB stackup when available; editable only as a fallback when the board file has no stackup thickness.
 - **Compute Engine** - `Auto` selects the matrix-free CPU engine (with FMG-warm-started geometric multigrid PCG) for larger jobs (starting at 50k nodes when the Native C++/OpenMP v4 Compact Low-RAM core is active, or 250k nodes without it) and keeps the sparse SciPy direct solver for small jobs. Both engines remain manually selectable.
@@ -288,8 +288,9 @@ When current heating is enabled, the HTML report includes **Current Path Diagnos
 - **Path Current** - useful current value for the path, not the doubled absolute terminal sum.
 - **P99 & Max Current Density** & **Peak Via Current** - Euclidean `P99` and peak `A/mm²` plus highest loaded via current across active nets.
 - **Net Path Metrics** - terminals, balance, loss, resistance, voltage drop, `P99 J` / `Peak J`, cell count, edge count, via edges, and copper islands.
+- **Current Path Loss & Density by Copper Layer** - per-layer (and vertical via) Joule loss (`mW`), loss share (`%`), `P99 J`, peak `J`, and copper cell count.
 - **Terminal Current Sharing & Voltage** - pad name, net, bus/role, actual solved current (`A`), **`Share (%)`** for equipotential buses, potential (`mV`), matched grid cells, and island IDs.
-- **Top Vias by Current** - top 15 vias sorted by current (`A`) with coordinates, drill, spanned layers, barrel current density (**`Barrel J`** in `A/mm²`), overload **Status** (`OK` vs `High (>100 A/mm²)`), and Joule power (`mW`).
+- **Top Vias by Current** - top 15 vias sorted by current (`A`) with coordinates, drill, spanned layers, **`Peak Gap`** (dominant layer transition), barrel current density (**`Barrel J`** in `A/mm²`), overload **Status** (`OK` vs `High (>100 A/mm²)`), and Joule power (`mW`).
 - **Mapped KiCad Primitives** - collapsible summary of pads, tracks, vias/PTHs, zones, track length, and width distribution.
 - **Joule Loss Map** & **Current Density Map** - per-layer static maps with neutral masked non-copper background, optional copper underlay, auto-crop around active current paths, and robust `P99` color scaling (`extend="max"`).
 
@@ -360,7 +361,7 @@ python3 thermalsim_cli.py <command> ...
 
 - Input job schema: [`schema/job.schema.json`](schema/job.schema.json) (JSON Schema Draft 2020-12; can be passed via `--config job.json` and overridden with CLI flags).
 - Output summary schema: [`schema/summary.schema.json`](schema/summary.schema.json).
-- Every `run` writes `summary.json` containing global/per-layer `temperatures`, `heatsink` metrics, per-pad `pad_rth` (`R_th` / `Z_th(t)`, plus exact isolated `rth_self_k_w` when legacy steady-state has `<= 12` pads or `compute_self_rth: true`), `components` & `top_components`, spatially separated `hotspots` with `nearest_component` attribution, `limits_check` pass/fail details, `electrical` metrics (`p99_current_density_a_mm2`, via `current_density_a_mm2`, terminal `share_pct`), and `solver` diagnostics.
+- Every `run` writes `summary.json` containing global/per-layer `temperatures`, `heatsink` metrics, per-pad `pad_rth` (`R_th` / `Z_th(t)`, housing-cooled `rth_top_to_bottom_k_w` / `rth_tim_k_w` / `t_bottom_avg_c` / `tim_coverage_pct`, plus exact isolated `rth_self_k_w` when legacy steady-state has `<= 12` pads or `compute_self_rth: true`), `components` & `top_components`, spatially separated `hotspots` with `nearest_component` attribution, `limits_check` pass/fail details, `electrical` metrics (`p99_current_density_a_mm2`, `layer_diagnostics`, via `current_density_a_mm2` & `peak_gap`, terminal `share_pct`), and `solver` diagnostics.
 
 ---
 

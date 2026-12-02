@@ -223,6 +223,20 @@ class ElectricalViaDiagnostics:
     current_a: float
     power_w: float
     current_density_a_mm2: float = 0.0
+    peak_gap: str = ""
+
+
+@dataclass
+class ElectricalLayerDiagnostics:
+    """Per-layer in-plane and vertical-via Joule loss and current-density summary."""
+
+    layer: str
+    loss_w: float
+    loss_share_pct: float
+    p99_current_density_a_mm2: float
+    max_current_density_a_mm2: float
+    copper_cell_count: int
+    is_via_vertical: bool = False
 
 
 @dataclass
@@ -292,6 +306,7 @@ class ElectricalNetSummary:
     current_density_a_mm2: Optional[np.ndarray] = None
     max_current_density_a_mm2: float = 0.0
     p99_current_density_a_mm2: float = 0.0
+    layer_diagnostics: List[ElectricalLayerDiagnostics] = field(default_factory=list)
 
 
 @dataclass
@@ -507,6 +522,8 @@ def solve_electrical_heating(
         via_records,
         primitive_summaries,
         collision_count,
+        planar_masks,
+        via_owner_maps,
     ) = _build_relevant_net_bundle(
         board,
         config,
@@ -554,6 +571,8 @@ def solve_electrical_heating(
             width_scale=width_scales.get(key),
             via_records=via_records.get(key, []),
             sigma_grid=sigma_grid,
+            planar_mask=planar_masks.get(key),
+            via_owner=via_owner_maps.get(key),
         )
         q_total += result.q_joule
         summaries.extend(result.net_summaries)
@@ -609,6 +628,8 @@ def _solve_one_net(
     width_scale: Optional[np.ndarray] = None,
     via_records: Optional[List[_ViaRecord]] = None,
     sigma_grid: Optional[np.ndarray] = None,
+    planar_mask: Optional[np.ndarray] = None,
+    via_owner: Optional[np.ndarray] = None,
 ) -> ElectricalResult:
     """Solve one isolated net and return a full-size heat vector."""
     layer_count = len(config.copper_ids)
@@ -637,6 +658,8 @@ def _solve_one_net(
         via_g_map=via_g_map,
         width_scale=width_scale,
         sigma_grid=sigma_grid,
+        planar_mask=planar_mask,
+        via_owner=via_owner,
     )
 
     merged_terms = _merge_duplicate_terminals(terms)
@@ -826,6 +849,7 @@ def _solve_one_net(
 
     q_nodes = np.zeros(node_count, dtype=np.float64)
     edge_current = np.empty(0, dtype=np.float64)
+    p_edge = np.empty(0, dtype=np.float64)
     if edge_i.size:
         dv = potentials[edge_i] - potentials[edge_j]
         edge_current = edge_g * dv
@@ -962,6 +986,7 @@ def _solve_one_net(
         sigma_ref = 1.0 / _effective_rho_cu(config)
         for vr in via_records:
             gap_currents: List[float] = []
+            gap_labels: List[str] = []
             total_via_power = 0.0
             for gap_offset, g_idx in enumerate(range(vr.min_l, vr.max_l)):
                 g_ref = vr.g_per_gap[gap_offset]
@@ -983,8 +1008,16 @@ def _solve_one_net(
                 i_gap = float(np.sum(g_pix * dv))
                 p_gap = float(np.sum(g_pix * dv * dv))
                 gap_currents.append(abs(i_gap))
+                l0 = _layer_label(config.copper_ids[g_idx], config)
+                l1 = _layer_label(config.copper_ids[g_idx + 1], config)
+                gap_labels.append(f"{l0} -> {l1}")
                 total_via_power += p_gap
             via_current = max(gap_currents) if gap_currents else 0.0
+            via_noise_tol = max(1e-12, 1e-11 * merged_abs)
+            if gap_currents and via_current > via_noise_tol:
+                peak_gap = gap_labels[int(np.argmax(gap_currents))]
+            else:
+                peak_gap = ""
             via_j_a_mm2 = float(via_current) / max(float(vr.a_cu_eff) * 1e6, 1e-12)
             via_diagnostics.append(ElectricalViaDiagnostics(
                 net_name=str(net_name),
@@ -995,10 +1028,61 @@ def _solve_one_net(
                 current_a=float(via_current),
                 power_w=float(total_via_power),
                 current_density_a_mm2=via_j_a_mm2,
+                peak_gap=peak_gap,
             ))
         via_diagnostics.sort(key=lambda item: (-item.current_a, -item.power_w))
     top_vias = via_diagnostics[:15]
     max_via_current_a = float(top_vias[0].current_a) if top_vias else 0.0
+
+    # Per-layer in-plane Joule loss + vertical via loss diagnostics
+    layer_loss_w = np.zeros(layer_count, dtype=np.float64)
+    via_vertical_loss_w = 0.0
+    if edge_i.size:
+        inplane_mask = (edge_axis == 0) | (edge_axis == 1)
+        if np.any(inplane_mask):
+            np.add.at(layer_loss_w, layer_of_node[edge_i[inplane_mask]], p_edge[inplane_mask])
+        via_axis_mask = edge_axis == 2
+        if np.any(via_axis_mask):
+            via_vertical_loss_w = float(np.sum(p_edge[via_axis_mask]))
+
+    layer_diagnostics: List[ElectricalLayerDiagnostics] = []
+    for l_idx in range(layer_count):
+        l_loss = float(layer_loss_w[l_idx])
+        l_share = (100.0 * l_loss / total_loss) if total_loss > 0.0 else 0.0
+        j_layer = current_density_a_mm2[l_idx]
+        l_max_j = float(np.max(j_layer)) if j_layer.size else 0.0
+        j_layer_nz = j_layer[j_layer > 0.0]
+        l_p99_j = float(np.percentile(j_layer_nz, 99.0)) if j_layer_nz.size else 0.0
+        l_cells = int(
+            np.count_nonzero(planar_mask[l_idx])
+            if planar_mask is not None
+            else np.count_nonzero(copper_mask[l_idx])
+        )
+        layer_diagnostics.append(ElectricalLayerDiagnostics(
+            layer=_layer_label(config.copper_ids[l_idx], config),
+            loss_w=l_loss,
+            loss_share_pct=l_share,
+            p99_current_density_a_mm2=l_p99_j,
+            max_current_density_a_mm2=l_max_j,
+            copper_cell_count=l_cells,
+            is_via_vertical=False,
+        ))
+    if via_edge_count > 0 or via_vertical_loss_w > 0.0:
+        via_j_vals = [float(v.current_density_a_mm2) for v in via_diagnostics if v.current_density_a_mm2 > 0.0]
+        via_max_j = max(via_j_vals) if via_j_vals else 0.0
+        via_p99_j = float(np.percentile(via_j_vals, 99.0)) if via_j_vals else 0.0
+        layer_diagnostics.append(ElectricalLayerDiagnostics(
+            layer="Vias (vertical)",
+            loss_w=float(via_vertical_loss_w),
+            loss_share_pct=(
+                100.0 * float(via_vertical_loss_w) / total_loss
+                if total_loss > 0.0 else 0.0
+            ),
+            p99_current_density_a_mm2=via_p99_j,
+            max_current_density_a_mm2=via_max_j,
+            copper_cell_count=int(via_edge_count),
+            is_via_vertical=True,
+        ))
 
     pad_voltage = None
     pad_resistance = None
@@ -1063,6 +1147,7 @@ def _solve_one_net(
         current_density_a_mm2=current_density_a_mm2,
         max_current_density_a_mm2=max_current_density_a_mm2,
         p99_current_density_a_mm2=p99_current_density_a_mm2,
+        layer_diagnostics=layer_diagnostics,
     )
     if comp_count > 1:
         warnings.append(
@@ -1224,6 +1309,8 @@ def _build_relevant_net_data(
         _via_records,
         primitive_summaries,
         collision_count,
+        _planar_masks,
+        _via_owner_maps,
     ) = _build_relevant_net_bundle(
         board,
         config,
@@ -1250,14 +1337,19 @@ def _build_relevant_net_bundle(
     Dict[str, List[_ViaRecord]],
     Dict[str, List[ElectricalPrimitiveDiagnostics]],
     int,
+    Dict[str, np.ndarray],
+    Dict[str, np.ndarray],
 ]:
-    """Rasterize copper geometry, width scales, via records, and conductances for active nets."""
+    """Rasterize copper geometry, planar/via masks, width scales, via records, and conductances for active nets."""
     tracker = _ProgressEmitter(progress_callback, cancel_check)
     tracker.check_cancel(force=True)
 
     layer_count = len(config.copper_ids)
     shape = (layer_count, config.rows, config.cols)
     net_masks = {key: np.zeros(shape, dtype=bool) for key in relevant_nets}
+    planar_masks = {key: np.zeros(shape, dtype=bool) for key in relevant_nets}
+    via_owner_maps = {key: np.zeros(shape, dtype=np.int32) for key in relevant_nets}
+    next_via_id: Dict[str, int] = {key: 1 for key in relevant_nets}
     via_masks = {key: np.zeros((config.rows, config.cols), dtype=bool) for key in relevant_nets}
     via_g_maps: Dict[str, Optional[np.ndarray]] = {key: None for key in relevant_nets}
     width_scales: Dict[str, np.ndarray] = {
@@ -1313,6 +1405,15 @@ def _build_relevant_net_bundle(
             if mark_masks:
                 added_cells += int(np.count_nonzero(layer_slice)) - before
 
+        if record_via or mark_masks:
+            via_id = next_via_id[key]
+            next_via_id[key] = via_id + 1
+            for l_idx in layer_indices:
+                owner_slice = via_owner_maps[key][l_idx, rs_v:re_v, cs_v:ce_v]
+                assign_mask = mask_v & (owner_slice == 0)
+                if np.any(assign_mask):
+                    owner_slice[assign_mask] = via_id
+
         if compute_via_conductance and a_cu_eff > 0.0:
             min_l = min(layer_indices)
             max_l = max(layer_indices)
@@ -1326,7 +1427,8 @@ def _build_relevant_net_bundle(
                     via_g_maps[key] = g_map
                 g_per_gap: List[float] = []
                 for g in range(min_l, max_l):
-                    g_cell = a_cu_eff / (rho_cu_eff * gap_m[g] * n_pix)
+                    h_eff = gap_m[g] + 0.5 * (float(config.t_cu[g]) + float(config.t_cu[g + 1]))
+                    g_cell = a_cu_eff / (rho_cu_eff * h_eff * n_pix)
                     g_map[g, rs_v:re_v, cs_v:ce_v][mask_v] += g_cell
                     g_per_gap.append(float(g_cell))
                 if record_via:
@@ -1373,7 +1475,14 @@ def _build_relevant_net_bundle(
         stats["bbox_area_mm2"] += _bbox_area_mm2(bbox) if bbox is not None else 0.0
         stats["mapped_cell_count"] += int(mapped_cells)
 
-    def fill_for_obj(obj: Any, layer_ids: List[int], bbox=None, as_via=False, use_track_shape=False):
+    def fill_for_obj(
+        obj: Any,
+        layer_ids: List[int],
+        bbox=None,
+        as_via=False,
+        use_track_shape=False,
+        mark_planar: Optional[bool] = None,
+    ):
         key, _, _ = net_key_from_obj(obj)
         if key not in net_masks:
             return 0
@@ -1382,6 +1491,8 @@ def _build_relevant_net_bundle(
         if rs >= re or cs >= ce:
             return 0
         mapped_cells = 0
+        set_planar = (not as_via) if mark_planar is None else bool(mark_planar)
+        p_mask = planar_masks[key] if set_planar else None
         if as_via:
             via_slice = via_masks[key][rs:re, cs:ce]
             before_via = int(np.count_nonzero(via_slice))
@@ -1392,7 +1503,14 @@ def _build_relevant_net_bundle(
                 if layer_idx is not None:
                     layer_slice = net_masks[key][layer_idx, rs:re, cs:ce]
                     before = int(np.count_nonzero(layer_slice))
-                    _fill_bbox_3d(net_masks[key], layer_idx, bbox_obj, config, width_scale=width_scales[key])
+                    _fill_bbox_3d(
+                        net_masks[key],
+                        layer_idx,
+                        bbox_obj,
+                        config,
+                        width_scale=width_scales[key],
+                        planar_mask=p_mask,
+                    )
                     mapped_cells += int(np.count_nonzero(layer_slice)) - before
             return mapped_cells
         for lid in layer_ids:
@@ -1402,9 +1520,23 @@ def _build_relevant_net_bundle(
             layer_slice = net_masks[key][layer_idx, rs:re, cs:ce]
             before = int(np.count_nonzero(layer_slice))
             if use_track_shape:
-                _fill_track(net_masks[key], layer_idx, obj, config, width_scale=width_scales[key])
+                _fill_track(
+                    net_masks[key],
+                    layer_idx,
+                    obj,
+                    config,
+                    width_scale=width_scales[key],
+                    planar_mask=p_mask,
+                )
             else:
-                _fill_bbox_3d(net_masks[key], layer_idx, bbox_obj, config, width_scale=width_scales[key])
+                _fill_bbox_3d(
+                    net_masks[key],
+                    layer_idx,
+                    bbox_obj,
+                    config,
+                    width_scale=width_scales[key],
+                    planar_mask=p_mask,
+                )
             mapped_cells += int(np.count_nonzero(layer_slice)) - before
         return mapped_cells
 
@@ -1483,11 +1615,14 @@ def _build_relevant_net_bundle(
                             layer_slice = net_masks[key][layer_idx, rs_l:re_l, cs_l:ce_l]
                             before = int(np.count_nonzero(layer_slice))
                             layer_slice |= pad_mask
+                            planar_masks[key][layer_idx, rs_l:re_l, cs_l:ce_l] |= pad_mask
                             width_scales[key][layer_idx, rs_l:re_l, cs_l:ce_l][pad_mask] = np.float32(1.0)
                             mapped_cells += int(np.count_nonzero(layer_slice)) - before
                 else:
                     target_lids = [config.copper_ids[idx] for idx in target_indices]
-                    mapped_cells = fill_for_obj(pad, target_lids, bbox=bbox, as_via=True)
+                    mapped_cells = fill_for_obj(
+                        pad, target_lids, bbox=bbox, as_via=True, mark_planar=True
+                    )
                 if compute_via_conductance and layer_count > 1 and len(target_indices) >= 2:
                     if has_pad_shape:
                         try:
@@ -1551,6 +1686,7 @@ def _build_relevant_net_bundle(
                             layer_slice = net_masks[key][layer_idx, rs:re, cs:ce]
                             before = int(np.count_nonzero(layer_slice))
                             layer_slice |= pad_mask
+                            planar_masks[key][layer_idx, rs:re, cs:ce] |= pad_mask
                             width_scales[key][layer_idx, rs:re, cs:ce][pad_mask] = np.float32(1.0)
                             mapped_cells = int(np.count_nonzero(layer_slice)) - before
                         else:
@@ -1711,6 +1847,7 @@ def _build_relevant_net_bundle(
                         progress_callback=zone_progress_cb,
                         cancel_check=cancel_check,
                         width_scale=width_scales[key],
+                        planar_mask=planar_masks[key],
                     )
                     mapped_cells = int(np.count_nonzero(layer_slice)) - before
                 else:
@@ -1754,6 +1891,8 @@ def _build_relevant_net_bundle(
         via_records,
         primitive_summaries,
         collision_count,
+        planar_masks,
+        via_owner_maps,
     )
 
 
@@ -1765,6 +1904,8 @@ def _build_net_edges_detailed(
     via_g_map: Optional[np.ndarray] = None,
     width_scale: Optional[np.ndarray] = None,
     sigma_grid: Optional[np.ndarray] = None,
+    planar_mask: Optional[np.ndarray] = None,
+    via_owner: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Build graph edges, conductances, and axis tags (0=X, 1=Y, 2=Z/via) for one net."""
     edge_i = []
@@ -1791,6 +1932,14 @@ def _build_net_edges_detailed(
         uniform_cell = np.ndim(g_cell) == 0
 
         both = mask[layer_idx, :, :-1] & mask[layer_idx, :, 1:]
+        if planar_mask is not None:
+            x_conn = planar_mask[layer_idx, :, :-1] & planar_mask[layer_idx, :, 1:]
+            if via_owner is not None:
+                x_conn = x_conn | (
+                    (via_owner[layer_idx, :, :-1] > 0)
+                    & (via_owner[layer_idx, :, :-1] == via_owner[layer_idx, :, 1:])
+                )
+            both = both & x_conn
         if np.any(both):
             i_idx = node_ids[layer_idx, :, :-1][both]
             j_idx = node_ids[layer_idx, :, 1:][both]
@@ -1807,6 +1956,14 @@ def _build_net_edges_detailed(
             edge_axis.append(np.zeros(i_idx.shape, dtype=np.int8))
 
         both = mask[layer_idx, :-1, :] & mask[layer_idx, 1:, :]
+        if planar_mask is not None:
+            y_conn = planar_mask[layer_idx, :-1, :] & planar_mask[layer_idx, 1:, :]
+            if via_owner is not None:
+                y_conn = y_conn | (
+                    (via_owner[layer_idx, :-1, :] > 0)
+                    & (via_owner[layer_idx, :-1, :] == via_owner[layer_idx, 1:, :])
+                )
+            both = both & y_conn
         if np.any(both):
             i_idx = node_ids[layer_idx, :-1, :][both]
             j_idx = node_ids[layer_idx, 1:, :][both]
@@ -2048,11 +2205,14 @@ def _fill_bbox_3d(
     bbox: Any,
     config: ElectricalConfig,
     width_scale: Optional[np.ndarray] = None,
+    planar_mask: Optional[np.ndarray] = None,
 ):
     """Fill a rectangular region on one layer."""
     rs, re, cs, ce = _bbox_indices(bbox, config)
     if rs < re and cs < ce:
         mask[layer_idx, rs:re, cs:ce] = True
+        if planar_mask is not None:
+            planar_mask[layer_idx, rs:re, cs:ce] = True
         if width_scale is not None:
             width_scale[layer_idx, rs:re, cs:ce] = np.float32(1.0)
 
@@ -2077,6 +2237,7 @@ def _apply_track_patch(
     ys: Optional[np.ndarray],
     track_scale: float,
     width_scale: Optional[np.ndarray],
+    planar_mask: Optional[np.ndarray] = None,
 ):
     """Commit rasterized track cells + 4-connected centerline and update width_scale."""
     rs_p, re_p, cs_p, ce_p = rs, re, cs, ce
@@ -2117,6 +2278,8 @@ def _apply_track_patch(
         )
     if np.any(patch):
         mask[layer_idx, rs_p:re_p, cs_p:ce_p] |= patch
+        if planar_mask is not None:
+            planar_mask[layer_idx, rs_p:re_p, cs_p:ce_p] |= patch
         if width_scale is not None:
             ws_slice = width_scale[layer_idx, rs_p:re_p, cs_p:ce_p]
             ws_slice[patch] = np.maximum(ws_slice[patch], np.float32(track_scale))
@@ -2128,17 +2291,32 @@ def _fill_track(
     track: Any,
     config: ElectricalConfig,
     width_scale: Optional[np.ndarray] = None,
+    planar_mask: Optional[np.ndarray] = None,
 ):
     """Rasterize a straight track or circular PCB_ARC, falling back to its bounding box."""
     if not all(hasattr(track, attr) for attr in ("GetStart", "GetEnd", "GetWidth")):
-        _fill_bbox_3d(mask, layer_idx, track.GetBoundingBox(), config, width_scale=width_scale)
+        _fill_bbox_3d(
+            mask,
+            layer_idx,
+            track.GetBoundingBox(),
+            config,
+            width_scale=width_scale,
+            planar_mask=planar_mask,
+        )
         return
     try:
         start = track.GetStart()
         end = track.GetEnd()
         raw_width_mm = float(track.GetWidth()) * 1e-6
     except Exception:
-        _fill_bbox_3d(mask, layer_idx, track.GetBoundingBox(), config, width_scale=width_scale)
+        _fill_bbox_3d(
+            mask,
+            layer_idx,
+            track.GetBoundingBox(),
+            config,
+            width_scale=width_scale,
+            planar_mask=planar_mask,
+        )
         return
 
     if 0.0 < raw_width_mm < config.res and config.res > 0.0:
@@ -2194,7 +2372,19 @@ def _fill_track(
             xs = cx + arc_radius * np.cos(theta)
             ys = cy + arc_radius * np.sin(theta)
         _apply_track_patch(
-            mask, layer_idx, config, rs, re, cs, ce, local_hit, xs, ys, track_scale, width_scale
+            mask,
+            layer_idx,
+            config,
+            rs,
+            re,
+            cs,
+            ce,
+            local_hit,
+            xs,
+            ys,
+            track_scale,
+            width_scale,
+            planar_mask=planar_mask,
         )
         return
 
@@ -2223,7 +2413,19 @@ def _fill_track(
         xs = sx + t_vals * vx
         ys = sy + t_vals * vy
     _apply_track_patch(
-        mask, layer_idx, config, rs, re, cs, ce, local_hit, xs, ys, track_scale, width_scale
+        mask,
+        layer_idx,
+        config,
+        rs,
+        re,
+        cs,
+        ce,
+        local_hit,
+        xs,
+        ys,
+        track_scale,
+        width_scale,
+        planar_mask=planar_mask,
     )
 
 
@@ -2236,6 +2438,7 @@ def _fill_zone(
     progress_callback: Optional[Callable[[int, int, str], Optional[bool]]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     width_scale: Optional[np.ndarray] = None,
+    planar_mask: Optional[np.ndarray] = None,
 ):
     """Rasterize a filled copper zone with KiCad hit-testing where available."""
     bbox = zone.GetBoundingBox()
@@ -2269,6 +2472,8 @@ def _fill_zone(
         cancel_check=cancel_check,
     ):
         mask[layer_idx, rs:re, cs:ce] |= zone_mask
+        if planar_mask is not None:
+            planar_mask[layer_idx, rs:re, cs:ce] |= zone_mask
         if width_scale is not None and np.any(zone_mask):
             width_scale[layer_idx, rs:re, cs:ce][zone_mask] = np.float32(1.0)
         return
@@ -2288,6 +2493,8 @@ def _fill_zone(
         for c in range(cs, ce):
             if not has_hit:
                 mask[layer_idx, r, c] = True
+                if planar_mask is not None:
+                    planar_mask[layer_idx, r, c] = True
                 if width_scale is not None:
                     width_scale[layer_idx, r, c] = np.float32(1.0)
                 continue
@@ -2296,11 +2503,15 @@ def _fill_zone(
             try:
                 if zone.HitTestFilledArea(lid, pos, 1):
                     mask[layer_idx, r, c] = True
+                    if planar_mask is not None:
+                        planar_mask[layer_idx, r, c] = True
                     if width_scale is not None:
                         width_scale[layer_idx, r, c] = np.float32(1.0)
             except TypeError:
                 if zone.HitTestFilledArea(lid, pos):
                     mask[layer_idx, r, c] = True
+                    if planar_mask is not None:
+                        planar_mask[layer_idx, r, c] = True
                     if width_scale is not None:
                         width_scale[layer_idx, r, c] = np.float32(1.0)
 

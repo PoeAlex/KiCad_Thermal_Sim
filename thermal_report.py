@@ -665,6 +665,10 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
         for item in pad_rth_metrics
     )
     has_to_sink = any(item.get("rth_to_sink_k_w") is not None for item in pad_rth_metrics)
+    has_tim_split = any(
+        item.get("rth_top_to_bottom_k_w") is not None or item.get("rth_tim_k_w") is not None
+        for item in pad_rth_metrics
+    )
     is_multi_source = len(pad_rth_metrics) > 1 or any(
         item.get("is_isolated") is False for item in pad_rth_metrics
     )
@@ -672,11 +676,14 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
         item.get("rth_self_k_w") is not None for item in pad_rth_metrics
     )
 
+    rth_prefix = "Z_th" if is_transient else "R_th"
     eff_header = "Z_th(t)" if is_transient else "R_th,eff"
     peak_header = "Z_th,peak(t)" if is_transient else "R_th,peak"
     headers = ["Pad", "Power", "T_avg", "T_max", "ΔT_avg", eff_header, peak_header]
     if has_to_sink:
         headers.append("R_th,pad->sink")
+    if has_tim_split:
+        headers.extend([f"{rth_prefix},Top→Bot", f"{rth_prefix},TIM"])
     if has_self:
         headers.extend(["R_th,self", "Coupling ΔT"])
 
@@ -699,18 +706,29 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
         ]
         if has_to_sink:
             row.append(_fmt_num(item.get("rth_to_sink_k_w"), 2, " K/W"))
+        if has_tim_split:
+            top_bot_val = item.get("rth_top_to_bottom_k_w")
+            tim_val = item.get("rth_tim_k_w")
+            row.append(f"{float(top_bot_val):.3f} K/W" if top_bot_val is not None else "—")
+            row.append(f"{float(tim_val):.3f} K/W" if tim_val is not None else "—")
         if has_self:
             row.append(_fmt_num(item.get("rth_self_k_w"), 2, " K/W"))
             row.append(_fmt_num(item.get("coupling_delta_t_c"), 2, " K"))
         rows.append(row)
 
-    note = (
-        "<p class='section-note'>"
+    note_text = (
         "R_th,eff = (T_avg - T_amb) / P equals exact isolated board R_th for a single heat source "
         "and reflects loaded operating R_th (including thermal crosstalk) when multiple heat sources "
         "or Joule heating are active."
-        "</p>"
     )
+    if has_tim_split:
+        note_text += (
+            " R_th,Top→Bot = (T_pad − T_bot) / P is the through-PCB resistance under the pad "
+            "(vias + FR4; 0.000 K/W for bottom pads), R_th,TIM = (T_bot − T_sink) / P is the "
+            "effective bottom-to-housing TIM resistance including bottom copper spreading, and "
+            "R_th,pad→sink = R_th,Top→Bot + R_th,TIM for housing-cooled pads (non-TIM pads show —)."
+        )
+    note = f"<p class='section-note'>{_esc(note_text)}</p>"
     return (
         "<h3 class='section-title'>Heat Source Pad Thermal Resistance</h3>"
         f"{_table_html(headers, rows, empty_text='No pad thermal resistance recorded.')}"
@@ -853,11 +871,50 @@ def _build_current_path_diagnostics(
             f"{_fmt_num(via.get('x_mm'), 3)}, {_fmt_num(via.get('y_mm'), 3)} mm",
             _fmt_num(via.get("drill_mm"), 3, " mm"),
             via.get("layers", ""),
+            via.get("peak_gap") or "—",
             _fmt_num(via.get("current_a"), 4, " A"),
             barrel_j_label,
             pwr_mw,
             status_label,
         ))
+
+    layer_diag_rows = []
+    for net in nets:
+        net_label = net.get("net", net.get("net_name", ""))
+        for ld in net.get("layer_diagnostics", []) or []:
+            loss_w = ld.get("loss_w")
+            loss_mw_label = f"{float(loss_w) * 1000.0:.2f} mW" if loss_w is not None else "—"
+            share_pct = ld.get("loss_share_pct")
+            share_label = f"{float(share_pct):.1f}%" if share_pct is not None else "—"
+            is_via_vertical = bool(ld.get("is_via_vertical", False))
+            p99_val = ld.get("p99_current_density_a_mm2")
+            p99_label = (
+                "—"
+                if is_via_vertical or p99_val is None
+                else f"{float(p99_val):.2f} A/mm²"
+            )
+            max_j_val = ld.get("max_current_density_a_mm2")
+            if is_via_vertical:
+                peak_j_label = (
+                    f"{float(max_j_val):.2f} A/mm² (barrel)"
+                    if max_j_val is not None and float(max_j_val) > 0.0
+                    else "—"
+                )
+            else:
+                peak_j_label = (
+                    f"{float(max_j_val):.2f} A/mm²" if max_j_val is not None else "—"
+                )
+            cell_count = ld.get("copper_cell_count")
+            cells_label = int(cell_count) if cell_count is not None else "—"
+            layer_diag_rows.append((
+                net_label,
+                str(ld.get("layer", "")),
+                loss_mw_label,
+                share_label,
+                p99_label,
+                peak_j_label,
+                cells_label,
+            ))
 
     primitive_rows = []
     for net in nets:
@@ -902,15 +959,23 @@ def _build_current_path_diagnostics(
         empty_text='No primitive diagnostics recorded.',
     )
 
+    layer_diag_html = ""
+    if layer_diag_rows:
+        layer_diag_html = (
+            "<div class='spacer-sm'></div><h3 class='section-title'>Current Path Loss &amp; Density by Copper Layer</h3>"
+            f"{_table_html(['Net', 'Layer', 'Joule Loss', 'Loss Share', 'P99 J', 'Peak J', 'Cells'], layer_diag_rows)}"
+        )
+
     return (
         f"{cards}<div class='spacer-sm'></div>"
         f"{_build_warning_block(_current_path_warnings(electrical_summary, k_norm_info))}"
         "<h3 class='section-title'>Net Path Metrics</h3>"
         f"{_table_html(['Net', 'Terminals', 'Path Current', 'Source/Sink', 'Balance', 'Loss', 'R_eff', 'V_eq', 'Pad R', 'P99 J', 'Peak J', 'Cells', 'Edges', 'Via Edges', 'Islands'], net_rows, empty_text='No net path metrics recorded.')}"
+        f"{layer_diag_html}"
         "<div class='spacer-sm'></div><h3 class='section-title'>Terminal Current Sharing &amp; Voltage</h3>"
         f"{_table_html(['Pad', 'Net', 'Bus / Role', 'Solved Current', 'Share (%)', 'Potential', 'Layer', 'Position', 'Cells', 'Island'], terminal_rows, empty_text='No terminal diagnostics recorded.')}"
         "<div class='spacer-sm'></div><h3 class='section-title'>Top Vias by Current</h3>"
-        f"{_table_html(['Net', 'Coordinates', 'Drill', 'Layers', 'Current', 'Barrel J', 'Joule Power', 'Status'], top_via_rows, empty_text='No via current diagnostics recorded.')}"
+        f"{_table_html(['Net', 'Coordinates', 'Drill', 'Layers', 'Peak Gap', 'Current', 'Barrel J', 'Joule Power', 'Status'], top_via_rows, empty_text='No via current diagnostics recorded.')}"
         f"{_details_block(f'Mapped KiCad Primitives ({len(primitive_rows)})', primitives_table, open_by_default=False)}"
         f"{image_html}"
     )

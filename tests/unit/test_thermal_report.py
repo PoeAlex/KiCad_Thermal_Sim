@@ -1467,3 +1467,308 @@ class TestV051ReportEnhancements:
         assert "45.00 A/mm²" in content
         assert "<details><summary>Mapped KiCad Primitives (1)</summary>" in content
         assert "Current Heating" not in content
+
+
+class TestV052ReportEnhancements:
+    """Tests for v0.5.2 TIM R_th split columns, Top Via Peak Gap, and per-layer current diagnostics."""
+
+    def _base_kwargs(self, temp_dir):
+        interactive_heatmap = build_interactive_heatmap_payload(
+            create_uniform_temperature(4, 4, 4, temperature=65.0),
+            amb=25.0,
+            layer_names=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+            res_mm=0.5,
+        )
+        return {
+            'settings': {'power_str': '5.0', 'time': 60.0, 'amb': 25.0, 'res': 0.5},
+            'stack_info': {},
+            'stackup_derived': {
+                'total_thick_mm_used': 1.6,
+                'stack_board_thick_mm': 1.6,
+                'copper_thickness_mm_used': [0.035, 0.035, 0.035, 0.035],
+                'gap_mm_used': [0.2, 1.06, 0.2],
+                'gap_fallback_used': False,
+            },
+            'pad_power': [('U1:1', 2.0), ('U2:1', 1.5), ('U3:1', 1.5)],
+            'layer_names': ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+            'preview_path': None,
+            'heatmap_path': None,
+            'out_dir': temp_dir,
+            'interactive_heatmap': interactive_heatmap,
+        }
+
+    def test_pad_rth_tim_split_columns_and_omission(self, temp_dir):
+        base_kwargs = self._base_kwargs(temp_dir)
+
+        # Housing-cooled steady-state pads: Top pad, Bottom pad, and non-TIM pad
+        out_tim = write_html_report(
+            **base_kwargs,
+            pad_rth_metrics=[
+                {
+                    'name': 'U1:1',
+                    'power_w': 2.0,
+                    'power_label': '2.000 W',
+                    't_avg_c': 75.0,
+                    't_max_c': 79.0,
+                    'delta_t_avg_c': 50.0,
+                    'delta_t_max_c': 54.0,
+                    'rth_eff_k_w': 25.0,
+                    'rth_peak_k_w': 27.0,
+                    'rth_to_sink_k_w': 15.0,
+                    't_bottom_avg_c': 62.5,
+                    'tim_coverage_pct': 100.0,
+                    'rth_top_to_bottom_k_w': 6.25,
+                    'rth_tim_k_w': 8.75,
+                    'rth_self_k_w': 20.0,
+                    'coupling_delta_t_c': 10.0,
+                    'metric_kind': 'R_th',
+                    'is_isolated': False,
+                },
+                {
+                    'name': 'U2:1',
+                    'power_w': 1.5,
+                    'power_label': '1.500 W',
+                    't_avg_c': 55.0,
+                    't_max_c': 57.0,
+                    'delta_t_avg_c': 30.0,
+                    'delta_t_max_c': 32.0,
+                    'rth_eff_k_w': 20.0,
+                    'rth_peak_k_w': 21.33,
+                    'rth_to_sink_k_w': 6.67,
+                    't_bottom_avg_c': 55.0,
+                    'tim_coverage_pct': 100.0,
+                    'rth_top_to_bottom_k_w': 0.0,
+                    'rth_tim_k_w': 6.667,
+                    'rth_self_k_w': 16.0,
+                    'coupling_delta_t_c': 6.0,
+                    'metric_kind': 'R_th',
+                    'is_isolated': False,
+                },
+                {
+                    'name': 'U3:1',
+                    'power_w': 1.5,
+                    'power_label': '1.500 W',
+                    't_avg_c': 65.0,
+                    't_max_c': 68.0,
+                    'delta_t_avg_c': 40.0,
+                    'delta_t_max_c': 43.0,
+                    'rth_eff_k_w': 26.67,
+                    'rth_peak_k_w': 28.67,
+                    'rth_to_sink_k_w': 13.33,
+                    't_bottom_avg_c': None,
+                    'tim_coverage_pct': None,
+                    'rth_top_to_bottom_k_w': None,
+                    'rth_tim_k_w': None,
+                    'rth_self_k_w': 22.0,
+                    'coupling_delta_t_c': 7.0,
+                    'metric_kind': 'R_th',
+                    'is_isolated': False,
+                },
+            ],
+        )
+        with open(out_tim, 'r', encoding='utf-8') as f:
+            tim_html = f.read()
+
+        assert "<th>R_th,pad-&gt;sink</th><th>R_th,Top→Bot</th><th>R_th,TIM</th>" in tim_html
+        assert "6.250 K/W" in tim_html
+        assert "8.750 K/W" in tim_html
+        assert "0.000 K/W" in tim_html
+        assert "6.667 K/W" in tim_html
+        assert "<td>—</td><td>—</td>" in tim_html
+        assert "R_th,Top→Bot = (T_pad − T_bot) / P" in tim_html
+        assert "R_th,TIM = (T_bot − T_sink) / P" in tim_html
+        assert "R_th,pad→sink = R_th,Top→Bot + R_th,TIM" in tim_html
+
+        # Transient mode uses Z_th prefix for TIM split headers
+        out_tr_tim = write_html_report(
+            **base_kwargs,
+            pad_rth_metrics=[
+                {
+                    'name': 'U1:1',
+                    'power_w': 2.0,
+                    'power_label': '2.000 W',
+                    't_avg_c': 55.0,
+                    't_max_c': 58.0,
+                    'delta_t_avg_c': 30.0,
+                    'delta_t_max_c': 33.0,
+                    'rth_eff_k_w': 15.0,
+                    'rth_peak_k_w': 16.5,
+                    'rth_to_sink_k_w': 7.5,
+                    'rth_top_to_bottom_k_w': 3.125,
+                    'rth_tim_k_w': 4.375,
+                    'metric_kind': 'Z_th(t)',
+                    'is_isolated': True,
+                }
+            ],
+        )
+        with open(out_tr_tim, 'r', encoding='utf-8') as f:
+            tr_tim_html = f.read()
+
+        assert "<th>Z_th,Top→Bot</th><th>Z_th,TIM</th>" in tr_tim_html
+        assert "3.125 K/W" in tr_tim_html
+        assert "4.375 K/W" in tr_tim_html
+
+        # Without TIM split (all None), no extra columns or TIM note are added
+        out_no_tim = write_html_report(
+            **base_kwargs,
+            pad_rth_metrics=[
+                {
+                    'name': 'U1:1',
+                    'power_w': 2.0,
+                    'power_label': '2.000 W',
+                    't_avg_c': 65.0,
+                    't_max_c': 70.0,
+                    'delta_t_avg_c': 40.0,
+                    'delta_t_max_c': 45.0,
+                    'rth_eff_k_w': 20.0,
+                    'rth_peak_k_w': 22.5,
+                    'rth_to_sink_k_w': 12.5,
+                    'rth_top_to_bottom_k_w': None,
+                    'rth_tim_k_w': None,
+                    'metric_kind': 'R_th',
+                    'is_isolated': True,
+                }
+            ],
+        )
+        with open(out_no_tim, 'r', encoding='utf-8') as f:
+            no_tim_html = f.read()
+
+        assert "R_th,Top→Bot" not in no_tim_html
+        assert "R_th,TIM" not in no_tim_html
+
+    def test_top_vias_peak_gap_and_layer_diagnostics_table(self, temp_dir):
+        base_kwargs = self._base_kwargs(temp_dir)
+        out = write_html_report(
+            **base_kwargs,
+            electrical_summary={
+                'total_loss_w': 0.25,
+                'warnings': [],
+                'nets': [
+                    {
+                        'net': '+12V',
+                        'net_name': '+12V',
+                        'terminal_count': 2,
+                        'source_current_a': 5.0,
+                        'sink_current_a': 5.0,
+                        'current_balance_a': 0.0,
+                        'total_loss_w': 0.25,
+                        'max_node_power_w': 0.01,
+                        'effective_resistance_ohm': 0.01,
+                        'equivalent_voltage_drop_v': 0.05,
+                        'pad_resistance_ohm': 0.01,
+                        'p99_current_density_a_mm2': 22.0,
+                        'max_current_density_a_mm2': 31.5,
+                        'copper_cell_count': 120,
+                        'edge_count': 210,
+                        'via_edge_count': 6,
+                        'connected_component_count': 1,
+                        'terminal_diagnostics': [],
+                        'layer_diagnostics': [
+                            {
+                                'layer': 'F.Cu',
+                                'loss_w': 0.15,
+                                'loss_share_pct': 60.0,
+                                'p99_current_density_a_mm2': 24.5,
+                                'max_current_density_a_mm2': 31.5,
+                                'copper_cell_count': 80,
+                                'is_via_vertical': False,
+                            },
+                            {
+                                'layer': 'B.Cu',
+                                'loss_w': 0.075,
+                                'loss_share_pct': 30.0,
+                                'p99_current_density_a_mm2': 12.1,
+                                'max_current_density_a_mm2': 16.4,
+                                'copper_cell_count': 40,
+                                'is_via_vertical': False,
+                            },
+                            {
+                                'layer': 'Vias (vertical)',
+                                'loss_w': 0.025,
+                                'loss_share_pct': 10.0,
+                                'p99_current_density_a_mm2': 0.0,
+                                'max_current_density_a_mm2': 85.2,
+                                'copper_cell_count': 6,
+                                'is_via_vertical': True,
+                            },
+                        ],
+                        'top_vias': [
+                            {
+                                'net_name': '+12V',
+                                'x_mm': 4.0,
+                                'y_mm': 2.0,
+                                'drill_mm': 0.3,
+                                'layers': 'F.Cu-B.Cu',
+                                'peak_gap': 'F.Cu -> In1.Cu',
+                                'current_a': 2.5,
+                                'current_density_a_mm2': 85.2,
+                                'power_w': 0.0125,
+                            },
+                            {
+                                'net_name': '+12V',
+                                'x_mm': 5.0,
+                                'y_mm': 2.0,
+                                'drill_mm': 0.3,
+                                'layers': 'F.Cu-B.Cu',
+                                'peak_gap': '',
+                                'current_a': 0.0,
+                                'current_density_a_mm2': 0.0,
+                                'power_w': 0.0,
+                            },
+                        ],
+                        'primitive_diagnostics': [],
+                    }
+                ],
+            },
+        )
+        with open(out, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        # Current Path Loss & Density by Copper Layer placed right after Net Path Metrics
+        assert "Current Path Loss &amp; Density by Copper Layer" in content
+        net_pos = content.index("Net Path Metrics")
+        layer_pos = content.index("Current Path Loss &amp; Density by Copper Layer")
+        term_pos = content.index("Terminal Current Sharing &amp; Voltage")
+        assert net_pos < layer_pos < term_pos
+
+        assert "<th>Net</th><th>Layer</th><th>Joule Loss</th><th>Loss Share</th><th>P99 J</th><th>Peak J</th><th>Cells</th>" in content
+        assert "150.00 mW" in content
+        assert "60.0%" in content
+        assert "24.50 A/mm²" in content
+        assert "31.50 A/mm²" in content
+        assert "Vias (vertical)" in content
+        assert "25.00 mW" in content
+        assert "10.0%" in content
+        assert "85.20 A/mm² (barrel)" in content
+
+        # Top Vias Peak Gap column
+        assert "<th>Layers</th><th>Peak Gap</th><th>Current</th>" in content
+        assert "F.Cu -&gt; In1.Cu" in content
+        assert "<td>F.Cu-B.Cu</td><td>—</td><td>0.0000 A</td>" in content
+
+        # Without layer_diagnostics, table is omitted
+        out_no_ld = write_html_report(
+            **base_kwargs,
+            electrical_summary={
+                'total_loss_w': 0.1,
+                'warnings': [],
+                'nets': [
+                    {
+                        'net': 'GND',
+                        'net_name': 'GND',
+                        'terminal_count': 2,
+                        'source_current_a': 1.0,
+                        'sink_current_a': 1.0,
+                        'current_balance_a': 0.0,
+                        'total_loss_w': 0.1,
+                        'copper_cell_count': 20,
+                        'edge_count': 30,
+                        'via_edge_count': 0,
+                        'connected_component_count': 1,
+                    }
+                ],
+            },
+        )
+        with open(out_no_ld, 'r', encoding='utf-8') as f:
+            no_ld_html = f.read()
+        assert "Current Path Loss &amp; Density by Copper Layer" not in no_ld_html

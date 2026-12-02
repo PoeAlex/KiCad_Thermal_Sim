@@ -960,12 +960,30 @@ def compute_pad_rth_metrics(
     heatsink_temp_c: Optional[float] = None,
     joule_loss_w: float = 0.0,
     self_rth_by_pad: Optional[Dict[int, float]] = None,
+    heatsink_mask: Optional[np.ndarray] = None,
+    layer_count: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Compute per-pad effective/peak/self thermal resistance (or transient Z_th(t)) metrics."""
-    T_flat = np.asarray(T_final, dtype=np.float64).reshape(-1)
+    T_arr = np.asarray(T_final, dtype=np.float64)
+    T_flat = T_arr.reshape(-1)
     amb_f = float(amb)
     sink_f = float(heatsink_temp_c) if heatsink_temp_c is not None else None
     metric_kind = "R_th" if steady_state else "Z_th(t)"
+
+    hs_flat: Optional[np.ndarray] = None
+    rc = 0
+    n_layers = 0
+    if heatsink_mask is not None and sink_f is not None:
+        hs_2d = np.asarray(heatsink_mask, dtype=bool)
+        if hs_2d.ndim == 2 and np.any(hs_2d):
+            rc = int(hs_2d.size)
+            hs_flat = hs_2d.reshape(-1)
+            if layer_count is not None:
+                n_layers = int(layer_count)
+            elif T_arr.ndim == 3:
+                n_layers = int(T_arr.shape[0])
+            elif rc > 0 and T_flat.size % rc == 0:
+                n_layers = int(T_flat.size // rc)
 
     parsed_entries: List[Tuple[int, str, SparsePadContribution, Optional[float], str]] = []
     n_active_const = 0
@@ -1017,6 +1035,38 @@ def compute_pad_rth_metrics(
             rth_peak_k_w = None
             rth_to_sink_k_w = None
 
+        t_bottom_avg_c: Optional[float] = None
+        tim_coverage_pct: Optional[float] = None
+        rth_top_to_bottom_k_w: Optional[float] = None
+        rth_tim_k_w: Optional[float] = None
+        if (
+            hs_flat is not None
+            and sink_f is not None
+            and rc > 0
+            and n_layers >= 1
+            and n_layers * rc <= T_flat.size
+            and power_w is not None
+            and power_w > 0.0
+        ):
+            pos_2d = indices % rc
+            in_hs = hs_flat[pos_2d]
+            tim_overlap = (
+                float(np.sum(weights[in_hs]) / w_sum)
+                if w_sum > 0.0
+                else float(np.mean(in_hs))
+            )
+            if tim_overlap > 0.0:
+                bot_indices = (n_layers - 1) * rc + pos_2d
+                t_bot_cells = T_flat[bot_indices]
+                t_bottom_avg_c = (
+                    float(np.sum(t_bot_cells * weights) / w_sum)
+                    if w_sum > 0.0
+                    else float(np.mean(t_bot_cells))
+                )
+                rth_top_to_bottom_k_w = (t_avg_c - t_bottom_avg_c) / power_w
+                rth_tim_k_w = (t_bottom_avg_c - sink_f) / power_w
+                tim_coverage_pct = 100.0 * tim_overlap
+
         if self_rth_by_pad is not None and idx in self_rth_by_pad:
             rth_self_k_w: Optional[float] = float(self_rth_by_pad[idx])
         elif is_isolated and rth_eff_k_w is not None:
@@ -1040,6 +1090,10 @@ def compute_pad_rth_metrics(
             "rth_eff_k_w": rth_eff_k_w,
             "rth_peak_k_w": rth_peak_k_w,
             "rth_to_sink_k_w": rth_to_sink_k_w,
+            "t_bottom_avg_c": t_bottom_avg_c,
+            "tim_coverage_pct": tim_coverage_pct,
+            "rth_top_to_bottom_k_w": rth_top_to_bottom_k_w,
+            "rth_tim_k_w": rth_tim_k_w,
             "rth_self_k_w": rth_self_k_w,
             "coupling_delta_t_c": coupling_delta_t_c,
             "metric_kind": metric_kind,

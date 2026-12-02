@@ -13,6 +13,7 @@ import ThermalSim.electrical_solver as electrical_solver
 from ThermalSim.electrical_solver import (
     CurrentTerminal,
     ElectricalConfig,
+    ElectricalLayerDiagnostics,
     ElectricalViaDiagnostics,
     EquipotentialBus,
     _build_relevant_net_masks,
@@ -793,7 +794,9 @@ def test_physical_via_resistance_resolution_invariance_and_fill():
 
     for via_fill in ("plated", "copper"):
         a_cu = compute_via_copper_area_m2(drill_mm * 1e-3, plating_um=25.0, via_fill=via_fill)
-        expected_r_via = 1.724e-8 * gap_m / a_cu
+        t_cu_val = 1.0
+        h_eff = gap_m + 0.5 * (t_cu_val + t_cu_val)
+        expected_r_via = 1.724e-8 * h_eff / a_cu
         resistances = []
 
         for res_mm in (0.1, 0.25, 0.5, 1.0):
@@ -1435,7 +1438,8 @@ def test_top_vias_current_and_current_density_map():
     assert v_diag.current_a == pytest.approx(current_a, rel=1e-4)
     assert summary.max_via_current_a == pytest.approx(current_a, rel=1e-4)
     a_cu = compute_via_copper_area_m2(0.3e-3, plating_um=25.0, via_fill="plated")
-    expected_r_via = 1.724e-8 * 1.6e-3 / a_cu
+    h_eff = 1.6e-3 + 0.5 * (35e-6 + 35e-6)
+    expected_r_via = 1.724e-8 * h_eff / a_cu
     assert v_diag.power_w == pytest.approx(current_a * current_a * expected_r_via, rel=1e-3)
 
     assert result.current_density_map is not None
@@ -1733,3 +1737,318 @@ def test_compute_pad_rth_metrics_isolated_multipath_heatsink_transient_and_pwl()
     assert zero_res[0]["rth_eff_k_w"] is None
     assert zero_res[0]["rth_self_k_w"] is None
     assert zero_res[0]["coupling_delta_t_c"] is None
+    assert zero_res[0]["t_bottom_avg_c"] is None
+    assert zero_res[0]["tim_coverage_pct"] is None
+    assert zero_res[0]["rth_top_to_bottom_k_w"] is None
+    assert zero_res[0]["rth_tim_k_w"] is None
+
+
+def test_dense_non_overlapping_vias_no_phantom_short_on_empty_inner_layers():
+    """Dense non-overlapping vias on empty inner layers have 0 A neighbor via current and 0 mW inner loss."""
+    from tests.mocks.pcbnew_mock import In1_Cu, In2_Cu
+
+    for res_mm in (0.25, 0.50):
+        rows = int(round(4.0 / res_mm))
+        cols = int(round(5.0 / res_mm))
+        pad_src = _rect_pad(2.0, 2.0, 0.5, 0.5, "1", layer=F_Cu)
+        pad_sink = _rect_pad(2.0, 2.0, 0.5, 0.5, "2", layer=B_Cu)
+        # Neighbor via at 0.7 mm pitch (0.5 mm outer pad) tied only on B.Cu to pad_sink
+        t_bot_2 = MockTrack(
+            layer=B_Cu,
+            bbox=EDA_RECT(2_000_000, 1_750_000, 700_000, 500_000),
+            start=VECTOR2I(2_000_000, 2_000_000),
+            end=VECTOR2I(2_700_000, 2_000_000),
+            width=500_000,
+            net_code=1,
+            net_name="PWR",
+        )
+        via_1 = _ElectricalVia(2.0, 2.0, 0.5, 0.3, [F_Cu, In1_Cu, In2_Cu, B_Cu])
+        via_2 = _ElectricalVia(2.7, 2.0, 0.5, 0.3, [F_Cu, In1_Cu, In2_Cu, B_Cu])
+        board = MockBoard(
+            footprints=[MockFootprint(pads=[pad_src, pad_sink])],
+            tracks=[t_bot_2, via_1, via_2],
+            layer_names={F_Cu: "F.Cu", In1_Cu: "In1.Cu", In2_Cu: "In2.Cu", B_Cu: "B.Cu"},
+        )
+        cfg = ElectricalConfig(
+            copper_ids=[F_Cu, In1_Cu, In2_Cu, B_Cu],
+            rows=rows,
+            cols=cols,
+            x_min=0.0,
+            y_min=0.0,
+            res=res_mm,
+            t_cu=np.full(4, 35e-6, dtype=np.float64),
+            gap_m=[0.2e-3, 1.0e-3, 0.2e-3],
+            layer_names={F_Cu: "F.Cu", In1_Cu: "In1.Cu", In2_Cu: "In2.Cu", B_Cu: "B.Cu"},
+        )
+        result = solve_electrical_heating(
+            board,
+            [
+                CurrentTerminal(pad_src, "J1.1", "PWR", 1, 5.0),
+                CurrentTerminal(pad_sink, "J2.1", "PWR", 1, -5.0),
+            ],
+            cfg,
+        )
+        assert result.valid, result.errors
+        summary = result.net_summaries[0]
+        assert len(summary.top_vias) == 2
+
+        v1_diag = next(v for v in summary.top_vias if abs(v.x_mm - 2.0) < 1e-6)
+        v2_diag = next(v for v in summary.top_vias if abs(v.x_mm - 2.7) < 1e-6)
+        assert v1_diag.current_a == pytest.approx(5.0, rel=1e-4)
+        assert v2_diag.current_a == pytest.approx(0.0, abs=1e-10)
+        assert v2_diag.power_w == pytest.approx(0.0, abs=1e-12)
+        assert v2_diag.peak_gap == ""
+
+        in1_diag = next(d for d in summary.layer_diagnostics if d.layer == "In1.Cu")
+        in2_diag = next(d for d in summary.layer_diagnostics if d.layer == "In2.Cu")
+        assert in1_diag.loss_w == pytest.approx(0.0, abs=1e-12)
+        assert in2_diag.loss_w == pytest.approx(0.0, abs=1e-12)
+        assert in1_diag.copper_cell_count == 0
+        assert in2_diag.copper_cell_count == 0
+
+
+def test_narrow_trace_ending_at_via_center_connects_without_neighbor_bridge():
+    """A narrow trace ending at a via center uses all barrel cells via via_owner without bridging to a neighbor via."""
+    from tests.mocks.pcbnew_mock import In1_Cu, In2_Cu
+
+    res_mm = 0.50
+    pad_src = _pad(0.75, 2.0, "1", layer=F_Cu)
+    pad_sink = _pad(0.75, 2.0, "2", layer=B_Cu)
+    # 0.2 mm narrow trace (< 0.50 mm grid) ending at Via 1 center (2.0, 2.0)
+    t_top = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(750_000, 1_900_000, 1_250_000, 200_000),
+        start=VECTOR2I(750_000, 2_000_000),
+        end=VECTOR2I(2_000_000, 2_000_000),
+        width=200_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    t_bot = MockTrack(
+        layer=B_Cu,
+        bbox=EDA_RECT(750_000, 1_900_000, 1_950_000, 200_000),
+        start=VECTOR2I(750_000, 2_000_000),
+        end=VECTOR2I(2_700_000, 2_000_000),
+        width=200_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    via_1 = _ElectricalVia(2.0, 2.0, 0.5, 0.3, [F_Cu, In1_Cu, In2_Cu, B_Cu])
+    via_2 = _ElectricalVia(2.7, 2.0, 0.5, 0.3, [F_Cu, In1_Cu, In2_Cu, B_Cu])
+    board = MockBoard(
+        footprints=[MockFootprint(pads=[pad_src, pad_sink])],
+        tracks=[t_top, t_bot, via_1, via_2],
+        layer_names={F_Cu: "F.Cu", In1_Cu: "In1.Cu", In2_Cu: "In2.Cu", B_Cu: "B.Cu"},
+    )
+    cfg = ElectricalConfig(
+        copper_ids=[F_Cu, In1_Cu, In2_Cu, B_Cu],
+        rows=8,
+        cols=10,
+        x_min=0.0,
+        y_min=0.0,
+        res=res_mm,
+        t_cu=np.full(4, 35e-6, dtype=np.float64),
+        gap_m=[0.2e-3, 1.0e-3, 0.2e-3],
+        layer_names={F_Cu: "F.Cu", In1_Cu: "In1.Cu", In2_Cu: "In2.Cu", B_Cu: "B.Cu"},
+    )
+    result = solve_electrical_heating(
+        board,
+        [
+            CurrentTerminal(pad_src, "J1.1", "PWR", 1, 3.0),
+            CurrentTerminal(pad_sink, "J2.1", "PWR", 1, -3.0),
+        ],
+        cfg,
+    )
+    assert result.valid, result.errors
+    summary = result.net_summaries[0]
+    v1_diag = next(v for v in summary.top_vias if abs(v.x_mm - 2.0) < 1e-6)
+    v2_diag = next(v for v in summary.top_vias if abs(v.x_mm - 2.7) < 1e-6)
+    assert v1_diag.current_a == pytest.approx(3.0, rel=1e-4)
+    assert v2_diag.current_a == pytest.approx(0.0, abs=1e-12)
+
+
+def test_via_peak_gap_and_layer_diagnostics_sum_to_100_percent():
+    """ElectricalViaDiagnostics.peak_gap and ElectricalNetSummary.layer_diagnostics accurately sum to 100%."""
+    from tests.mocks.pcbnew_mock import In1_Cu, In2_Cu
+
+    pad_src = _pad(1.5, 1.5, "1", layer=F_Cu)
+    pad_in1 = _pad(9.5, 1.5, "2", layer=In1_Cu)
+    pad_bot = _pad(9.5, 3.5, "3", layer=B_Cu)
+
+    t_top = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(1_500_000, 1_000_000, 3_500_000, 1_000_000),
+        start=VECTOR2I(1_500_000, 1_500_000),
+        end=VECTOR2I(5_000_000, 1_500_000),
+        width=1_000_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    via = _ElectricalVia(5.0, 1.5, 0.6, 0.3, [F_Cu, In1_Cu, In2_Cu, B_Cu])
+    t_in1 = MockTrack(
+        layer=In1_Cu,
+        bbox=EDA_RECT(5_000_000, 1_000_000, 4_500_000, 1_000_000),
+        start=VECTOR2I(5_000_000, 1_500_000),
+        end=VECTOR2I(9_500_000, 1_500_000),
+        width=1_000_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    t_bot = MockTrack(
+        layer=B_Cu,
+        bbox=EDA_RECT(4_500_000, 1_500_000, 5_000_000, 2_500_000),
+        start=VECTOR2I(5_000_000, 1_500_000),
+        end=VECTOR2I(9_500_000, 3_500_000),
+        width=1_000_000,
+        net_code=1,
+        net_name="PWR",
+    )
+    board = MockBoard(
+        footprints=[MockFootprint(pads=[pad_src, pad_in1, pad_bot])],
+        tracks=[t_top, via, t_in1, t_bot],
+        layer_names={F_Cu: "F.Cu", In1_Cu: "In1.Cu", In2_Cu: "In2.Cu", B_Cu: "B.Cu"},
+    )
+    cfg = ElectricalConfig(
+        copper_ids=[F_Cu, In1_Cu, In2_Cu, B_Cu],
+        rows=5,
+        cols=12,
+        x_min=0.0,
+        y_min=0.0,
+        res=1.0,
+        t_cu=np.full(4, 35e-6, dtype=np.float64),
+        gap_m=[0.2e-3, 1.0e-3, 0.2e-3],
+        layer_names={F_Cu: "F.Cu", In1_Cu: "In1.Cu", In2_Cu: "In2.Cu", B_Cu: "B.Cu"},
+    )
+    result = solve_electrical_heating(
+        board,
+        [
+            CurrentTerminal(pad_src, "J1.1", "PWR", 1, 5.0),
+            CurrentTerminal(pad_in1, "U1.1", "PWR", 1, -3.0),
+            CurrentTerminal(pad_bot, "U2.1", "PWR", 1, -2.0),
+        ],
+        cfg,
+    )
+    assert result.valid, result.errors
+    summary = result.net_summaries[0]
+    assert len(summary.top_vias) == 1
+    assert summary.top_vias[0].current_a == pytest.approx(5.0, rel=1e-4)
+    assert summary.top_vias[0].peak_gap == "F.Cu -> In1.Cu"
+
+    assert len(summary.layer_diagnostics) == 5
+    for row in summary.layer_diagnostics:
+        assert isinstance(row, ElectricalLayerDiagnostics)
+    assert [row.layer for row in summary.layer_diagnostics] == [
+        "F.Cu", "In1.Cu", "In2.Cu", "B.Cu", "Vias (vertical)"
+    ]
+    assert summary.layer_diagnostics[-1].is_via_vertical is True
+    assert all(not row.is_via_vertical for row in summary.layer_diagnostics[:-1])
+
+    in2_row = summary.layer_diagnostics[2]
+    assert in2_row.copper_cell_count == 0
+    assert in2_row.loss_w == pytest.approx(0.0, abs=1e-12)
+
+    assert sum(row.loss_w for row in summary.layer_diagnostics) == pytest.approx(
+        summary.total_loss_w, rel=1e-9
+    )
+    assert sum(row.loss_share_pct for row in summary.layer_diagnostics) == pytest.approx(
+        100.0, rel=1e-9
+    )
+    assert summary.layer_diagnostics[-1].loss_w == pytest.approx(
+        summary.top_vias[0].power_w, rel=1e-6
+    )
+
+
+def test_compute_pad_rth_metrics_housing_cooled_tim_split():
+    """compute_pad_rth_metrics splits R_th,pad->sink into R_th,Top->Bot and R_th,TIM for housing-cooled pads."""
+    from ThermalSim.simulation_core import SparsePadContribution, compute_pad_rth_metrics
+
+    # 2 layers x 2 rows x 3 cols
+    T = np.array(
+        [
+            [
+                [90.0, 90.0, 80.0],
+                [50.0, 50.0, 45.0],
+            ],
+            [
+                [60.0, 60.0, 70.0],
+                [52.0, 52.0, 44.0],
+            ],
+        ],
+        dtype=np.float64,
+    )
+    hs_mask = np.array(
+        [
+            [True, True, False],
+            [True, True, False],
+        ],
+        dtype=bool,
+    )
+    top_cooled = SparsePadContribution(
+        indices=np.array([0, 1], dtype=np.int64),
+        weights=np.array([0.5, 0.5], dtype=np.float64),
+    )
+    bot_cooled = SparsePadContribution(
+        indices=np.array([9, 10], dtype=np.int64),
+        weights=np.array([0.5, 0.5], dtype=np.float64),
+    )
+    uncooled = SparsePadContribution(
+        indices=np.array([2], dtype=np.int64),
+        weights=np.array([1.0], dtype=np.float64),
+    )
+    partial_cooled = SparsePadContribution(
+        indices=np.array([1, 2], dtype=np.int64),
+        weights=np.array([0.5, 0.5], dtype=np.float64),
+    )
+
+    rows = compute_pad_rth_metrics(
+        T,
+        [top_cooled, bot_cooled, uncooled, partial_cooled],
+        [("U1.top", 2.0), ("U2.bot", 4.0), ("U3.unc", 1.0), ("U4.part", 2.0)],
+        25.0,
+        steady_state=True,
+        heatsink_temp_c=40.0,
+        heatsink_mask=hs_mask,
+        layer_count=2,
+    )
+    assert len(rows) == 4
+
+    r_top, r_bot, r_unc, r_part = rows
+    assert r_top["t_bottom_avg_c"] == pytest.approx(60.0)
+    assert r_top["tim_coverage_pct"] == pytest.approx(100.0)
+    assert r_top["rth_top_to_bottom_k_w"] == pytest.approx(15.0)
+    assert r_top["rth_tim_k_w"] == pytest.approx(10.0)
+    assert r_top["rth_to_sink_k_w"] == pytest.approx(25.0)
+    assert r_top["rth_top_to_bottom_k_w"] + r_top["rth_tim_k_w"] == pytest.approx(
+        r_top["rth_to_sink_k_w"]
+    )
+
+    assert r_bot["t_bottom_avg_c"] == pytest.approx(52.0)
+    assert r_bot["tim_coverage_pct"] == pytest.approx(100.0)
+    assert r_bot["rth_top_to_bottom_k_w"] == pytest.approx(0.0)
+    assert r_bot["rth_tim_k_w"] == pytest.approx(3.0)
+    assert r_bot["rth_to_sink_k_w"] == pytest.approx(3.0)
+
+    assert r_unc["t_bottom_avg_c"] is None
+    assert r_unc["tim_coverage_pct"] is None
+    assert r_unc["rth_top_to_bottom_k_w"] is None
+    assert r_unc["rth_tim_k_w"] is None
+    assert r_unc["rth_to_sink_k_w"] == pytest.approx((80.0 - 40.0) / 1.0)
+
+    assert r_part["tim_coverage_pct"] == pytest.approx(50.0)
+    assert r_part["t_bottom_avg_c"] == pytest.approx(65.0)
+    assert r_part["rth_top_to_bottom_k_w"] + r_part["rth_tim_k_w"] == pytest.approx(
+        r_part["rth_to_sink_k_w"]
+    )
+
+    # Also works with flattened 1D T_final and inferred layer_count
+    flat_rows = compute_pad_rth_metrics(
+        T.reshape(-1),
+        [top_cooled],
+        [("U1.top", 2.0)],
+        25.0,
+        steady_state=True,
+        heatsink_temp_c=40.0,
+        heatsink_mask=hs_mask,
+    )
+    assert flat_rows[0]["rth_top_to_bottom_k_w"] == pytest.approx(15.0)
+    assert flat_rows[0]["rth_tim_k_w"] == pytest.approx(10.0)

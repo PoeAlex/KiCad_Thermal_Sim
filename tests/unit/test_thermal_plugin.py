@@ -3600,3 +3600,207 @@ class TestV051PluginPadRthAndVizForwarding:
             ["U1-1", "U1-2"],
         )
         assert strict_called.get("ok") is True
+
+
+class TestV052PluginHeatsinkSplitAndElectricalSerialization:
+    """Tests for v0.5.2 heatsink_mask/layer_count forwarding and peak_gap/layer_diagnostics serialization."""
+
+    def test_electrical_net_summary_dict_serializes_peak_gap_and_layer_diagnostics(self):
+        import json
+        from dataclasses import dataclass, field
+        import ThermalSim.electrical_solver as es_mod
+        from ThermalSim.electrical_solver import (
+            ElectricalNetSummary,
+            ElectricalViaDiagnostics,
+        )
+        from ThermalSim.thermal_plugin import _electrical_net_summary_dict
+
+        layer_diag_cls = getattr(es_mod, "ElectricalLayerDiagnostics", None)
+        if layer_diag_cls is None:
+            @dataclass
+            class _FallbackLayerDiag:
+                layer: str
+                loss_w: float
+                loss_share_pct: float
+                p99_current_density_a_mm2: float
+                max_current_density_a_mm2: float
+                copper_cell_count: int
+                is_via_vertical: bool = False
+
+            layer_diag_cls = _FallbackLayerDiag
+
+        if hasattr(ElectricalViaDiagnostics, "__dataclass_fields__") and "peak_gap" in ElectricalViaDiagnostics.__dataclass_fields__:
+            via = ElectricalViaDiagnostics(
+                net_name="VIN",
+                x_mm=np.float64(1.0),
+                y_mm=np.float64(2.0),
+                drill_mm=np.float64(0.3),
+                layers="F.Cu-B.Cu",
+                current_a=np.float64(2.5),
+                power_w=np.float64(0.03),
+                current_density_a_mm2=np.float64(110.5),
+                peak_gap="F.Cu -> In1.Cu",
+            )
+        else:
+            @dataclass
+            class _ViaWithPeakGap(ElectricalViaDiagnostics):
+                peak_gap: str = ""
+
+            via = _ViaWithPeakGap(
+                net_name="VIN",
+                x_mm=np.float64(1.0),
+                y_mm=np.float64(2.0),
+                drill_mm=np.float64(0.3),
+                layers="F.Cu-B.Cu",
+                current_a=np.float64(2.5),
+                power_w=np.float64(0.03),
+                current_density_a_mm2=np.float64(110.5),
+                peak_gap="F.Cu -> In1.Cu",
+            )
+
+        @dataclass
+        class _NetSummaryWithV052(ElectricalNetSummary):
+            layer_diagnostics: list = field(default_factory=list)
+
+        summary = ElectricalNetSummary(
+            net_key="net:1",
+            net_name="VIN",
+            terminal_count=2,
+            total_current_a=5.0,
+            total_abs_current_a=10.0,
+            total_loss_w=0.25,
+            max_node_power_w=0.1,
+            connected_component_count=1,
+            top_vias=[via],
+        )
+        layer_rows = [
+            layer_diag_cls(
+                layer="F.Cu",
+                loss_w=np.float64(0.20),
+                loss_share_pct=np.float64(80.0),
+                p99_current_density_a_mm2=np.float64(25.0),
+                max_current_density_a_mm2=np.float64(48.0),
+                copper_cell_count=np.int64(64),
+                is_via_vertical=np.bool_(False),
+            ),
+            layer_diag_cls(
+                layer="Vias (vertical)",
+                loss_w=np.float64(0.05),
+                loss_share_pct=np.float64(20.0),
+                p99_current_density_a_mm2=np.float64(0.0),
+                max_current_density_a_mm2=np.float64(110.5),
+                copper_cell_count=np.int64(2),
+                is_via_vertical=np.bool_(True),
+            ),
+        ]
+        if hasattr(summary, "layer_diagnostics"):
+            summary.layer_diagnostics = layer_rows
+        else:
+            summary = _NetSummaryWithV052(
+                net_key="net:1",
+                net_name="VIN",
+                terminal_count=2,
+                total_current_a=5.0,
+                total_abs_current_a=10.0,
+                total_loss_w=0.25,
+                max_node_power_w=0.1,
+                connected_component_count=1,
+                top_vias=[via],
+                layer_diagnostics=layer_rows,
+            )
+
+        data = _electrical_net_summary_dict(summary)
+        json.dumps(data)
+        assert data["top_vias"][0]["peak_gap"] == "F.Cu -> In1.Cu"
+        assert type(data["top_vias"][0]["current_a"]) is float
+        assert len(data["layer_diagnostics"]) == 2
+        assert data["layer_diagnostics"][0]["layer"] == "F.Cu"
+        assert type(data["layer_diagnostics"][0]["copper_cell_count"]) is int
+        assert type(data["layer_diagnostics"][1]["is_via_vertical"]) is bool
+        assert data["layer_diagnostics"][1]["is_via_vertical"] is True
+
+    def test_plugin_run_forwards_heatsink_mask_and_layer_count_to_pad_rth(
+        self, tmp_path, monkeypatch
+    ):
+        import ThermalSim.thermal_plugin as plugin_mod
+        from ThermalSim.workflow import GeometryCache
+
+        suite = TestCompactLowRamPluginWiring()
+        plugin, board, pad1, settings = suite._setup_plugin_env(
+            tmp_path, monkeypatch, with_eco1=True
+        )
+        plugin.geometry_cache = GeometryCache(cache_dir=str(tmp_path / "geom_cache_v052"))
+
+        settings["compute_engine"] = "legacy"
+        settings["steady_state"] = True
+        settings["use_heatsink"] = True
+        settings["pad_sink_mode"] = "fixed"
+        settings["pad_sink_temp_use_ambient"] = False
+        settings["pad_sink_temp_c"] = 30.0
+
+        captured = {}
+
+        def spy_compute_pad_rth_metrics(*args, **kwargs):
+            captured["rth_kwargs"] = kwargs
+            return [
+                {
+                    "name": "U1-1",
+                    "power_w": 1.0,
+                    "power_label": "1.000 W",
+                    "t_avg_c": 60.0,
+                    "t_max_c": 62.0,
+                    "delta_t_avg_c": 35.0,
+                    "delta_t_max_c": 37.0,
+                    "rth_eff_k_w": 35.0,
+                    "rth_peak_k_w": 37.0,
+                    "rth_to_sink_k_w": 30.0,
+                    "t_bottom_avg_c": 48.0,
+                    "tim_coverage_pct": 100.0,
+                    "rth_top_to_bottom_k_w": 12.0,
+                    "rth_tim_k_w": 18.0,
+                    "rth_self_k_w": 35.0,
+                    "coupling_delta_t_c": 0.0,
+                    "metric_kind": "R_th",
+                    "is_isolated": True,
+                }
+            ]
+
+        monkeypatch.setattr(plugin_mod, "compute_pad_rth_metrics", spy_compute_pad_rth_metrics)
+        monkeypatch.setattr(
+            plugin_mod,
+            "write_html_report",
+            lambda *a, **k: captured.setdefault("report_kw", k) and str(tmp_path / "rep.html"),
+        )
+
+        plugin._run_simulation(
+            board,
+            [F_Cu, B_Cu],
+            ["F.Cu", "B.Cu"],
+            EDA_RECT(0, 0, 10_000_000, 10_000_000),
+            [pad1],
+            settings,
+            {},
+            ["U1-1"],
+        )
+
+        assert captured["rth_kwargs"]["layer_count"] == 2
+        assert captured["rth_kwargs"]["heatsink_mask"] is not None
+        assert np.any(captured["rth_kwargs"]["heatsink_mask"])
+        report_rth = captured["report_kw"]["pad_rth_metrics"][0]
+        assert report_rth["rth_top_to_bottom_k_w"] == pytest.approx(12.0)
+        assert report_rth["rth_tim_k_w"] == pytest.approx(18.0)
+
+        # Without heatsink, heatsink_mask must be None
+        settings_no_hs = {**settings, "use_heatsink": False}
+        plugin._run_simulation(
+            board,
+            [F_Cu, B_Cu],
+            ["F.Cu", "B.Cu"],
+            EDA_RECT(0, 0, 10_000_000, 10_000_000),
+            [pad1],
+            settings_no_hs,
+            {},
+            ["U1-1"],
+        )
+        assert captured["rth_kwargs"]["heatsink_mask"] is None
+        assert captured["rth_kwargs"]["layer_count"] == 2

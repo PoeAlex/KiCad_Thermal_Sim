@@ -7,7 +7,7 @@ thermal simulations, run parameter sweeps, and compare simulation runs.
 No GUI or ``wx`` modules are imported here.
 """
 
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass
 import fnmatch
 import inspect
 import json
@@ -116,7 +116,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.5.1"
+PLUGIN_VERSION = "0.5.2"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -2139,22 +2139,63 @@ def _evaluate_limits(
     }
 
 
+def _to_plain_dict(item: Any) -> Optional[Dict[str, Any]]:
+    """Convert a dict or dataclass instance into a shallow plain dictionary."""
+    if isinstance(item, dict):
+        return dict(item)
+    if is_dataclass(item) and not isinstance(item, type):
+        return asdict(item)
+    return None
+
+
 def serialize_electrical_net_summary(summary: Any) -> Dict[str, Any]:
     """Convert an ``ElectricalNetSummary`` dataclass into a JSON-friendly dictionary."""
-    data = asdict(summary)
+    if isinstance(summary, dict):
+        data = dict(summary)
+    else:
+        data = asdict(summary)
     data.pop("current_density_a_mm2", None)
-    data["net"] = data.get("net_name", "")
+    data["net"] = str(data.get("net_name", "") or "")
     p99_val = data.get("p99_current_density_a_mm2")
     if p99_val is None:
         p99_val = getattr(summary, "p99_current_density_a_mm2", 0.0)
     data["p99_current_density_a_mm2"] = float(p99_val or 0.0)
-    for via_item in data.get("top_vias") or []:
-        if isinstance(via_item, dict):
-            via_item.setdefault("current_density_a_mm2", 0.0)
-    for term_item in data.get("terminal_diagnostics") or []:
-        if isinstance(term_item, dict):
-            term_item.setdefault("share_pct", None)
-    return data
+
+    serialized_vias: List[Dict[str, Any]] = []
+    for raw_via in data.get("top_vias") or []:
+        via_item = _to_plain_dict(raw_via)
+        if via_item is None:
+            continue
+        via_item.setdefault("current_density_a_mm2", 0.0)
+        via_item["peak_gap"] = str(via_item.get("peak_gap") or "")
+        serialized_vias.append(via_item)
+    data["top_vias"] = serialized_vias
+
+    serialized_terms: List[Dict[str, Any]] = []
+    for raw_term in data.get("terminal_diagnostics") or []:
+        term_item = _to_plain_dict(raw_term)
+        if term_item is None:
+            continue
+        term_item.setdefault("share_pct", None)
+        serialized_terms.append(term_item)
+    data["terminal_diagnostics"] = serialized_terms
+
+    serialized_layers: List[Dict[str, Any]] = []
+    for raw_layer in data.get("layer_diagnostics") or []:
+        layer_item = _to_plain_dict(raw_layer)
+        if layer_item is None:
+            continue
+        serialized_layers.append({
+            "layer": str(layer_item.get("layer", "") or ""),
+            "loss_w": float(layer_item.get("loss_w", 0.0) or 0.0),
+            "loss_share_pct": float(layer_item.get("loss_share_pct", 0.0) or 0.0),
+            "p99_current_density_a_mm2": float(layer_item.get("p99_current_density_a_mm2", 0.0) or 0.0),
+            "max_current_density_a_mm2": float(layer_item.get("max_current_density_a_mm2", 0.0) or 0.0),
+            "copper_cell_count": int(layer_item.get("copper_cell_count", 0) or 0),
+            "is_via_vertical": bool(layer_item.get("is_via_vertical", False)),
+        })
+    data["layer_diagnostics"] = serialized_layers
+    return _json_clean(data)
 
 
 def resolve_pad_rth_heatsink_temp_c(
@@ -3269,7 +3310,9 @@ def run_headless_simulation(
     heatsink_temp_c_for_rth = resolve_pad_rth_heatsink_temp_c(
         result.k_norm_info, settings, H_map, amb
     )
-    pad_rth_metrics = compute_pad_rth_metrics(
+    use_heatsink_for_rth = bool(settings.get("use_heatsink"))
+    pad_rth_metrics = call_with_supported_kwargs(
+        compute_pad_rth_metrics,
         result.T,
         pad_contributions,
         pad_power_rows,
@@ -3278,6 +3321,14 @@ def run_headless_simulation(
         heatsink_temp_c=heatsink_temp_c_for_rth,
         joule_loss_w=joule_loss_w,
         self_rth_by_pad=self_rth_by_pad,
+        optional_kwargs={
+            "heatsink_mask": (
+                H_map
+                if (use_heatsink_for_rth and H_map is not None and np.any(H_map))
+                else None
+            ),
+            "layer_count": layer_count,
+        },
     )
 
     artifacts = {

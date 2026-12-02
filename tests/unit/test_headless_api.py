@@ -128,7 +128,7 @@ class TestHeadlessIsolationAndJson:
 
     def test_constants(self):
         assert headless_api.SCHEMA_VERSION == "1.0"
-        assert headless_api.PLUGIN_VERSION == "0.5.1"
+        assert headless_api.PLUGIN_VERSION == "0.5.2"
 
     def test_no_wx_or_gui_imports_in_ast(self):
         for mod in (headless_api, simulation_core):
@@ -1803,6 +1803,347 @@ class TestV051PadRthAndElectricalSerialization:
         assert captured["payload_cd"] is not None
         assert captured["payload_q"] is not None and captured["payload_q"].ndim == 3
         assert len(captured["report_pad_rth"]) == 1
+
+        schema_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "schema",
+        )
+        with open(os.path.join(schema_dir, "summary.schema.json"), "r", encoding="utf-8") as fh:
+            summary_schema = json.load(fh)
+        jsonschema.validate(res, summary_schema)
+
+
+class TestV052HeatsinkRthSplitAndElectricalDiagnostics:
+    """Tests for v0.5.2 heatsink_mask/layer_count forwarding, TIM split, and peak_gap/layer_diagnostics."""
+
+    def test_housing_cooled_pad_rth_forwarding_and_summary_schema(
+        self, sample_2layer_board_file, tmp_path, monkeypatch
+    ):
+        import jsonschema
+        from ThermalSim import thermal_report
+
+        board_eco = _make_board(sample_2layer_board_file, with_eco1=True)
+        captured = {"calls": []}
+        orig_report = thermal_report.write_html_report
+
+        def fake_compute_pad_rth_metrics(*args, **kwargs):
+            captured["calls"].append(kwargs)
+            return [
+                {
+                    "name": "U1.EP",
+                    "power_w": 2.0,
+                    "power_label": "2.000 W",
+                    "t_avg_c": 65.0,
+                    "t_max_c": 68.0,
+                    "delta_t_avg_c": 40.0,
+                    "delta_t_max_c": 43.0,
+                    "rth_eff_k_w": 20.0,
+                    "rth_peak_k_w": 21.5,
+                    "rth_to_sink_k_w": 15.0,
+                    "t_bottom_avg_c": 55.0,
+                    "tim_coverage_pct": 100.0,
+                    "rth_top_to_bottom_k_w": 5.0,
+                    "rth_tim_k_w": 10.0,
+                    "rth_self_k_w": 20.0,
+                    "coupling_delta_t_c": 0.0,
+                    "metric_kind": "R_th",
+                    "is_isolated": True,
+                }
+            ]
+
+        def spy_report(*args, **kwargs):
+            captured["report_pad_rth"] = kwargs.get("pad_rth_metrics")
+            return orig_report(*args, **kwargs)
+
+        monkeypatch.setattr(headless_api, "compute_pad_rth_metrics", fake_compute_pad_rth_metrics)
+        monkeypatch.setattr(thermal_report, "write_html_report", spy_report)
+
+        res_hs = headless_api.run_headless_simulation(
+            board_eco,
+            {
+                "power_pads": {"U1.EP": 2.0},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "use_heatsink": True,
+                "pad_sink_mode": "fixed",
+                "pad_sink_temp_c": 35.0,
+                "pad_sink_temp_use_ambient": False,
+            },
+            out_dir=tmp_path / "hs_on",
+            generate_plots=False,
+            generate_html=True,
+        )
+        assert res_hs["status"] == "ok"
+        assert len(captured["calls"]) == 1
+        kw_hs = captured["calls"][0]
+        assert kw_hs["layer_count"] == 2
+        assert kw_hs["heatsink_mask"] is not None
+        assert np.any(kw_hs["heatsink_mask"])
+
+        p0 = res_hs["pad_rth"][0]
+        assert p0["t_bottom_avg_c"] == pytest.approx(55.0)
+        assert p0["tim_coverage_pct"] == pytest.approx(100.0)
+        assert p0["rth_top_to_bottom_k_w"] == pytest.approx(5.0)
+        assert p0["rth_tim_k_w"] == pytest.approx(10.0)
+        assert captured["report_pad_rth"][0]["rth_top_to_bottom_k_w"] == pytest.approx(5.0)
+        assert captured["report_pad_rth"][0]["rth_tim_k_w"] == pytest.approx(10.0)
+
+        # HTML report should render the TIM split columns when forwarded
+        html_text = (tmp_path / "hs_on" / "thermal_report.html").read_text(encoding="utf-8")
+        assert "Top→Bot" in html_text
+        assert "5.000 K/W" in html_text
+        assert "10.000 K/W" in html_text
+
+        schema_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "schema",
+        )
+        with open(os.path.join(schema_dir, "summary.schema.json"), "r", encoding="utf-8") as fh:
+            summary_schema = json.load(fh)
+        jsonschema.Draft202012Validator.check_schema(summary_schema)
+        jsonschema.validate(res_hs, summary_schema)
+
+        # Without heatsink, heatsink_mask must be None
+        res_no_hs = headless_api.run_headless_simulation(
+            board_eco,
+            {
+                "power_pads": {"U1.EP": 2.0},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "use_heatsink": False,
+            },
+            out_dir=tmp_path / "hs_off",
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res_no_hs["status"] == "ok"
+        assert captured["calls"][1]["heatsink_mask"] is None
+        assert captured["calls"][1]["layer_count"] == 2
+
+    def test_housing_cooled_pad_rth_end_to_end_real_solver(
+        self, sample_2layer_board_file, tmp_path
+    ):
+        import jsonschema
+
+        board_eco = _make_board(sample_2layer_board_file, with_eco1=True)
+        res = headless_api.run_headless_simulation(
+            board_eco,
+            {
+                "power_pads": {"U1.EP": 2.0},
+                "res": 2.0,
+                "amb": 25.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "use_heatsink": True,
+                "pad_sink_mode": "fixed",
+                "pad_sink_temp_use_ambient": True,
+            },
+            out_dir=tmp_path / "real_hs_e2e",
+            generate_plots=False,
+            generate_html=True,
+        )
+        assert res["status"] == "ok"
+        p0 = res["pad_rth"][0]
+        assert p0["t_bottom_avg_c"] is not None
+        assert p0["tim_coverage_pct"] is not None and p0["tim_coverage_pct"] > 0.0
+        assert p0["rth_top_to_bottom_k_w"] is not None and p0["rth_top_to_bottom_k_w"] >= 0.0
+        assert p0["rth_tim_k_w"] is not None and p0["rth_tim_k_w"] > 0.0
+        assert p0["rth_top_to_bottom_k_w"] + p0["rth_tim_k_w"] == pytest.approx(
+            p0["rth_to_sink_k_w"], rel=1e-9
+        )
+
+        html_text = (tmp_path / "real_hs_e2e" / "thermal_report.html").read_text(encoding="utf-8")
+        assert "R_th,Top→Bot" in html_text
+        assert "R_th,TIM" in html_text
+
+        schema_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "schema",
+        )
+        with open(os.path.join(schema_dir, "summary.schema.json"), "r", encoding="utf-8") as fh:
+            summary_schema = json.load(fh)
+        jsonschema.validate(res, summary_schema)
+
+    def test_serialize_electrical_peak_gap_and_layer_diagnostics_json_safe(
+        self, sample_2layer_board_file, tmp_path, monkeypatch
+    ):
+        from dataclasses import dataclass, field
+        import jsonschema
+        import ThermalSim.electrical_solver as es_mod
+        from ThermalSim.electrical_solver import (
+            ElectricalNetSummary,
+            ElectricalResult,
+            ElectricalViaDiagnostics,
+        )
+
+        layer_diag_cls = getattr(es_mod, "ElectricalLayerDiagnostics", None)
+        if layer_diag_cls is None:
+            @dataclass
+            class _FallbackLayerDiag:
+                layer: str
+                loss_w: float
+                loss_share_pct: float
+                p99_current_density_a_mm2: float
+                max_current_density_a_mm2: float
+                copper_cell_count: int
+                is_via_vertical: bool = False
+
+            layer_diag_cls = _FallbackLayerDiag
+
+        if hasattr(ElectricalViaDiagnostics, "__dataclass_fields__") and "peak_gap" in ElectricalViaDiagnostics.__dataclass_fields__:
+            via = ElectricalViaDiagnostics(
+                net_name="VIN",
+                x_mm=np.float64(15.0),
+                y_mm=np.float64(10.0),
+                drill_mm=np.float64(0.3),
+                layers="F.Cu-B.Cu",
+                current_a=np.float64(3.0),
+                power_w=np.float64(0.025),
+                current_density_a_mm2=np.float64(120.0),
+                peak_gap="F.Cu -> B.Cu",
+            )
+        else:
+            @dataclass
+            class _ViaWithPeakGap(ElectricalViaDiagnostics):
+                peak_gap: str = ""
+
+            via = _ViaWithPeakGap(
+                net_name="VIN",
+                x_mm=np.float64(15.0),
+                y_mm=np.float64(10.0),
+                drill_mm=np.float64(0.3),
+                layers="F.Cu-B.Cu",
+                current_a=np.float64(3.0),
+                power_w=np.float64(0.025),
+                current_density_a_mm2=np.float64(120.0),
+                peak_gap="F.Cu -> B.Cu",
+            )
+
+        @dataclass
+        class _NetSummaryWithV052(ElectricalNetSummary):
+            layer_diagnostics: list = field(default_factory=list)
+
+        summary_obj = ElectricalNetSummary(
+            net_key="net:1",
+            net_name="VIN",
+            terminal_count=2,
+            total_current_a=5.0,
+            total_abs_current_a=10.0,
+            total_loss_w=0.4,
+            max_node_power_w=0.1,
+            connected_component_count=1,
+            top_vias=[via],
+            max_via_current_a=np.float64(3.0),
+            max_current_density_a_mm2=np.float64(40.0),
+            p99_current_density_a_mm2=np.float64(22.0),
+        )
+        if hasattr(summary_obj, "layer_diagnostics"):
+            summary_obj.layer_diagnostics = [
+                layer_diag_cls(
+                    layer="F.Cu",
+                    loss_w=np.float64(0.30),
+                    loss_share_pct=np.float64(75.0),
+                    p99_current_density_a_mm2=np.float64(20.0),
+                    max_current_density_a_mm2=np.float64(40.0),
+                    copper_cell_count=np.int64(120),
+                    is_via_vertical=np.bool_(False),
+                ),
+                layer_diag_cls(
+                    layer="Vias (vertical)",
+                    loss_w=np.float64(0.10),
+                    loss_share_pct=np.float64(25.0),
+                    p99_current_density_a_mm2=np.float64(0.0),
+                    max_current_density_a_mm2=np.float64(120.0),
+                    copper_cell_count=np.int64(4),
+                    is_via_vertical=np.bool_(True),
+                ),
+            ]
+        else:
+            summary_obj = _NetSummaryWithV052(
+                net_key="net:1",
+                net_name="VIN",
+                terminal_count=2,
+                total_current_a=5.0,
+                total_abs_current_a=10.0,
+                total_loss_w=0.4,
+                max_node_power_w=0.1,
+                connected_component_count=1,
+                top_vias=[via],
+                max_via_current_a=np.float64(3.0),
+                max_current_density_a_mm2=np.float64(40.0),
+                p99_current_density_a_mm2=np.float64(22.0),
+                layer_diagnostics=[
+                    layer_diag_cls(
+                        layer="F.Cu",
+                        loss_w=np.float64(0.30),
+                        loss_share_pct=np.float64(75.0),
+                        p99_current_density_a_mm2=np.float64(20.0),
+                        max_current_density_a_mm2=np.float64(40.0),
+                        copper_cell_count=np.int64(120),
+                        is_via_vertical=np.bool_(False),
+                    ),
+                    layer_diag_cls(
+                        layer="Vias (vertical)",
+                        loss_w=np.float64(0.10),
+                        loss_share_pct=np.float64(25.0),
+                        p99_current_density_a_mm2=np.float64(0.0),
+                        max_current_density_a_mm2=np.float64(120.0),
+                        copper_cell_count=np.int64(4),
+                        is_via_vertical=np.bool_(True),
+                    ),
+                ],
+            )
+
+        serialized = headless_api.serialize_electrical_net_summary(summary_obj)
+        json.dumps(serialized)
+        assert serialized["top_vias"][0]["peak_gap"] == "F.Cu -> B.Cu"
+        assert len(serialized["layer_diagnostics"]) == 2
+        row0 = serialized["layer_diagnostics"][0]
+        row1 = serialized["layer_diagnostics"][1]
+        assert type(row0["loss_w"]) is float
+        assert type(row0["copper_cell_count"]) is int
+        assert type(row1["is_via_vertical"]) is bool
+        assert row1["is_via_vertical"] is True
+
+        # End-to-end headless summary validation with peak_gap and layer_diagnostics
+        board = _make_board(sample_2layer_board_file, with_eco1=False)
+
+        def fake_solve_electrical(b, terminals, config, **kwargs):
+            n = len(config.copper_ids) * config.rows * config.cols
+            q = np.zeros(n, dtype=np.float64)
+            q[0] = 0.4
+            return ElectricalResult(
+                q_joule=q,
+                net_summaries=[summary_obj],
+                warnings=[],
+                errors=[],
+            )
+
+        monkeypatch.setattr(headless_api, "solve_electrical_heating", fake_solve_electrical)
+        res = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 1.0},
+                "res": 2.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "current_enabled": True,
+                "electro_thermal_coupling": False,
+                "current_flows": [{"from": ["U1.1"], "to": {"C1.1": 5.0}}],
+            },
+            out_dir=tmp_path / "run_v052_el",
+            generate_plots=False,
+            generate_html=True,
+        )
+        assert res["status"] == "ok"
+        net0 = res["electrical"]["nets"][0]
+        assert net0["top_vias"][0]["peak_gap"] == "F.Cu -> B.Cu"
+        assert net0["layer_diagnostics"][0]["layer"] == "F.Cu"
+        assert net0["layer_diagnostics"][1]["is_via_vertical"] is True
 
         schema_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
