@@ -33,6 +33,12 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - Persistent compressed `.npz` disk geometry cache and hotspot-preserving downsampled HTML interactive heatmaps for million-node grids.
 - **Headless CLI & AI Agent JSON API** (`inspect`, `validate`, `run`, `sweep`, `compare`, `summary.json`, `schema/*.json`).
 
+### What's New in v0.5.7
+
+- **Zero-SciPy Runtime**: Removed the runtime `scipy` dependency — only `numpy` and `matplotlib` are required for all thermal, electrical, and headless workflows.
+- **Native C++/OpenMP v6 ABI (CSR Electrical Kernels)**: Added OpenMP-parallel CSR electrical kernels (`connected_components`, `spmv`, `jacobi_smooth`, `galerkin_coarsen`) with pure-NumPy fallbacks and dense `np.linalg.cholesky` / `np.linalg.solve` for small nets and coarsest multigrid levels.
+- **Unified Matrix-Free Thermal Solver**: Consolidated thermal solving on the matrix-free structured solver with pure-NumPy Cholesky coarse solve, eliminating `scipy.sparse` matrices while preserving full CLI, GUI, and `summary.json` compatibility.
+
 ### What's New in v0.5.6
 
 - **Native C++/OpenMP v5 ABI**: Added symmetric Red-Black Z-line Thomas smoother (`thermalsim_rbgs_zline_compact_f32` / `thermalsim_rbgs_zline_f32`) for stronger vertical multigrid coupling across thin FR4 layers.
@@ -441,9 +447,9 @@ The plugin is split into focused modules:
 
 ---
 
-## Building the Native C++/OpenMP v5 Compact Low-RAM & Fused PCG Core
+## Building the Native C++/OpenMP v6 Compact Low-RAM, Fused PCG & Electrical CSR Core
 
-The optional native C++/OpenMP v5 core accelerates matrix-free stencil evaluation (fused single-pass loop), geometric multigrid V-cycles (with symmetric Red-Black Z-line Thomas smoothing), and fused `float64` PCG vector/dot kernels across up to 64 CPU threads with x86-64 AVX2/FMA vectorization while minimizing peak RAM (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS; −240 MiB Peak RAM at `93.7M` nodes):
+The optional native C++/OpenMP v6 core accelerates matrix-free stencil evaluation (fused single-pass loop), geometric multigrid V-cycles (with symmetric Red-Black Z-line Thomas smoothing), fused `float64` PCG vector/dot kernels, and OpenMP CSR electrical kernels across up to 64 CPU threads with x86-64 AVX2/FMA vectorization while minimizing peak RAM (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS; −240 MiB Peak RAM at `93.7M` nodes):
 
 - **On-the-fly Level-0 mask + LUT evaluation** avoids allocating dense 3D `float64` conductance (`gx`/`gy`/`gz`), capacity (`C`), boundary (`b`), and convection (`hA`) arrays.
 - **Mixed-precision multigrid with FMG warm start** runs `float32` V-cycle smoothing, restriction, and prolongation inside a fused `float64` outer PCG loop (`apply_compact_dot_native`, `pcg_update_xr_norm2_native`, `pcg_update_p_native`, `f64_to_f32_native`, `f32_to_f64_dot_native`).

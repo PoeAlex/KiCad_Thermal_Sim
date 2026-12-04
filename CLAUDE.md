@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-ThermalSim (**v0.5.6**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v6** Compact Low-RAM Multigrid, Fused PCG & Electrical CSR core (with symmetric Red-Black Z-line Thomas smoother and pure-NumPy fallback, zero runtime SciPy dependency), and BDF2 time integration.
+ThermalSim (**v0.5.7**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v6** Compact Low-RAM Multigrid, Fused PCG & Electrical CSR core (with symmetric Red-Black Z-line Thomas smoother and pure-NumPy fallback, zero runtime SciPy dependency), and BDF2 time integration.
 
 ## Dependencies
 
@@ -86,7 +86,7 @@ KiCad_Thermal_Sim/
 | `h_conv` / `h_conv_bottom` | 10 W/(m²·K) default (`>= 0.0`, `h_conv_bottom` defaults to `h_conv`) | `thermal_solver.py`, `gui_dialogs.py`, `headless_api.py` |
 | `via_plating_um` / `via_fill` | `25.0` µm / `"plated"` default (`"plated"` \| `"copper"`), physical barrel conductance | `geometry_mapper.py`, `electrical_solver.py`, `gui_dialogs.py` |
 
-## Building the Native C++/OpenMP v5 Core
+## Building the Native C++/OpenMP v6 Core
 
 CMake automatically enables AVX2/FMA on x86-64/AMD64 (`/O2 /arch:AVX2 /fp:precise` on MSVC, `-mavx2 -mfma` on GCC/Clang).
 
