@@ -21,17 +21,23 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - **Vertical coupling** between adjacent copper layers through FR4 and via enhancement.
 - **Direct Steady-State (final temperature)** with Full-Multigrid (FMG) warm start and live PCG convergence progress, solving $K \cdot T = Q + b$ directly in a single solve for constant heat sources.
 - **Geometric multi-phase transient time integration** (5-phase geometrically growing BDF2 stepping — 5–8x faster on long transients — with linear PCG warm-start extrapolation, PWL breakpoint alignment and step-averaged power integration, and lossless early steady-state stop).
-- **Native C++/OpenMP v4 Compact Low-RAM Multigrid & Fused PCG core** (`thermalsim_core.dll`, `libthermalsim_core.so`, `libthermalsim_core.dylib`) solving **6M-node steady-state boards in ~5 s at ~725 MB Peak RSS**, with on-the-fly Level-0 mask+LUT evaluation, mixed-precision `float32` multigrid V-cycles, fused OpenMP PCG kernels, and automatic fallback to pure NumPy/SciPy.
+- **Native C++/OpenMP v5 Compact Low-RAM Multigrid & Fused PCG core** (`thermalsim_core.dll`, `libthermalsim_core.so`, `libthermalsim_core.dylib`) solving **6M-node steady-state boards in ~5 s at ~725 MB Peak RSS**, with on-the-fly Level-0 mask+LUT evaluation, fused single-pass stencil loops, mixed-precision `float32` multigrid V-cycles with a symmetric Red-Black Z-line Thomas smoother, 64-thread OpenMP cap, x86-64 AVX2/FMA optimization, and automatic fallback to pure NumPy/SciPy.
 - **Manual power injection** from explicitly configured **Heat Sources** (constant power or time-varying **PWL power profiles**) with **exact KiCad 9/10 pad rasterization** (`GetLayerSet()` `B.Cu` SMD pads, multi-layer PTH power injection across spanned copper layers, rotated & offset pads, and zero FR4 power bleed).
 - Optional **DC current-flow heating** with Pad-to-Pad flows (`1->1`, `1->N`, `N->M`), **Equipotential** natural copper current sharing, sub-grid narrow trace resistance correction, and **2-pass electro-thermal coupling** ($\rho_{\text{Cu}}(T)$), accelerated by Geometric-Aggregation Multigrid PCG, per-net tight 2D bounding-box cropping, parallel multi-net solving, and coupling-pass geometry bundle reuse with potential warm-start.
 - **Convection** to ambient on top and bottom outer surfaces.
 - Optional **Thermal Pad (`User.Eco1`)** geometry with **Fixed temperature** (exact energy balance against `pad_sink_temp_c`) or **Dynamic heatsink (0D)** ($R_{\text{th}}$, mass/material presets, live $C_{\text{hs}}$ & $\tau$, plus **Heatsink Temp** and **Heat Removal Split** in reports).
-- **Calibrated RAM & runtime estimates** across Compact Native C++ and Legacy solver modes (~55–85 MB per 1M thermal nodes, ~85–130 MB/M with Current Heating; 93.7M nodes in ~5.0 GB RAM).
+- **Calibrated RAM & runtime estimates** across Compact Native C++ and Legacy solver modes (~55–85 MB per 1M thermal nodes, ~85–130 MB/M with Current Heating; 93.7M nodes in ~4.75–5.0 GB RAM, −240 MiB Peak RAM in v0.5.6).
 - **Fast scanline zone polygon rasterization** and **continuous cancellable progress** (with elapsed time and English phase ETA) across both **Preview** and **Run**.
 - Current-path diagnostics: Euclidean ($\sqrt{I_x^2 + I_y^2}$) copper current density (`A/mm²`) with `P99` & peak metrics, per-layer loss & density breakdown, effective resistance, equivalent voltage drop, terminal current sharing (`Share %`) & potentials (`mV`), **Top Vias by Current** (with `Peak Gap` & barrel `A/mm²` overload diagnostics), **Joule loss map**, and **Current density map (`A/mm²`)**.
 - Per-pad **Thermal Resistance (`R_th` / `Z_th(t)`)** reporting in both HTML reports and `summary.json` (`R_th,eff`, `R_th,peak`, `R_th,pad->sink`, housing-cooled `R_th,Top->Bot` / `R_th,TIM` split, and exact isolated `R_th,self` + `Coupling ΔT` thermal crosstalk).
 - Persistent compressed `.npz` disk geometry cache and hotspot-preserving downsampled HTML interactive heatmaps for million-node grids.
 - **Headless CLI & AI Agent JSON API** (`inspect`, `validate`, `run`, `sweep`, `compare`, `summary.json`, `schema/*.json`).
+
+### What's New in v0.5.6
+
+- **Native C++/OpenMP v5 ABI**: Added symmetric Red-Black Z-line Thomas smoother (`thermalsim_rbgs_zline_compact_f32` / `thermalsim_rbgs_zline_f32`) for stronger vertical multigrid coupling across thin FR4 layers.
+- **Fused Single-Pass Stencil & Lower Peak RAM**: Combined compact stencil application into a fused single-pass loop, cutting Peak RAM by **240 MiB** at **93.7M** nodes.
+- **64-Thread OpenMP Cap & AVX2/FMA Flags**: Capped OpenMP worker pools at 64 threads to prevent high-core-count contention and enabled x86-64 AVX2/FMA flags (`/arch:AVX2` / `-mavx2 -mfma`) in `native/CMakeLists.txt`.
 
 ---
 
@@ -239,13 +245,13 @@ The preflight status shows the effective dimensions and percentage of the board.
 - **Via plating (um)** - via and PTH barrel copper plating wall thickness (`5.0`–`100.0 um`, default `25.0 um`). Automatically disabled when **Copper-filled** is selected. ThermalSim reads actual KiCad drill diameters (`GetDrillValue()` / `GetDrillSize()`) and computes resolution-invariant physical barrel conductance across all grid cell sizes, with additive overlapping-via accumulation, per-layer-gap blind/buried via isolation, copper-midplane-to-midplane barrel length, and empty-layer via-to-via isolation.
 - **Via fill** - choose between **Plated (standard)** (hollow/resin-filled plated barrel) and **Copper-filled** (solid copper VIPPO barrel).
 - **PCB Thickness (mm)** - overall board thickness. Automatically filled and locked from the parsed PCB stackup when available; editable only as a fallback when the board file has no stackup thickness.
-- **Compute Engine** - `Auto` selects the matrix-free CPU engine (with FMG-warm-started geometric multigrid PCG) for larger jobs (starting at 50k nodes when the Native C++/OpenMP v4 Compact Low-RAM core is active, or 250k nodes without it) and keeps the sparse SciPy direct solver for small jobs. Both engines remain manually selectable.
+- **Compute Engine** - `Auto` selects the matrix-free CPU engine (with FMG-warm-started geometric multigrid PCG) for larger jobs (starting at 50k nodes when the Native C++/OpenMP v5 Compact Low-RAM core is active, or 250k nodes without it) and keeps the sparse SciPy direct solver for small jobs. Both engines remain manually selectable.
 - **Time Stepping** - `Auto` selects 5-phase geometric BDF2 stepping on matrix-free transient runs (5–8x faster on long transients with lossless steady-state convergence), alongside `Legacy 3-phase`, `2-phase`, and `Uniform BDF2`.
-- **Capabilities** - detected solver backend, including the Native C++/OpenMP v4 Compact Low-RAM & Fused PCG core (`thermalsim_core.dll`, `libthermalsim_core.so`, or `libthermalsim_core.dylib`).
+- **Capabilities** - detected solver backend, including the Native C++/OpenMP v5 Compact Low-RAM & Fused PCG core (`thermalsim_core.dll`, `libthermalsim_core.so`, or `libthermalsim_core.dylib`).
 
 The **Balanced** compute budget (3M nodes) is the default. Presets use total solver nodes, so a four-layer board automatically receives fewer 2D cells than a two-layer board at the same budget. When auto-coarsening is needed, ThermalSim targets 85% of the budget so headroom is preserved without sacrificing unnecessary resolution.
 
-The fast engine applies the finite-volume operator on the uniform multilayer grid without constructing a large global COO/CSR matrix. Native runs use the **Native C++/OpenMP v4 Compact Low-RAM & Fused PCG Core** — evaluating Level-0 stencil conductances and capacities on the fly from compact `bool`/`float32` masks and per-layer lookup tables (LUTs), solving mixed-precision `float32` multigrid V-cycle preconditioners inside a fused `float64` outer PCG loop (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS; `25M+` nodes in ~2 GB RAM), and releasing solver scratch/operator caches automatically after each run (and in-memory caches when the dialog closes). Reports show the total grid nodes, PCG iterations, and residual.
+The fast engine applies the finite-volume operator on the uniform multilayer grid without constructing a large global COO/CSR matrix. Native runs use the **Native C++/OpenMP v5 Compact Low-RAM & Fused PCG Core** — evaluating Level-0 stencil conductances and capacities on the fly from compact `bool`/`float32` masks and per-layer lookup tables (LUTs), running a fused single-pass stencil loop and mixed-precision `float32` multigrid V-cycle preconditioners (symmetric Red-Black Z-line Thomas smoother) inside a fused `float64` outer PCG loop (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS; `25M+` nodes in ~2 GB RAM; `93.7M` nodes with −240 MiB Peak RAM reduction), and releasing solver scratch/operator caches automatically after each run (and in-memory caches when the dialog closes). Reports show the total grid nodes, PCG iterations, and residual.
 
 ---
 
@@ -385,15 +391,15 @@ The plugin is split into focused modules:
 | Module | Purpose |
 |--------|---------|
 | `simulation_core.py` | Zero-`wx` single source of truth for board area/grid estimation, calibrated RAM/runtime cost estimation, stackup thickness derivation, capacity assembly, and multi-layer PTH/SMD sparse pad power distribution |
-| `capabilities.py` | Runtime detection of `numpy`, `scipy`, `matplotlib`, `wx`, and the Native C++/OpenMP v4 core |
+| `capabilities.py` | Runtime detection of `numpy`, `scipy`, `matplotlib`, `wx`, and the Native C++/OpenMP v5 core |
 | `dependency_installer.py` | Auto-install dialog for missing packages via pip |
 | `stackup_parser.py` | Parse copper/dielectric layers from `.kicad_pcb` S-expressions |
 | `gui_dialogs.py` | wxPython dialog for simulation parameters |
 | `geometry_mapper.py` | Accurately rasterize continuous sub-grid tracks, arcs, rotated/offset SMD & THT pads (`GetLayerSet()`), vias, and fast scanline filled zones |
 | `electrical_solver.py` | Solve DC current flow (including arc-accurate `PCB_ARC` discretization, stackup `gap_m` via coupling, 12-level `int64` Geometric-Aggregation Multigrid PCG with iterative coarse fallback and SuperLU OOM guard, per-net tight 2D bbox cropping, RAM-aware parallel multi-net solving, and bundle reuse + warm-start across coupling passes) and convert copper losses to heat sources |
 | `thermal_solver.py` | Direct steady-state, FMG-preconditioned PCG, geometric transient BDF2 (with exact harmonic Cu/FR4 sheet conductance, PWL breakpoint/step-average integration, and exact fixed-sink energy balance), and Dynamic 0D Heatsink (Sherman-Morrison) solvers |
-| `native_core.py` | Cross-platform loader (`ctypes`) for the optional Native C++/OpenMP v4 Compact Low-RAM & Fused PCG core |
-| `native/thermalsim_core.cpp` | C++/OpenMP v4 stencil, mixed-precision `float32` multigrid, and fused `float64` PCG kernels |
+| `native_core.py` | Cross-platform loader (`ctypes`) for the optional Native C++/OpenMP v5 Compact Low-RAM & Fused PCG core |
+| `native/thermalsim_core.cpp` | C++/OpenMP v5 fused single-pass stencil, symmetric Red-Black Z-line Thomas smoother, mixed-precision `float32` multigrid, and fused `float64` PCG kernels |
 | `workflow.py` | Safe compressed `.npz` disk geometry caching, operator caching, and preflight state |
 | `pwl_parser.py` | Parse LTspice-style PWL power profiles |
 | `visualization.py` | Generate fast PNG thermal plots, previews, hotspot-preserving interactive heatmaps, and Joule loss maps |
@@ -435,9 +441,9 @@ The plugin is split into focused modules:
 
 ---
 
-## Building the Native C++/OpenMP v4 Compact Low-RAM & Fused PCG Core
+## Building the Native C++/OpenMP v5 Compact Low-RAM & Fused PCG Core
 
-The optional native C++/OpenMP v4 core accelerates matrix-free stencil evaluation, geometric multigrid V-cycles, and fused `float64` PCG vector/dot kernels across all CPU cores while minimizing peak RAM (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS):
+The optional native C++/OpenMP v5 core accelerates matrix-free stencil evaluation (fused single-pass loop), geometric multigrid V-cycles (with symmetric Red-Black Z-line Thomas smoothing), and fused `float64` PCG vector/dot kernels across up to 64 CPU threads with x86-64 AVX2/FMA vectorization while minimizing peak RAM (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS; −240 MiB Peak RAM at `93.7M` nodes):
 
 - **On-the-fly Level-0 mask + LUT evaluation** avoids allocating dense 3D `float64` conductance (`gx`/`gy`/`gz`), capacity (`C`), boundary (`b`), and convection (`hA`) arrays.
 - **Mixed-precision multigrid with FMG warm start** runs `float32` V-cycle smoothing, restriction, and prolongation inside a fused `float64` outer PCG loop (`apply_compact_dot_native`, `pcg_update_xr_norm2_native`, `pcg_update_p_native`, `f64_to_f32_native`, `f32_to_f64_dot_native`).

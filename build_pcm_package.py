@@ -17,7 +17,7 @@ import os
 import sys
 import zipfile
 
-VERSION = "0.5.5"
+VERSION = "0.5.6"
 
 IDENTIFIER = "com.github.poealex.kicad-thermal-sim"
 
@@ -81,7 +81,8 @@ def build_metadata(version):
             "- KiCad 9.0 & 10.0 compatibility\n"
             "- Direct Steady-State mode (single-solve final temperature) and "
             "BDF2 transient time integration with early steady-state stop\n"
-            "- Native C++/OpenMP v4 Compact Low-RAM Multigrid & Fused PCG CPU "
+            "- Native C++/OpenMP v5 Compact Low-RAM Multigrid (symmetric "
+            "Red-Black Z-line Thomas smoother) & Fused PCG CPU "
             "core (Windows, Linux, macOS) with mixed-precision V-cycles and "
             "automatic NumPy/SciPy fallback\n"
             "- Automatic stackup detection from board file\n"
