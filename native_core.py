@@ -11,6 +11,7 @@ import numpy as np
 
 _DOUBLE_POINTER = ctypes.POINTER(ctypes.c_double)
 _FLOAT_POINTER = ctypes.POINTER(ctypes.c_float)
+_INT32_POINTER = ctypes.POINTER(ctypes.c_int32)
 _UINT8_POINTER = ctypes.POINTER(ctypes.c_uint8)
 
 
@@ -44,6 +45,17 @@ def _as_contiguous_u8(arr):
         if arr.dtype == np.bool_:
             return arr.view(np.uint8)
     return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _as_contiguous_i32(arr):
+    """Return ``arr`` as a C-contiguous int32 array without copying when possible."""
+    if (
+        isinstance(arr, np.ndarray)
+        and arr.dtype == np.int32
+        and arr.flags.c_contiguous
+    ):
+        return arr
+    return np.ascontiguousarray(arr, dtype=np.int32)
 
 
 def _library_names(platform=None):
@@ -85,6 +97,7 @@ class NativeCore:
         self.has_compact = False
         self.has_pcg = False
         self.has_zline = False
+        self.has_csr = False
         self._damped_jacobi_fn = None
         self._residual_restrict_fn = None
         self._prolong_add_fn = None
@@ -103,6 +116,11 @@ class NativeCore:
         self._dot_f64_fn = None
         self._rbgs_zline_compact_f32_fn = None
         self._rbgs_zline_f32_fn = None
+        self._csr_connected_components_fn = None
+        self._csr_spmv_f64_fn = None
+        self._csr_spmv_f32_fn = None
+        self._csr_jacobi_smooth_f32_fn = None
+        self._csr_galerkin_coarsen_f32_fn = None
         self._tls = threading.local()
 
         if self.version >= 2:
@@ -448,6 +466,79 @@ class NativeCore:
                 self._rbgs_zline_f32_fn = rbgs_zline_f32
                 self.has_zline = True
 
+        if self.version >= 6:
+            try:
+                csr_connected_components = self.library.thermalsim_csr_connected_components
+                csr_spmv_f64 = self.library.thermalsim_csr_spmv_f64
+                csr_spmv_f32 = self.library.thermalsim_csr_spmv_f32
+                csr_jacobi_smooth_f32 = self.library.thermalsim_csr_jacobi_smooth_f32
+                csr_galerkin_coarsen_f32 = self.library.thermalsim_csr_galerkin_coarsen_f32
+            except AttributeError:
+                pass
+            else:
+                csr_connected_components.argtypes = [
+                    ctypes.c_int,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                ]
+                csr_connected_components.restype = ctypes.c_int
+
+                csr_spmv_f64.argtypes = [
+                    ctypes.c_int,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                    _DOUBLE_POINTER,
+                    _DOUBLE_POINTER,
+                    _DOUBLE_POINTER,
+                ]
+                csr_spmv_f64.restype = ctypes.c_int
+
+                csr_spmv_f32.argtypes = [
+                    ctypes.c_int,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                ]
+                csr_spmv_f32.restype = ctypes.c_int
+
+                csr_jacobi_smooth_f32.argtypes = [
+                    ctypes.c_int,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                csr_jacobi_smooth_f32.restype = ctypes.c_int
+
+                csr_galerkin_coarsen_f32.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                    _FLOAT_POINTER,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                    _INT32_POINTER,
+                    _FLOAT_POINTER,
+                    ctypes.c_int,
+                ]
+                csr_galerkin_coarsen_f32.restype = ctypes.c_int
+
+                self._csr_connected_components_fn = csr_connected_components
+                self._csr_spmv_f64_fn = csr_spmv_f64
+                self._csr_spmv_f32_fn = csr_spmv_f32
+                self._csr_jacobi_smooth_f32_fn = csr_jacobi_smooth_f32
+                self._csr_galerkin_coarsen_f32_fn = csr_galerkin_coarsen_f32
+                self.has_csr = True
+
     @staticmethod
     def _pointer(array):
         if array is None or array.size == 0:
@@ -465,6 +556,12 @@ class NativeCore:
         if array is None or array.size == 0:
             return None
         return array.ctypes.data_as(_UINT8_POINTER)
+
+    @staticmethod
+    def _i32_pointer(array):
+        if array is None or array.size == 0:
+            return None
+        return array.ctypes.data_as(_INT32_POINTER)
 
     def _get_scratch(self, size):
         buf = getattr(self._tls, "jacobi_scratch", None)
@@ -1616,6 +1713,227 @@ class NativeCore:
         return value_array
 
 
+    @staticmethod
+    def _validate_csr_structure(n, indptr, indices):
+        n_rows = int(n)
+        if n_rows < 0:
+            raise RuntimeError("Invalid CSR row count.")
+        indptr_arr = _as_contiguous_i32(indptr)
+        if indptr_arr.size != n_rows + 1:
+            raise RuntimeError("Invalid CSR indptr array size.")
+        nnz = int(indptr_arr[n_rows])
+        if nnz < 0:
+            raise RuntimeError("Invalid CSR nnz count.")
+        indices_arr = _as_contiguous_i32(indices)
+        if indices_arr.size < nnz:
+            raise RuntimeError("Invalid CSR indices array size.")
+        return n_rows, nnz, indptr_arr, indices_arr
+
+    def csr_connected_components(self, n, indptr, indices, labels=None):
+        """Compute undirected connected components of a CSR adjacency graph."""
+        if not self.has_csr:
+            raise RuntimeError("Native v6 CSR kernels unavailable.")
+        n_nodes, _, indptr_arr, indices_arr = self._validate_csr_structure(
+            n, indptr, indices
+        )
+        labels_arr = self._validate_output_buffer(labels, n_nodes, np.int32)
+        comp_count = self._csr_connected_components_fn(
+            n_nodes,
+            self._i32_pointer(indptr_arr),
+            self._i32_pointer(indices_arr),
+            self._i32_pointer(labels_arr),
+        )
+        if comp_count < 0:
+            raise RuntimeError(f"Native CSR connected components failed ({comp_count}).")
+        return int(comp_count), labels_arr
+
+    def csr_spmv_f64(self, n, indptr, indices, data, x, out=None):
+        """Compute float64 CSR matrix-vector product ``y = A @ x``."""
+        if not self.has_csr:
+            raise RuntimeError("Native v6 CSR kernels unavailable.")
+        n_rows, nnz, indptr_arr, indices_arr = self._validate_csr_structure(
+            n, indptr, indices
+        )
+        data_arr = _as_contiguous_f64(data)
+        if data_arr.size < nnz:
+            raise RuntimeError("Invalid CSR data array size.")
+        x_arr = _as_contiguous_f64(x)
+        if nnz > 0 and x_arr.size == 0:
+            raise RuntimeError("Invalid x array size.")
+        if out is x or out is x_arr:
+            raise ValueError("out must not alias x.")
+        result = self._validate_output_buffer(out, n_rows, np.float64)
+        status = self._csr_spmv_f64_fn(
+            n_rows,
+            self._i32_pointer(indptr_arr),
+            self._i32_pointer(indices_arr),
+            self._pointer(data_arr),
+            self._pointer(x_arr),
+            self._pointer(result),
+        )
+        if status != 1:
+            raise RuntimeError(f"Native CSR SpMV f64 failed ({status}).")
+        return result
+
+    def csr_spmv_f32(self, n, indptr, indices, data, x, out=None):
+        """Compute float32 CSR matrix-vector product ``y = A @ x``."""
+        if not self.has_csr:
+            raise RuntimeError("Native v6 CSR kernels unavailable.")
+        n_rows, nnz, indptr_arr, indices_arr = self._validate_csr_structure(
+            n, indptr, indices
+        )
+        data_arr = _as_contiguous_f32(data)
+        if data_arr.size < nnz:
+            raise RuntimeError("Invalid CSR data array size.")
+        x_arr = _as_contiguous_f32(x)
+        if nnz > 0 and x_arr.size == 0:
+            raise RuntimeError("Invalid x array size.")
+        if out is x or out is x_arr:
+            raise ValueError("out must not alias x.")
+        result = self._validate_output_buffer(out, n_rows, np.float32)
+        status = self._csr_spmv_f32_fn(
+            n_rows,
+            self._i32_pointer(indptr_arr),
+            self._i32_pointer(indices_arr),
+            self._f32_pointer(data_arr),
+            self._f32_pointer(x_arr),
+            self._f32_pointer(result),
+        )
+        if status != 1:
+            raise RuntimeError(f"Native CSR SpMV f32 failed ({status}).")
+        return result
+
+    def csr_jacobi_smooth_f32(
+        self,
+        n,
+        indptr,
+        indices,
+        data,
+        omega_inv_diag,
+        rhs,
+        x,
+        steps=1,
+        zero_init=False,
+        scratch=None,
+    ):
+        """Run float32 CSR damped Jacobi smoothing in-place on ``x``."""
+        if not self.has_csr:
+            raise RuntimeError("Native v6 CSR kernels unavailable.")
+        n_steps = int(steps)
+        z_init = 1 if zero_init else 0
+        if n_steps < 0:
+            raise ValueError("steps must be non-negative.")
+        n_nodes, nnz, indptr_arr, indices_arr = self._validate_csr_structure(
+            n, indptr, indices
+        )
+        data_arr = _as_contiguous_f32(data)
+        if data_arr.size < nnz:
+            raise RuntimeError("Invalid CSR data array size.")
+        omega_arr = _as_contiguous_f32(omega_inv_diag)
+        rhs_arr = _as_contiguous_f32(rhs)
+        if omega_arr.size != n_nodes or rhs_arr.size != n_nodes:
+            raise RuntimeError("Invalid nodal array size.")
+
+        if x is None:
+            if not z_init:
+                raise ValueError("x cannot be None when zero_init is False.")
+            x_arr = np.empty(n_nodes, dtype=np.float32)
+        else:
+            x_arr = _as_contiguous_f32(x)
+            if not x_arr.flags.writeable:
+                raise ValueError("x must be writable.")
+            if x_arr.size != n_nodes:
+                raise RuntimeError("Invalid x array size.")
+
+        scratch_buf = (
+            self._get_scratch_f32(n_nodes)
+            if scratch is None
+            else self._validate_scratch_buffer(scratch, n_nodes, np.float32)
+        )
+        status = self._csr_jacobi_smooth_f32_fn(
+            n_nodes,
+            self._i32_pointer(indptr_arr),
+            self._i32_pointer(indices_arr),
+            self._f32_pointer(data_arr),
+            self._f32_pointer(omega_arr),
+            self._f32_pointer(rhs_arr),
+            self._f32_pointer(x_arr),
+            self._f32_pointer(scratch_buf),
+            n_steps,
+            z_init,
+        )
+        if status != 1:
+            raise RuntimeError(f"Native CSR Jacobi smoother failed ({status}).")
+        return x_arr
+
+    def csr_galerkin_coarsen_f32(
+        self,
+        n_fine,
+        n_coarse,
+        f_indptr,
+        f_indices,
+        f_data,
+        agg,
+    ):
+        """Compute Galerkin coarse CSR ``R @ A @ P`` with ``P[i, agg[i]] = 1``."""
+        if not self.has_csr:
+            raise RuntimeError("Native v6 CSR kernels unavailable.")
+        nf, f_nnz, f_indptr_arr, f_indices_arr = self._validate_csr_structure(
+            n_fine, f_indptr, f_indices
+        )
+        nc = int(n_coarse)
+        if nc < 0:
+            raise RuntimeError("Invalid coarse node count.")
+        f_data_arr = _as_contiguous_f32(f_data)
+        if f_data_arr.size < f_nnz:
+            raise RuntimeError("Invalid fine CSR data array size.")
+        agg_arr = _as_contiguous_i32(agg)
+        if agg_arr.size != nf:
+            raise RuntimeError("Invalid agg array size.")
+
+        c_indptr = np.empty(nc + 1, dtype=np.int32)
+        c_nnz = self._csr_galerkin_coarsen_f32_fn(
+            nf,
+            nc,
+            self._i32_pointer(f_indptr_arr),
+            self._i32_pointer(f_indices_arr),
+            self._f32_pointer(f_data_arr),
+            self._i32_pointer(agg_arr),
+            self._i32_pointer(c_indptr),
+            None,
+            None,
+            0,
+        )
+        if c_nnz < 0:
+            raise RuntimeError(f"Native CSR Galerkin count pass failed ({c_nnz}).")
+        if c_nnz == 0:
+            return (
+                c_indptr,
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.float32),
+            )
+
+        c_indices = np.empty(c_nnz, dtype=np.int32)
+        c_data = np.empty(c_nnz, dtype=np.float32)
+        filled_nnz = self._csr_galerkin_coarsen_f32_fn(
+            nf,
+            nc,
+            self._i32_pointer(f_indptr_arr),
+            self._i32_pointer(f_indices_arr),
+            self._f32_pointer(f_data_arr),
+            self._i32_pointer(agg_arr),
+            self._i32_pointer(c_indptr),
+            self._i32_pointer(c_indices),
+            self._f32_pointer(c_data),
+            int(c_nnz),
+        )
+        if filled_nnz != c_nnz:
+            raise RuntimeError(
+                f"Native CSR Galerkin fill pass failed ({filled_nnz} != {c_nnz})."
+            )
+        return c_indptr, c_indices, c_data
+
+
 def _candidate_paths():
     override = os.environ.get("THERMALSIM_NATIVE_CORE")
     if override:
@@ -1645,6 +1963,7 @@ HAS_NATIVE_MG = bool(NATIVE_CORE is not None and NATIVE_CORE.has_mg)
 HAS_NATIVE_COMPACT = bool(NATIVE_CORE is not None and NATIVE_CORE.has_compact)
 HAS_NATIVE_PCG = bool(NATIVE_CORE is not None and NATIVE_CORE.has_pcg)
 HAS_NATIVE_ZLINE = bool(NATIVE_CORE is not None and NATIVE_CORE.has_zline)
+HAS_NATIVE_CSR = bool(NATIVE_CORE is not None and NATIVE_CORE.has_csr)
 
 
 def clear_native_scratch() -> None:
@@ -2205,6 +2524,93 @@ def rbgs_zline_f32_native(
             steps=steps,
             zero_init=zero_init,
             reverse=reverse,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def csr_connected_components_native(
+    n, indptr, indices, labels=None
+) -> Optional[Tuple[int, np.ndarray]]:
+    """Compute CSR undirected connected components or return ``None`` when unavailable."""
+    if NATIVE_CORE is None or not NATIVE_CORE.has_csr:
+        return None
+    try:
+        return NATIVE_CORE.csr_connected_components(n, indptr, indices, labels=labels)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def csr_spmv_f64_native(
+    n, indptr, indices, data, x, out=None
+) -> Optional[np.ndarray]:
+    """Compute float64 CSR SpMV ``A @ x`` or return ``None`` when unavailable."""
+    if NATIVE_CORE is None or not NATIVE_CORE.has_csr:
+        return None
+    try:
+        return NATIVE_CORE.csr_spmv_f64(n, indptr, indices, data, x, out=out)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def csr_spmv_f32_native(
+    n, indptr, indices, data, x, out=None
+) -> Optional[np.ndarray]:
+    """Compute float32 CSR SpMV ``A @ x`` or return ``None`` when unavailable."""
+    if NATIVE_CORE is None or not NATIVE_CORE.has_csr:
+        return None
+    try:
+        return NATIVE_CORE.csr_spmv_f32(n, indptr, indices, data, x, out=out)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def csr_jacobi_smooth_f32_native(
+    n,
+    indptr,
+    indices,
+    data,
+    omega_inv_diag,
+    rhs,
+    x,
+    steps=1,
+    zero_init=False,
+    scratch=None,
+) -> Optional[np.ndarray]:
+    """Run float32 CSR damped Jacobi smoothing or return ``None`` when unavailable."""
+    if NATIVE_CORE is None or not NATIVE_CORE.has_csr:
+        return None
+    try:
+        return NATIVE_CORE.csr_jacobi_smooth_f32(
+            n,
+            indptr,
+            indices,
+            data,
+            omega_inv_diag,
+            rhs,
+            x,
+            steps=steps,
+            zero_init=zero_init,
+            scratch=scratch,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def csr_galerkin_coarsen_f32_native(
+    n_fine,
+    n_coarse,
+    f_indptr,
+    f_indices,
+    f_data,
+    agg,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Compute float32 CSR Galerkin coarsening ``R @ A @ P`` or return ``None``."""
+    if NATIVE_CORE is None or not NATIVE_CORE.has_csr:
+        return None
+    try:
+        return NATIVE_CORE.csr_galerkin_coarsen_f32(
+            n_fine, n_coarse, f_indptr, f_indices, f_data, agg
         )
     except (OSError, RuntimeError, ValueError):
         return None

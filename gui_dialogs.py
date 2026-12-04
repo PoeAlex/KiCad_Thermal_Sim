@@ -80,9 +80,8 @@ TOOLTIP_TEXTS = {
         "and thermal time constant tau = R_th * C_hs."
     ),
     'compute_engine': (
-        "Solver engine: Auto uses direct SciPy LU below 50k nodes and Native C++/OpenMP "
-        "Matrix-Free PCG above. 'Fast CPU' forces Matrix-Free; 'Legacy sparse' forces "
-        "direct SciPy LU (high RAM on large grids)."
+        "Solver engine: Auto and Fast Native (Matrix-Free) both use the unified "
+        "Native C++/OpenMP Matrix-Free MG-PCG thermal solver."
     ),
     'time_stepping': (
         "Transient BDF2 time-stepping schedule. Auto uses fast 5-phase geometric stepping "
@@ -1682,7 +1681,7 @@ class SettingsDialog(wx.Dialog):
         )
         self.compute_engine_choice = wx.Choice(
             solver_panel,
-            choices=["Auto", "Fast CPU (matrix-free)", "Legacy sparse"],
+            choices=["Auto", "Fast Native (Matrix-Free)"],
         )
         self.compute_engine_choice.SetSelection(0)
         self.compute_engine_choice.SetToolTip(TOOLTIP_TEXTS['compute_engine'])
@@ -1705,11 +1704,11 @@ class SettingsDialog(wx.Dialog):
 
         # --- Capabilities (read-only) ---
         if HAS_NATIVE_MG:
-            engine_str = "Engine: Native C++/OpenMP + SciPy"
+            engine_str = "Engine: Native C++/OpenMP (Matrix-Free)"
         elif HAS_NATIVE_CORE:
-            engine_str = "Engine: Native C++ + SciPy"
+            engine_str = "Engine: Native C++ (Matrix-Free)"
         else:
-            engine_str = "Engine: NumPy + SciPy"
+            engine_str = "Engine: NumPy (Matrix-Free)"
         self.lbl_capabilities = wx.StaticText(panel, label=engine_str)
         self.lbl_capabilities.SetToolTip(TOOLTIP_TEXTS['capabilities'])
         sizer.Add(self.lbl_capabilities, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
@@ -3201,7 +3200,7 @@ class SettingsDialog(wx.Dialog):
             stepping_modes = ["auto", "multi_phase", "two_phase", "uniform"]
             stepping_idx = self.time_stepping_choice.GetSelection()
             time_stepping = stepping_modes[stepping_idx] if 0 <= stepping_idx < len(stepping_modes) else "auto"
-            engine_modes = ["auto", "fast_native", "legacy"]
+            engine_modes = ["auto", "fast_native"]
             engine_idx = self.compute_engine_choice.GetSelection()
             compute_engine = (
                 engine_modes[engine_idx]
@@ -3391,11 +3390,12 @@ class SettingsDialog(wx.Dialog):
             )
             self._apply_via_fill_controls()
 
-            compute_engine = str(defaults.get('compute_engine', 'auto')).lower()
+            compute_engine = str(defaults.get('compute_engine', 'auto') or 'auto').strip().lower()
+            if compute_engine == 'legacy':
+                compute_engine = 'auto'
             compute_engine_idx = {
                 'auto': 0,
                 'fast_native': 1,
-                'legacy': 2,
             }.get(compute_engine, 0)
             self.compute_engine_choice.SetSelection(compute_engine_idx)
 
@@ -3471,7 +3471,7 @@ class SettingsDialog(wx.Dialog):
                 .replace('-', '_')
             )
             if (
-                str(defaults.get('compute_engine', 'auto') or 'auto').lower() != 'auto'
+                str(defaults.get('compute_engine', 'auto') or 'auto').strip().lower() not in {'auto', 'legacy'}
                 or str(defaults.get('time_stepping', 'auto') or 'auto').lower() != 'auto'
                 or h_conv_val != 10.0
                 or h_bot_val != 10.0

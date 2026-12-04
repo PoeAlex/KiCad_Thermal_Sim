@@ -1,8 +1,9 @@
 """
 Thermal solver using finite volume method with BDF2 time integration.
 
-This module implements the core numerical solver for transient thermal
-simulation, including sparse matrix assembly and time-stepping.
+This module implements the core numerical solver for transient and steady-state
+thermal simulation using unified matrix-free structured/compact operators and
+multigrid-preconditioned conjugate gradients (zero SciPy).
 """
 
 import contextlib
@@ -17,8 +18,6 @@ from dataclasses import dataclass
 from typing import List, Dict, Any, Optional, Callable
 
 import numpy as np
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
 
 from .native_core import HAS_NATIVE_CORE, apply_structured_native
 
@@ -459,18 +458,28 @@ class SolverResult:
     k_norm_info: Dict
 
 
-@dataclass
-class CachedLinearSolver:
-    """Reusable factorization for an unchanged implicit BDF2 operator."""
+class _LinearOperator:
+    """Lightweight matrix-free linear operator replacing scipy.sparse.linalg.LinearOperator."""
 
-    solve: Callable[[np.ndarray], np.ndarray]
-    owner: Any
-    backend: str
+    def __init__(
+        self,
+        shape,
+        matvec: Callable[[np.ndarray], np.ndarray],
+        dtype=np.float64,
+        *,
+        matvec_into: Optional[Callable[[np.ndarray, np.ndarray], Any]] = None,
+        matvec_into_and_dot: Optional[Callable[[np.ndarray, np.ndarray], float]] = None,
+        solve_into: Optional[Callable[[np.ndarray, np.ndarray], Any]] = None,
+    ):
+        self.shape = (int(shape[0]), int(shape[1]))
+        self.dtype = np.dtype(dtype)
+        self.matvec = matvec
+        self._matvec_into = matvec_into
+        self._matvec_into_and_dot = matvec_into_and_dot
+        self._solve_into = solve_into
 
-    def release(self):
-        """Release the optional native factorization."""
-        _release_linear_solver(self.owner)
-        self.owner = None
+    def __call__(self, vector: np.ndarray) -> np.ndarray:
+        return self.matvec(vector)
 
 
 def _restrict_2x2_into(array: np.ndarray, out: np.ndarray) -> np.ndarray:
@@ -592,11 +601,11 @@ def _coarsen_structured_operator(
     )
 
 
-def _assemble_structured_csc(
+def _assemble_structured_dense(
     operator: "StructuredThermalOperator",
     scaled_capacity: np.ndarray,
-) -> sp.csc_matrix:
-    """Assemble ``K + diag(scaled_capacity)`` on a coarse structured grid."""
+) -> np.ndarray:
+    """Assemble ``K + diag(scaled_capacity)`` as a dense float64 matrix on a coarse grid."""
     layers = operator.layer_count
     rows = operator.rows
     cols = operator.cols
@@ -605,10 +614,8 @@ def _assemble_structured_csc(
     diagonal = operator.stiffness_diag.astype(np.float64, copy=False) + np.asarray(
         scaled_capacity, dtype=np.float64
     )
-
-    row_parts = [np.arange(node_count, dtype=np.int64)]
-    col_parts = [np.arange(node_count, dtype=np.int64)]
-    data_parts = [diagonal]
+    matrix = np.zeros((node_count, node_count), dtype=np.float64)
+    np.fill_diagonal(matrix, diagonal)
 
     if cols > 1:
         layer_base = np.arange(layers, dtype=np.int64)[:, None, None] * plane_cells
@@ -617,9 +624,8 @@ def _assemble_structured_csc(
         left = (layer_base + row_base + col_base).reshape(-1)
         right = left + 1
         conductance = -operator.gx.astype(np.float64, copy=False).reshape(-1)
-        row_parts.extend((left, right))
-        col_parts.extend((right, left))
-        data_parts.extend((conductance, conductance))
+        matrix[left, right] += conductance
+        matrix[right, left] += conductance
 
     if rows > 1:
         layer_base = np.arange(layers, dtype=np.int64)[:, None, None] * plane_cells
@@ -628,9 +634,8 @@ def _assemble_structured_csc(
         upper = (layer_base + row_base + col_base).reshape(-1)
         lower = upper + cols
         conductance = -operator.gy.astype(np.float64, copy=False).reshape(-1)
-        row_parts.extend((upper, lower))
-        col_parts.extend((lower, upper))
-        data_parts.extend((conductance, conductance))
+        matrix[upper, lower] += conductance
+        matrix[lower, upper] += conductance
 
     if layers > 1 and operator.gz.size:
         plane_idx = np.arange(plane_cells, dtype=np.int64)[None, :]
@@ -639,18 +644,10 @@ def _assemble_structured_csc(
         ).reshape(-1)
         bottom = top + plane_cells
         conductance = -operator.gz.astype(np.float64, copy=False).reshape(-1)
-        row_parts.extend((top, bottom))
-        col_parts.extend((bottom, top))
-        data_parts.extend((conductance, conductance))
+        matrix[top, bottom] += conductance
+        matrix[bottom, top] += conductance
 
-    return sp.coo_matrix(
-        (
-            np.concatenate(data_parts),
-            (np.concatenate(row_parts), np.concatenate(col_parts)),
-        ),
-        shape=(node_count, node_count),
-        dtype=np.float64,
-    ).tocsc()
+    return matrix
 
 
 def _apply_with_diagonal_f32_into(
@@ -833,22 +830,48 @@ def _build_coarse_solver(
     coarsest_op: "StructuredThermalOperator",
     scaled_capacity: np.ndarray,
 ):
-    """Assemble and factorize the coarsest float64 CSC system."""
+    """Assemble and factorize the coarsest float64 dense system using pure NumPy."""
     scaled_cap_f64 = np.asarray(scaled_capacity, dtype=np.float64)
-    coarse_matrix = _assemble_structured_csc(coarsest_op, scaled_cap_f64)
+    coarse_matrix = _assemble_structured_dense(coarsest_op, scaled_cap_f64)
+    n = coarse_matrix.shape[0]
+    if n == 0:
+        return lambda rhs: np.empty(0, dtype=np.float64)
+
+    diag = np.diag(coarse_matrix)
+    if np.all(diag > 1e-30):
+        try:
+            inv_sqrt_d = 1.0 / np.sqrt(diag)
+            scaled = (coarse_matrix * inv_sqrt_d[:, None]) * inv_sqrt_d[None, :]
+            chol_l = np.linalg.cholesky(scaled)
+            chol_l_inv = np.linalg.solve(chol_l, np.eye(n, dtype=np.float64))
+            if np.all(np.isfinite(chol_l_inv)):
+                def _solve_cholesky(rhs, _l_inv=chol_l_inv, _inv_sqrt_d=inv_sqrt_d):
+                    vec = _inv_sqrt_d * np.asarray(rhs, dtype=np.float64).reshape(-1)
+                    return _inv_sqrt_d * (_l_inv.T @ (_l_inv @ vec))
+
+                return _solve_cholesky
+        except np.linalg.LinAlgError:
+            pass
+
     try:
-        return spla.factorized(coarse_matrix)
-    except Exception:
-        coarse_diag = (
-            coarsest_op.stiffness_diag.astype(np.float64, copy=False) + scaled_cap_f64
-        )
-        coarse_inv = np.divide(
-            1.0,
-            coarse_diag,
-            out=np.zeros_like(coarse_diag),
-            where=np.abs(coarse_diag) > 1e-30,
-        )
-        return lambda rhs, _inv=coarse_inv: _inv * rhs
+        coarse_inv_mat = np.linalg.solve(coarse_matrix, np.eye(n, dtype=np.float64))
+        if np.all(np.isfinite(coarse_inv_mat)):
+            return lambda rhs, _inv_mat=coarse_inv_mat: _inv_mat @ np.asarray(
+                rhs, dtype=np.float64
+            ).reshape(-1)
+    except np.linalg.LinAlgError:
+        pass
+
+    coarse_diag = (
+        coarsest_op.stiffness_diag.astype(np.float64, copy=False) + scaled_cap_f64
+    )
+    coarse_inv = np.divide(
+        1.0,
+        coarse_diag,
+        out=np.zeros_like(coarse_diag),
+        where=np.abs(coarse_diag) > 1e-30,
+    )
+    return lambda rhs, _inv=coarse_inv: _inv * np.asarray(rhs, dtype=np.float64).reshape(-1)
 
 
 class _BaseGeometricMultigrid:
@@ -1254,6 +1277,19 @@ class StructuredThermalOperator:
         edge_count = self.gx.size + self.gy.size + self.gz.size
         return int(self.shape[0] + 2 * edge_count)
 
+    @property
+    def nnz(self) -> int:
+        """Compatibility alias returning the non-zero count estimate."""
+        return self.nnz_estimate
+
+    def diagonal(self) -> np.ndarray:
+        """Return the stiffness diagonal as a 1D float64 copy."""
+        return self.stiffness_diag.astype(np.float64, copy=True)
+
+    def toarray(self) -> np.ndarray:
+        """Assemble the dense float64 stiffness matrix (intended for small test grids)."""
+        return _assemble_structured_dense(self, np.zeros(self.shape[0], dtype=np.float64))
+
     def clear_caches(self):
         """Release cached coarse operator hierarchies and preconditioners."""
         self._preconditioner_cache.clear()
@@ -1328,7 +1364,7 @@ class StructuredThermalOperator:
         return levels
 
     def implicit_linear_operator(self, capacity, derivative_scale):
-        """Return ``K + derivative_scale * C`` as a SciPy LinearOperator."""
+        """Return ``K + derivative_scale * C`` as a ``_LinearOperator`` and MG preconditioner."""
         if (
             isinstance(capacity, np.ndarray)
             and capacity.dtype == np.float64
@@ -1348,7 +1384,7 @@ class StructuredThermalOperator:
         def matvec(vector):
             return self._apply_with_diagonal(diag_mass, vector)
 
-        operator = spla.LinearOperator(shape, matvec=matvec, dtype=np.float64)
+        operator = _LinearOperator(shape, matvec=matvec, dtype=np.float64)
 
         if self.rows < 8 or self.cols < 8:
             diagonal = self.stiffness_diag + scaled_capacity
@@ -1358,13 +1394,11 @@ class StructuredThermalOperator:
                 out=np.zeros_like(diagonal),
                 where=np.abs(diagonal) > 1e-30,
             )
-            preconditioner = spla.LinearOperator(
+            preconditioner = _LinearOperator(
                 shape,
                 matvec=lambda vector: inverse_diagonal * vector,
                 dtype=np.float64,
-            )
-            preconditioner._solve_into = lambda v, out: np.multiply(
-                inverse_diagonal, v, out=out
+                solve_into=lambda v, out: np.multiply(inverse_diagonal, v, out=out),
             )
             return operator, preconditioner
 
@@ -1382,12 +1416,12 @@ class StructuredThermalOperator:
             )
             self._preconditioner_cache[scale] = (cap_key, multigrid)
 
-        preconditioner = spla.LinearOperator(
+        preconditioner = _LinearOperator(
             shape,
             matvec=multigrid.solve,
             dtype=np.float64,
+            solve_into=multigrid.solve_into,
         )
-        preconditioner._solve_into = multigrid.solve_into
         preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
         preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
         preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
@@ -2045,6 +2079,11 @@ class CompactStructuredThermalOperator:
         )
         return int(self.shape[0] + 2 * (x_edges + y_edges + z_edges))
 
+    @property
+    def nnz(self) -> int:
+        """Compatibility alias returning the non-zero count estimate."""
+        return self.nnz_estimate
+
     def clear_caches(self):
         """Release cached coarse operator hierarchies and preconditioners."""
         self._preconditioner_cache.clear()
@@ -2339,19 +2378,23 @@ class CompactStructuredThermalOperator:
         return self._coarse_operators
 
     def implicit_linear_operator(self, capacity, derivative_scale):
-        """Return ``K + derivative_scale * C`` as a SciPy LinearOperator and MG preconditioner."""
+        """Return ``K + derivative_scale * C`` as a ``_LinearOperator`` and MG preconditioner."""
         scale = float(derivative_scale)
         shape = self.shape
 
         def matvec(vector):
             return self._apply_with_scale(scale, vector)
 
-        operator = spla.LinearOperator(shape, matvec=matvec, dtype=np.float64)
-        operator._matvec_into = lambda vector, out: self._apply_with_scale(
-            scale, vector, out=out
-        )
-        operator._matvec_into_and_dot = lambda v, out: self._apply_with_scale_and_dot(
-            scale, v, out
+        operator = _LinearOperator(
+            shape,
+            matvec=matvec,
+            dtype=np.float64,
+            matvec_into=lambda vector, out: self._apply_with_scale(
+                scale, vector, out=out
+            ),
+            matvec_into_and_dot=lambda v, out: self._apply_with_scale_and_dot(
+                scale, v, out
+            ),
         )
 
         if self.rows < 8 or self.cols < 8:
@@ -2366,13 +2409,11 @@ class CompactStructuredThermalOperator:
                     out=inv_view[l],
                     where=np.abs(full_diag) > 1e-30,
                 )
-            preconditioner = spla.LinearOperator(
+            preconditioner = _LinearOperator(
                 shape,
                 matvec=lambda vector: inv_diag * vector,
                 dtype=np.float64,
-            )
-            preconditioner._solve_into = lambda v, out: np.multiply(
-                inv_diag, v, out=out
+                solve_into=lambda v, out: np.multiply(inv_diag, v, out=out),
             )
             return operator, preconditioner
 
@@ -2402,12 +2443,12 @@ class CompactStructuredThermalOperator:
             )
             self._preconditioner_cache[scale] = (cap_key, multigrid)
 
-        preconditioner = spla.LinearOperator(
+        preconditioner = _LinearOperator(
             shape,
             matvec=multigrid.solve,
             dtype=np.float64,
+            solve_into=multigrid.solve_into,
         )
-        preconditioner._solve_into = multigrid.solve_into
         preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
         preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
         preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
@@ -2708,230 +2749,28 @@ def build_stiffness_matrix(
     settings: Dict,
     amb: float
 ):
-    """
-    Build the sparse stiffness matrix for thermal conduction.
-
-    Parameters
-    ----------
-    layer_count : int
-        Number of copper layers.
-    rows : int
-        Number of grid rows.
-    cols : int
-        Number of grid columns.
-    copper_mask : np.ndarray
-        Boolean mask of copper locations, shape (layers, rows, cols).
-    t_cu : np.ndarray
-        Copper thickness per layer in meters.
-    t_fr4_eff : np.ndarray
-        Effective FR4 thickness per layer in meters.
-    k_cu : float
-        Thermal conductivity of copper (W/m-K).
-    k_fr4 : float
-        Thermal conductivity of FR4 (W/m-K).
-    dx : float
-        Grid spacing in x direction (meters).
-    dy : float
-        Grid spacing in y direction (meters).
-    V_map : np.ndarray
-        Via enhancement factors, shape (rows, cols).
-    gap_m : List[float]
-        Dielectric gap between layers in meters.
-    H_map : np.ndarray
-        Heatsink mask, shape (rows, cols).
-    settings : Dict
-        Simulation settings.
-    amb : float
-        Ambient temperature.
-
-    Returns
-    -------
-    tuple
-        (K, b, hA, diag_extra) where:
-        - K : scipy.sparse.csr_matrix
-            Stiffness matrix including boundary conditions.
-        - b : np.ndarray
-            Right-hand side contribution from boundaries.
-        - hA : np.ndarray
-            Heat transfer coefficients times area for each node.
-        - diag_extra : np.ndarray
-            Diagonal additions for boundary conditions.
-    """
-    eps = 1e-12
-    pixel_area = dx * dy
-    RC = rows * cols
-    N = RC * layer_count
-
-    col_right = np.arange(cols - 1)[None, :]
-    row_all = np.arange(rows)[:, None]
-    col_all = np.arange(cols)[None, :]
-    row_down = np.arange(rows - 1)[:, None]
-    plane_idx = np.arange(RC, dtype=np.int64)
-
-    x_edges = layer_count * rows * max(cols - 1, 0)
-    y_edges = layer_count * max(rows - 1, 0) * cols
-    z_edges = ((layer_count - 1) * RC) if (layer_count > 1 and gap_m) else 0
-    pair_count = x_edges + y_edges + z_edges
-
-    row_idx = np.empty(pair_count * 4, dtype=np.int64)
-    col_idx = np.empty(pair_count * 4, dtype=np.int64)
-    data = np.empty(pair_count * 4, dtype=np.float64)
-    offset = 0
-
-    # Build in-plane conduction terms
-    for l in range(layer_count):
-        base = l * RC
-        s_layer = _layer_sheet_conductance(
-            copper_mask[l], k_cu, k_fr4, t_cu[l], t_fr4_eff[l]
-        )
-
-        # X-direction coupling
-        Gx = _harmonic_sheet_conductance(s_layer[:, :-1], s_layer[:, 1:]) * (dy / dx)
-
-        idx_left = base + row_all * cols + col_right
-        idx_right = idx_left + 1
-
-        g = Gx.ravel()
-        i_idx = idx_left.ravel()
-        j_idx = idx_right.ravel()
-        n = g.size
-        row_idx[offset:offset + n] = i_idx
-        col_idx[offset:offset + n] = i_idx
-        data[offset:offset + n] = g
-        offset += n
-        row_idx[offset:offset + n] = j_idx
-        col_idx[offset:offset + n] = j_idx
-        data[offset:offset + n] = g
-        offset += n
-        row_idx[offset:offset + n] = i_idx
-        col_idx[offset:offset + n] = j_idx
-        data[offset:offset + n] = -g
-        offset += n
-        row_idx[offset:offset + n] = j_idx
-        col_idx[offset:offset + n] = i_idx
-        data[offset:offset + n] = -g
-        offset += n
-
-        # Y-direction coupling
-        Gy = _harmonic_sheet_conductance(s_layer[:-1, :], s_layer[1:, :]) * (dx / dy)
-
-        idx_up = base + row_down * cols + col_all
-        idx_down = idx_up + cols
-
-        g = Gy.ravel()
-        i_idx = idx_up.ravel()
-        j_idx = idx_down.ravel()
-        n = g.size
-        row_idx[offset:offset + n] = i_idx
-        col_idx[offset:offset + n] = i_idx
-        data[offset:offset + n] = g
-        offset += n
-        row_idx[offset:offset + n] = j_idx
-        col_idx[offset:offset + n] = j_idx
-        data[offset:offset + n] = g
-        offset += n
-        row_idx[offset:offset + n] = i_idx
-        col_idx[offset:offset + n] = j_idx
-        data[offset:offset + n] = -g
-        offset += n
-        row_idx[offset:offset + n] = j_idx
-        col_idx[offset:offset + n] = i_idx
-        data[offset:offset + n] = -g
-        offset += n
-
-    # Inter-layer coupling through vias
-    if layer_count > 1 and gap_m:
-        V_enh = np.maximum(np.asarray(V_map, dtype=np.float64), 1.0)
-        if V_enh.ndim == 3:
-            if V_enh.shape != (layer_count - 1, rows, cols):
-                raise ValueError(
-                    f"3D V_map shape {V_enh.shape} does not match expected "
-                    f"({layer_count - 1}, {rows}, {cols})."
-                )
-        elif V_enh.ndim != 2:
-            raise ValueError(f"V_map must be 2D or 3D, got ndim={V_enh.ndim}.")
-        for l in range(layer_count - 1):
-            gap_val = max(gap_m[l], 1e-6)
-            Gz_base = k_fr4 * pixel_area / gap_val
-            v_slice = V_enh[l] if V_enh.ndim == 3 else V_enh
-            Gz = (Gz_base * v_slice).ravel()
-            i_idx = l * RC + plane_idx
-            j_idx = (l + 1) * RC + plane_idx
-            n = Gz.size
-            row_idx[offset:offset + n] = i_idx
-            col_idx[offset:offset + n] = i_idx
-            data[offset:offset + n] = Gz
-            offset += n
-            row_idx[offset:offset + n] = j_idx
-            col_idx[offset:offset + n] = j_idx
-            data[offset:offset + n] = Gz
-            offset += n
-            row_idx[offset:offset + n] = i_idx
-            col_idx[offset:offset + n] = j_idx
-            data[offset:offset + n] = -Gz
-            offset += n
-            row_idx[offset:offset + n] = j_idx
-            col_idx[offset:offset + n] = i_idx
-            data[offset:offset + n] = -Gz
-            offset += n
-
-    if offset != data.size:
-        row_idx = row_idx[:offset]
-        col_idx = col_idx[:offset]
-        data = data[:offset]
-
-    K_base = sp.coo_matrix(
-        (data, (row_idx, col_idx)),
-        shape=(N, N),
-        dtype=np.float64
-    ).tocsr()
-
-    # Boundary conditions
-    diag_extra = np.zeros(N, dtype=np.float64)
-    b = np.zeros(N, dtype=np.float64)
-
-    # Top surface convection
-    h_top, _ = _resolve_convection_coefficients(settings)
-    diag_add_top = h_top * pixel_area
-    top_idx = np.arange(RC, dtype=np.int64)
-    diag_extra[top_idx] += diag_add_top
-    b[top_idx] += diag_add_top * amb
-
-    # Bottom surface: air convection + heatsink
-    diag_add_bot, b_add_bot, hA_add_bot = _compute_bottom_boundary_terms(
-        H_map, pixel_area, settings, amb
+    """Build the matrix-free structured thermal operator and boundary vectors."""
+    return build_structured_operator(
+        layer_count=layer_count,
+        rows=rows,
+        cols=cols,
+        copper_mask=copper_mask,
+        t_cu=t_cu,
+        t_fr4_eff=t_fr4_eff,
+        k_cu=k_cu,
+        k_fr4=k_fr4,
+        dx=dx,
+        dy=dy,
+        V_map=V_map,
+        gap_m=gap_m,
+        H_map=H_map,
+        settings=settings,
+        amb=amb,
     )
-    bot_base = (layer_count - 1) * RC
-    bot_idx = bot_base + top_idx
-    diag_extra[bot_idx] += diag_add_bot
-    b[bot_idx] += b_add_bot
-
-    hA = np.zeros(N, dtype=np.float64)
-    hA[top_idx] += diag_add_top
-    hA[bot_idx] += hA_add_bot
-
-    K = K_base + sp.diags(diag_extra, format="csr")
-
-    return K, b, hA, diag_extra
-
-
-def _release_linear_solver(owner):
-    """Release native resources associated with an optional solver owner."""
-    if owner is not None and hasattr(owner, "free_memory"):
-        try:
-            owner.free_memory(everything=True)
-        except Exception:
-            pass
-
-
-def _factor_linear_system(A: sp.csr_matrix):
-    """Factor a thermal linear system using SciPy SuperLU."""
-    owner = spla.splu(A.tocsc())
-    return owner.solve, owner, "SciPy", None
 
 
 class _CancelledIterativeSolve(RuntimeError):
-    """Internal signal used to stop SciPy CG from its callback."""
+    """Internal signal used to stop iterative PCG from its callback."""
 
 
 _OPENBLAS_THREAD_SYMBOLS = (
@@ -3415,10 +3254,16 @@ def _heatsink_diagnostics(
     """Compute total heat output (W) and heatsink metadata for k_norm_info."""
     if hA is None and operator is not None and hasattr(operator, "convection_power"):
         p_pcb_air = float(operator.convection_power(T_flat, amb))
-    elif b is not None:
-        p_pcb_air = float(np.dot(hA, T_flat - amb) - np.sum(b - hA * amb))
     else:
-        p_pcb_air = float(np.dot(hA, T_flat - amb))
+        h_eff = hA
+        if h_eff is None and operator is not None and hasattr(operator, "boundary_diag"):
+            h_eff = operator.boundary_diag
+        if h_eff is None:
+            p_pcb_air = 0.0
+        elif b is not None:
+            p_pcb_air = float(np.dot(h_eff, T_flat - amb) - np.sum(b - h_eff * amb))
+        else:
+            p_pcb_air = float(np.dot(h_eff, T_flat - amb))
     if heatsink_model is None or not heatsink_model.is_active:
         return p_pcb_air, {}
     g = heatsink_model.pad_conductance
@@ -3530,10 +3375,10 @@ def _build_pwl_phase_plan(config: SolverConfig, node_count: int, Q_func):
 
 def run_steady_state(
     config: SolverConfig,
-    K: sp.csr_matrix,
+    K: Any,
     Q: np.ndarray,
-    b: np.ndarray,
-    hA: np.ndarray,
+    b: Optional[np.ndarray],
+    hA: Optional[np.ndarray],
     layer_count: int,
     rows: int,
     cols: int,
@@ -3541,134 +3386,21 @@ def run_steady_state(
     cancel_check: Optional[Callable[[], bool]] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
 ) -> SolverResult:
-    """Solve the steady-state thermal system ``K * T = Q + b`` directly."""
-    N = K.shape[0]
-    amb = config.amb
-    pin = _power_sum(Q)
-    hs_active = _validate_heatsink_model(heatsink_model, N, plane_size=rows * cols)
-    t_hs = (
-        float(amb if heatsink_model.initial_temp_c is None else heatsink_model.initial_temp_c)
-        if hs_active
-        else float(amb)
-    )
-
-    if cancel_check and cancel_check():
-        T_abort = np.full((layer_count, rows, cols), amb, dtype=np.float64)
-        _, hs_info = _heatsink_diagnostics(
-            heatsink_model if hs_active else None,
-            T_abort.reshape(-1),
-            t_hs,
-            hA,
-            amb,
+    """Solve the steady-state thermal system ``K * T = Q + b`` via unified matrix-free PCG."""
+    if isinstance(K, (StructuredThermalOperator, CompactStructuredThermalOperator)):
+        return run_steady_state_matrix_free(
+            config=config,
+            operator=K,
+            C=None,
+            Q=Q,
             b=b,
+            hA=hA,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+            heatsink_model=heatsink_model,
         )
-        k_norm_info = {
-            "strategy": "direct_steady_state",
-            "backend": "SciPy",
-            "multi_phase": False,
-            "time_stepping": "steady_state",
-            "N": N,
-            "nnz_K": int(K.nnz),
-            "dt_base": config.dt_base,
-            "steps_target": 1,
-            "steps_total": 0,
-            "factorization_s": 0.0,
-            "factorizations": 0,
-            "factorization_cache_hit": False,
-            "avg_solve_s": 0.0,
-            "pin_w": pin,
-            "pout_final_w": 0.0,
-            "steady_rel_diff": None,
-            "steady_state": True,
-            "early_steady_state_stop": False,
-        }
-        k_norm_info.update(hs_info)
-        return SolverResult(
-            T=T_abort,
-            aborted=True,
-            step_counter=0,
-            total_solve_time=0.0,
-            total_factor_time=0.0,
-            factor_count=0,
-            snapshot_stats=[],
-            snapshot_files=[],
-            phase_metrics=[],
-            balance_history=[],
-            k_norm_info=k_norm_info,
-        )
-
-    q_dense = Q.to_dense() if isinstance(Q, SparsePowerVector) else np.asarray(Q, dtype=np.float64)
-    rhs = q_dense + np.asarray(b, dtype=np.float64)
-    factor_start = time.perf_counter()
-    solve_fn, owner, backend, _ = _factor_linear_system(K)
-    factor_time = time.perf_counter() - factor_start
-    try:
-        solve_start = time.perf_counter()
-        if hs_active:
-            phase_hs = _HeatsinkPhaseState.prepare_direct(
-                heatsink_model, 0.0, solve_fn, node_count=N
-            )
-            r_hs = phase_hs.scalar_rhs(amb)
-            x1 = solve_fn(phase_hs.modified_rhs(rhs, r_hs))
-            Tn, t_hs = phase_hs.recover(x1, r_hs)
-        else:
-            Tn = np.asarray(solve_fn(rhs), dtype=np.float64).reshape(-1)
-        solve_time = time.perf_counter() - solve_start
-    finally:
-        _release_linear_solver(owner)
-
-    aborted = False
-    if progress_callback and not progress_callback(1, 1):
-        aborted = True
-
-    T = Tn.reshape((layer_count, rows, cols))
-    pout_final, hs_info = _heatsink_diagnostics(
-        heatsink_model if hs_active else None, Tn, t_hs, hA, amb, b=b
-    )
-    steady_rel_diff = abs(pin - pout_final) / max(abs(pin), 1e-9)
-
-    phase_metrics = [{
-        "phase": "steady_state",
-        "dt": 0.0,
-        "steps": 1,
-        "assembly_s": 0.0,
-        "factorization_s": factor_time,
-        "avg_solve_s": solve_time,
-        "backend": backend,
-    }]
-    k_norm_info = {
-        "strategy": "direct_steady_state",
-        "backend": backend,
-        "multi_phase": False,
-        "time_stepping": "steady_state",
-        "N": N,
-        "nnz_K": int(K.nnz),
-        "dt_base": config.dt_base,
-        "steps_target": 1,
-        "steps_total": 1,
-        "factorization_s": factor_time,
-        "factorizations": 1,
-        "factorization_cache_hit": False,
-        "avg_solve_s": solve_time,
-        "pin_w": pin,
-        "pout_final_w": pout_final,
-        "steady_rel_diff": steady_rel_diff,
-        "steady_state": True,
-        "early_steady_state_stop": False,
-    }
-    k_norm_info.update(hs_info)
-    return SolverResult(
-        T=T,
-        aborted=aborted,
-        step_counter=1,
-        total_solve_time=solve_time,
-        total_factor_time=factor_time,
-        factor_count=1,
-        snapshot_stats=[],
-        snapshot_files=[],
-        phase_metrics=phase_metrics,
-        balance_history=[],
-        k_norm_info=k_norm_info,
+    raise TypeError(
+        "K must be a StructuredThermalOperator or CompactStructuredThermalOperator."
     )
 
 
@@ -4531,11 +4263,11 @@ def run_simulation_matrix_free(
 
 def run_simulation(
     config: SolverConfig,
-    K: sp.csr_matrix,
-    C: np.ndarray,
+    K: Any,
+    C: Optional[np.ndarray],
     Q: np.ndarray,
-    b: np.ndarray,
-    hA: np.ndarray,
+    b: Optional[np.ndarray],
+    hA: Optional[np.ndarray],
     layer_count: int,
     rows: int,
     cols: int,
@@ -4547,52 +4279,8 @@ def run_simulation(
     factorization_cache_key: Optional[str] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
 ) -> SolverResult:
-    """
-    Run the transient thermal simulation using BDF2 time integration.
-
-    Parameters
-    ----------
-    config : SolverConfig
-        Solver configuration.
-    K : scipy.sparse.csr_matrix
-        Stiffness matrix (N x N).
-    C : np.ndarray
-        Heat capacity per node (N,).
-    Q : np.ndarray
-        Heat source per node (N,).
-    b : np.ndarray
-        Boundary condition contribution (N,).
-    hA : np.ndarray
-        Heat transfer coefficient times area per node (N,).
-    layer_count : int
-        Number of copper layers.
-    rows : int
-        Number of grid rows.
-    cols : int
-        Number of grid columns.
-    progress_callback : callable, optional
-        Function(current_step, total_steps) -> bool.
-        Returns False to abort simulation.
-    snapshot_callback : callable, optional
-        Function(T_view, t_elapsed, snap_index) -> filename.
-        Called to save snapshots at specified times.
-    Q_func : callable, optional
-        Function(t) -> np.ndarray returning heat source vector at time t.
-        When provided, Q is updated each time step for time-varying power.
-        When None, the constant Q array is used throughout.
-    factorization_cache : object, optional
-        Single-entry cache exposing ``get(key)`` and ``put(key, value)``.
-        Used only by the source-independent uniform BDF2 operator.
-    factorization_cache_key : str, optional
-        Complete identity for the cached operator and time-step configuration.
-    heatsink_model : HeatsinkModel, optional
-        Lumped 0D dynamic heatsink model coupled via exact Sherman-Morrison.
-
-    Returns
-    -------
-    SolverResult
-        Simulation results including final temperature and diagnostics.
-    """
+    """Run thermal simulation via the unified matrix-free solver."""
+    _ = (factorization_cache, factorization_cache_key)
     if config.steady_state and Q_func is None:
         return run_steady_state(
             config=config,
@@ -4607,547 +4295,20 @@ def run_simulation(
             cancel_check=cancel_check,
             heatsink_model=heatsink_model,
         )
-
-    N = K.shape[0]
-    RC = rows * cols
-    sim_time = config.sim_time
-    amb = config.amb
-    hs_active = _validate_heatsink_model(heatsink_model, N, plane_size=RC)
-    c_hs = max(0.0, float(heatsink_model.capacity_j_k)) if hs_active else 0.0
-    t_hs = (
-        float(amb if heatsink_model.initial_temp_c is None else heatsink_model.initial_temp_c)
-        if hs_active
-        else float(amb)
-    )
-    t_hs_prev = t_hs
-
-    backend = "SciPy"
-    backend_modes = []
-
-    # Initialize temperature
-    Tn = np.ones(N, dtype=np.float64) * amb
-    Tnm1 = Tn.copy()
-    e0 = float(np.sum(C * (Tn - amb))) + (c_hs * (t_hs - amb) if hs_active else 0.0)
-    b_offset = float(np.sum(b - hA * amb))
-    energy_in_j = 0.0
-    energy_out_j = 0.0
-    balance_integral = 0.0
-    pout_step = float(np.sum(hA * (Tn - amb))) - b_offset + (
-        heatsink_model.g_hs_amb * (t_hs - amb) if hs_active else 0.0
-    )
-    prev_snap_time = 0.0
-    prev_snap_energy = e0
-    Q_current = Q_func(0.0) if Q_func is not None else Q
-    pin = _power_sum(Q_current)
-
-    # Tracking variables
-    step_counter = 0
-    snap_cnt = 1
-    next_snap_idx = 0
-    current_time = 0.0
-    aborted = False
-    early_stopped = False
-    total_solve_time = 0.0
-    total_factor_time = 0.0
-    factor_count = 0
-    factorization_cache_used = False
-    snapshot_stats = []
-    snapshot_files = []
-    phase_metrics = []
-    balance_history = []
-
-    if Q_func is not None and hasattr(Q_func, "breakpoints"):
-        time_stepping_used, phase_plan = _build_pwl_phase_plan(config, N, Q_func)
-    else:
-        time_stepping_used, phase_plan = _build_phase_plan(config, N)
-    snap_tol = 1e-9 * max(1.0, float(sim_time))
-    total_steps = sum(item[2] for item in phase_plan)
-
-    update_interval = max(1, total_steps // 100)
-
-    def should_early_stop():
-        if (
-            not config.early_stop
-            or Q_func is not None
-            or step_counter < 5
-            or pin <= 1e-12
-        ):
-            return False
-        if config.snapshots_enabled and next_snap_idx < len(config.snap_times):
-            return False
-        if abs(pin - pout_step) / pin >= 1e-4:
-            return False
-        max_delta = float(np.max(np.abs(Tn - Tnm1)))
-        if hs_active:
-            max_delta = max(max_delta, abs(t_hs - t_hs_prev))
-        return max_delta < 1e-4
-
-    def record_snapshot(t_elapsed):
-        nonlocal prev_snap_time, prev_snap_energy, snap_cnt
-        T_view = Tn.reshape((layer_count, rows, cols))
-        max_top = float(np.max(T_view[0]))
-        max_bot = float(np.max(T_view[-1]))
-        delta_t = Tn - amb
-        energy = float(np.sum(C * delta_t)) + (
-            c_hs * (t_hs - amb) if hs_active else 0.0
+    if isinstance(K, (StructuredThermalOperator, CompactStructuredThermalOperator)):
+        return run_simulation_matrix_free(
+            config=config,
+            operator=K,
+            C=C,
+            Q=Q,
+            b=b,
+            hA=hA,
+            progress_callback=progress_callback,
+            snapshot_callback=snapshot_callback,
+            Q_func=Q_func,
+            cancel_check=cancel_check,
+            heatsink_model=heatsink_model,
         )
-        dE = energy - e0
-        eps_abs = abs(dE - balance_integral)
-        energy_scale = max(energy_in_j, abs(energy_out_j), abs(dE), 1e-12)
-        eps_rel = eps_abs / energy_scale
-        balance_warn = eps_rel > 0.01 or eps_abs > 0.01
-
-        print(
-            "[ThermalSim][EnergyBalance] "
-            f"t={t_elapsed:.3f}s E={energy:.6f}J Pin={pin:.6f}W "
-            f"Pout={pout_step:.6f}W eps_abs={eps_abs:.6f}J eps_rel={eps_rel:.6f}"
-        )
-        if balance_warn:
-            print(
-                "[ThermalSim][EnergyBalance][WARN] "
-                f"eps_rel={eps_rel:.6f} eps_abs={eps_abs:.6f}J"
-            )
-
-        interval_t = t_elapsed - prev_snap_time
-        if interval_t > 0:
-            balance_history.append({
-                "delta_t": interval_t,
-                "dE": energy - prev_snap_energy
-            })
-        prev_snap_time = t_elapsed
-        prev_snap_energy = energy
-
-        snap_entry = {
-            "t": t_elapsed,
-            "max_top": max_top,
-            "max_bottom": max_bot,
-            "energy": energy,
-            "pin": pin,
-            "pout": pout_step,
-            "energy_in_j": energy_in_j,
-            "energy_out_j": energy_out_j,
-            "eps_abs": eps_abs,
-            "eps_rel": eps_rel,
-            "energy_warn": balance_warn
-        }
-        if hs_active:
-            snap_entry["heatsink_temp_c"] = float(t_hs)
-        snapshot_stats.append(snap_entry)
-
-        if snapshot_callback:
-            snap_path = snapshot_callback(T_view, t_elapsed, snap_cnt)
-            if snap_path:
-                snapshot_files.append((t_elapsed, snap_path))
-        snap_cnt += 1
-
-    def advance_step(
-        rhs,
-        solver,
-        dt_k,
-        phase_hs: Optional[_HeatsinkPhaseState] = None,
-        bdf2_hs: bool = False,
-    ):
-        nonlocal Tnm1, Tn, t_hs, t_hs_prev, current_time, step_counter
-        nonlocal pout_step, balance_integral, total_solve_time
-        nonlocal energy_in_j, energy_out_j
-        if phase_hs is not None:
-            r_hs = phase_hs.scalar_rhs(amb, t_hs, t_hs_prev, dt_k, bdf2=bdf2_hs)
-            solve_rhs = phase_hs.modified_rhs(rhs, r_hs)
-        else:
-            r_hs = 0.0
-            solve_rhs = rhs
-        solve_start = time.perf_counter()
-        Tnp1 = solver(solve_rhs)
-        solve_elapsed = time.perf_counter() - solve_start
-        total_solve_time += solve_elapsed
-        if phase_hs is not None:
-            Tnp1, t_hs_new = phase_hs.recover(Tnp1, r_hs)
-            t_hs_prev, t_hs = t_hs, t_hs_new
-        Tnm1, Tn = Tn, Tnp1
-        current_time += dt_k
-        step_counter += 1
-        delta_t = Tn - amb
-        pout_step = float(np.sum(hA * delta_t)) - b_offset + (
-            heatsink_model.g_hs_amb * (t_hs - amb) if hs_active else 0.0
-        )
-        energy_in_j += dt_k * pin
-        energy_out_j += dt_k * pout_step
-        balance_integral = energy_in_j - energy_out_j
-        return solve_elapsed
-
-    # Main time-stepping loop
-    for pdef, phase_time, phase_step_count, phase_dt in phase_plan:
-        if phase_step_count <= 0 or aborted or early_stopped:
-            continue
-
-        # Build system matrices for this phase
-        assembly_start = time.perf_counter()
-        D = C / phase_dt
-        two_D = 2.0 * D
-        half_D = 0.5 * D
-        one_half_D = 1.5 * D
-        rhs_workspace = np.empty(N, dtype=np.float64)
-        use_single_factor_be_startup = bool(pdef.get("derivative_start")) and phase_step_count >= 2
-        A_bdf2 = K + sp.diags(one_half_D, format="csr")
-        A_be = None if use_single_factor_be_startup else (K + sp.diags(D, format="csr"))
-        assembly_time = time.perf_counter() - assembly_start
-
-        def build_bdf2_rhs(q_value):
-            """Populate the reusable BDF2 right-hand-side buffer."""
-            np.multiply(two_D, Tn, out=rhs_workspace)
-            rhs_workspace[...] -= half_D * Tnm1
-            _add_source_to(rhs_workspace, q_value)
-            rhs_workspace[...] += b
-            return rhs_workspace
-
-        if use_single_factor_be_startup:
-            # L-stable 3-substep Backward Euler startup with dt_be = (2/3) * phase_dt
-            # shares the exact matrix K + (1.5 / phase_dt) * C = A_bdf2, eliminating
-            # step-1 overshoot while keeping a single LU factorization.
-            factor_cache_hit = False
-            factor_cached = False
-            cached_factor = (
-                factorization_cache.get(factorization_cache_key)
-                if factorization_cache is not None and factorization_cache_key
-                else None
-            )
-            if cached_factor is not None:
-                solve_bdf2 = cached_factor.solve
-                bdf_owner = cached_factor.owner
-                phase_backend = cached_factor.backend
-                factor_time = 0.0
-                factor_cache_hit = True
-                factor_cached = True
-                factorization_cache_used = True
-            else:
-                factor_start = time.perf_counter()
-                solve_bdf2, bdf_owner, phase_backend, _ = _factor_linear_system(A_bdf2)
-                factor_time = time.perf_counter() - factor_start
-                total_factor_time += factor_time
-                factor_count += 1
-                if factorization_cache is not None and factorization_cache_key:
-                    factorization_cache.put(
-                        factorization_cache_key,
-                        CachedLinearSolver(solve_bdf2, bdf_owner, phase_backend),
-                    )
-                    factor_cached = True
-            phase_hs_bdf = (
-                _HeatsinkPhaseState.prepare_direct(
-                    heatsink_model, 1.5 / phase_dt, solve_bdf2, node_count=N
-                )
-                if hs_active
-                else None
-            )
-            backend_modes.append(phase_backend)
-            phase_solve_time = 0.0
-            phase_steps_done = 0
-
-            dt_be = (2.0 / 3.0) * phase_dt
-            be_sub_temps = []
-            be_sub_hs = []
-            for _sub in range(3):
-                if cancel_check and cancel_check():
-                    aborted = True
-                    break
-                if Q_func is not None:
-                    Q_current = _evaluate_step_power(
-                        Q_func, Q, current_time, current_time + dt_be
-                    )
-                    pin = _power_sum(Q_current)
-                np.multiply(one_half_D, Tn, out=rhs_workspace)
-                _add_source_to(rhs_workspace, Q_current)
-                rhs_workspace[...] += b
-                phase_solve_time += advance_step(
-                    rhs_workspace,
-                    solve_bdf2,
-                    dt_be,
-                    phase_hs=phase_hs_bdf,
-                    bdf2_hs=False,
-                )
-                be_sub_temps.append(Tn)
-                be_sub_hs.append(t_hs)
-                if config.snapshots_enabled:
-                    while (
-                        next_snap_idx < len(config.snap_times)
-                        and current_time + snap_tol >= config.snap_times[next_snap_idx]
-                    ):
-                        record_snapshot(config.snap_times[next_snap_idx])
-                        next_snap_idx += 1
-            if not aborted:
-                Tnm1 = 0.5 * (be_sub_temps[0] + be_sub_temps[1])
-                if hs_active:
-                    t_hs_prev = 0.5 * (be_sub_hs[0] + be_sub_hs[1])
-                phase_steps_done = 2
-                if progress_callback and not progress_callback(
-                    min(step_counter, total_steps), total_steps
-                ):
-                    aborted = True
-                    print("[ThermalSim] Simulation cancelled by user.")
-
-            while not aborted and not early_stopped and phase_steps_done < phase_step_count:
-                if cancel_check and cancel_check():
-                    aborted = True
-                    break
-                if Q_func is not None:
-                    Q_current = _evaluate_step_power(
-                        Q_func, Q, current_time, current_time + phase_dt
-                    )
-                    pin = _power_sum(Q_current)
-                rhs = build_bdf2_rhs(Q_current)
-                phase_solve_time += advance_step(
-                    rhs,
-                    solve_bdf2,
-                    phase_dt,
-                    phase_hs=phase_hs_bdf,
-                    bdf2_hs=True,
-                )
-                phase_steps_done += 1
-
-                if step_counter % update_interval == 0 or step_counter >= total_steps:
-                    if progress_callback and not progress_callback(
-                        min(step_counter, total_steps), total_steps
-                    ):
-                        aborted = True
-                        print("[ThermalSim] Simulation cancelled by user.")
-                        break
-                if config.snapshots_enabled:
-                    while (
-                        next_snap_idx < len(config.snap_times)
-                        and current_time + snap_tol >= config.snap_times[next_snap_idx]
-                    ):
-                        record_snapshot(config.snap_times[next_snap_idx])
-                        next_snap_idx += 1
-                if should_early_stop():
-                    early_stopped = True
-                    break
-
-            if not factor_cached:
-                _release_linear_solver(bdf_owner)
-            del solve_bdf2, bdf_owner, A_bdf2
-            phase_metrics.append({
-                "phase": pdef["name"],
-                "dt": phase_dt,
-                "steps": phase_steps_done,
-                "assembly_s": assembly_time,
-                "factorization_s": factor_time,
-                "avg_solve_s": phase_solve_time / max(phase_steps_done, 1),
-                "startup": "derivative_bdf2",
-                "backend": phase_backend,
-                "factorization_cache_hit": factor_cache_hit,
-            })
-            if aborted or early_stopped:
-                break
-            continue
-
-        phase_solve_time = 0.0
-        phase_factor_time = 0.0
-        phase_steps_done = 0
-        phase_backend = None
-
-        # Backward Euler bootstraps BDF2. It is a one-shot matrix, so release
-        # its factorization before preparing the reusable BDF2 system.
-        factor_start = time.perf_counter()
-        solve_be, be_owner, be_backend, _ = _factor_linear_system(A_be)
-        factor_elapsed = time.perf_counter() - factor_start
-        phase_factor_time += factor_elapsed
-        total_factor_time += factor_elapsed
-        factor_count += 1
-        backend_modes.append(be_backend)
-        phase_backend = be_backend
-        phase_hs_be = (
-            _HeatsinkPhaseState.prepare_direct(
-                heatsink_model, 1.0 / phase_dt, solve_be, node_count=N
-            )
-            if hs_active
-            else None
-        )
-
-        if Q_func is not None:
-            Q_current = _evaluate_step_power(
-                Q_func, Q, current_time, current_time + phase_dt
-            )
-            pin = _power_sum(Q_current)
-        np.multiply(D, Tn, out=rhs_workspace)
-        _add_source_to(rhs_workspace, Q_current)
-        rhs_workspace += b
-        rhs1 = rhs_workspace
-        solve_elapsed = advance_step(
-            rhs1,
-            solve_be,
-            phase_dt,
-            phase_hs=phase_hs_be,
-            bdf2_hs=False,
-        )
-        phase_solve_time += solve_elapsed
-        phase_steps_done += 1
-
-        _release_linear_solver(be_owner)
-        del solve_be, be_owner, A_be
-
-        if cancel_check and cancel_check():
-            aborted = True
-
-        if step_counter % update_interval == 0 or step_counter == total_steps:
-            if progress_callback and not progress_callback(step_counter, total_steps):
-                aborted = True
-                print("[ThermalSim] Simulation cancelled by user.")
-                break
-
-        if config.snapshots_enabled:
-            while (
-                next_snap_idx < len(config.snap_times)
-                and current_time + snap_tol >= config.snap_times[next_snap_idx]
-            ):
-                record_snapshot(config.snap_times[next_snap_idx])
-                next_snap_idx += 1
-
-        if not aborted and should_early_stop():
-            early_stopped = True
-
-        # Explicitly factor the BDF2 system once and reuse that exact owner.
-        solve_bdf2 = None
-        bdf_owner = None
-        phase_hs_bdf = None
-        if not aborted and not early_stopped and phase_step_count > 1:
-            factor_start = time.perf_counter()
-            solve_bdf2, bdf_owner, bdf_backend, _ = _factor_linear_system(A_bdf2)
-            factor_elapsed = time.perf_counter() - factor_start
-            phase_factor_time += factor_elapsed
-            total_factor_time += factor_elapsed
-            factor_count += 1
-            backend_modes.append(bdf_backend)
-            phase_backend = bdf_backend
-            if hs_active:
-                phase_hs_bdf = _HeatsinkPhaseState.prepare_direct(
-                    heatsink_model, 1.5 / phase_dt, solve_bdf2, node_count=N
-                )
-
-        while not aborted and not early_stopped and phase_steps_done < phase_step_count:
-            if cancel_check and cancel_check():
-                aborted = True
-                break
-            if Q_func is not None:
-                Q_current = _evaluate_step_power(
-                    Q_func, Q, current_time, current_time + phase_dt
-                )
-                pin = _power_sum(Q_current)
-            rhs = build_bdf2_rhs(Q_current)
-            solve_elapsed = advance_step(
-                rhs,
-                solve_bdf2,
-                phase_dt,
-                phase_hs=phase_hs_bdf,
-                bdf2_hs=True,
-            )
-            phase_solve_time += solve_elapsed
-            phase_steps_done += 1
-
-            if step_counter % update_interval == 0 or step_counter == total_steps:
-                if progress_callback and not progress_callback(step_counter, total_steps):
-                    aborted = True
-                    print("[ThermalSim] Simulation cancelled by user.")
-                    break
-
-            if config.snapshots_enabled:
-                while (
-                    next_snap_idx < len(config.snap_times)
-                    and current_time + snap_tol >= config.snap_times[next_snap_idx]
-                ):
-                    record_snapshot(config.snap_times[next_snap_idx])
-                    next_snap_idx += 1
-
-            if should_early_stop():
-                early_stopped = True
-                break
-
-            if aborted:
-                break
-
-        _release_linear_solver(bdf_owner)
-        if solve_bdf2 is not None:
-            del solve_bdf2
-        if bdf_owner is not None:
-            del bdf_owner
-        del A_bdf2
-
-        phase_avg_solve = phase_solve_time / max(phase_steps_done, 1)
-        phase_metrics.append({
-            "phase": pdef["name"],
-            "dt": phase_dt,
-            "steps": phase_steps_done,
-            "assembly_s": assembly_time,
-            "factorization_s": phase_factor_time,
-            "avg_solve_s": phase_avg_solve,
-            "backend": phase_backend,
-        })
-
-        if aborted or early_stopped:
-            break
-
-    # Compute final statistics
-    avg_solve_time = total_solve_time / max(step_counter, 1)
-    T = Tn.reshape((layer_count, rows, cols))
-    pout_final, hs_info = _heatsink_diagnostics(
-        heatsink_model if hs_active else None, Tn, t_hs, hA, amb, b=b
-    )
-
-    steady_ok = early_stopped
-    rel_diff = None
-    if not steady_ok and Q_func is None and balance_history:
-        recent = balance_history[-min(3, len(balance_history)):]
-        steady_ok = all(
-            abs(item["dE"]) / max(abs(item["delta_t"] * pin), 1e-9) < 0.01
-            for item in recent
-        )
-    if steady_ok:
-        rel_diff = abs(pin - pout_final) / max(abs(pin), 1e-9)
-        print(
-            "[ThermalSim][EnergyBalance][Final] "
-            f"Pin={pin:.6f}W Pout={pout_final:.6f}W rel_diff={rel_diff:.6f}"
-        )
-
-    if backend_modes:
-        backend = backend_modes[-1] if len(set(backend_modes)) == 1 else " -> ".join(dict.fromkeys(backend_modes))
-
-    pin_report_w = (
-        (energy_in_j / current_time)
-        if (Q_func is not None and current_time > 0.0)
-        else pin
-    )
-
-    k_norm_info = {
-        "strategy": "implicit_fvm_bdf2",
-        "backend": backend,
-        "multi_phase": time_stepping_used != "uniform",
-        "time_stepping": time_stepping_used,
-        "N": N,
-        "nnz_K": int(K.nnz),
-        "dt_base": config.dt_base,
-        "steps_target": config.steps_target,
-        "steps_total": step_counter,
-        "factorization_s": total_factor_time,
-        "factorizations": factor_count,
-        "factorization_cache_hit": factorization_cache_used,
-        "avg_solve_s": avg_solve_time,
-        "pin_w": pin_report_w,
-        "pout_final_w": pout_final,
-        "energy_in_j": energy_in_j,
-        "energy_out_j": energy_out_j,
-        "steady_rel_diff": rel_diff,
-        "early_steady_state_stop": early_stopped,
-    }
-    k_norm_info.update(hs_info)
-
-    return SolverResult(
-        T=T,
-        aborted=aborted,
-        step_counter=step_counter,
-        total_solve_time=total_solve_time,
-        total_factor_time=total_factor_time,
-        factor_count=factor_count,
-        snapshot_stats=snapshot_stats,
-        snapshot_files=snapshot_files,
-        phase_metrics=phase_metrics,
-        balance_history=balance_history,
-        k_norm_info=k_norm_info
+    raise TypeError(
+        "K must be a StructuredThermalOperator or CompactStructuredThermalOperator."
     )

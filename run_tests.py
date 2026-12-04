@@ -36,11 +36,6 @@ except ImportError:
     missing.append('numpy')
 
 try:
-    import scipy
-except ImportError:
-    missing.append('scipy')
-
-try:
     import matplotlib
 except ImportError:
     missing.append('matplotlib')

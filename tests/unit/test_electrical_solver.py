@@ -4,19 +4,21 @@ from types import SimpleNamespace
 import warnings
 
 import numpy as np
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
 
 import pytest
 
 import ThermalSim.electrical_solver as electrical_solver
 from ThermalSim.electrical_solver import (
+    CSRMatrix,
     CurrentTerminal,
     ElectricalConfig,
     ElectricalLayerDiagnostics,
     ElectricalViaDiagnostics,
     EquipotentialBus,
     _build_relevant_net_masks,
+    _coo_to_csr,
+    _csr_principal_submatrix,
+    _solve_dense_csr,
     _solve_electrical_system,
     solve_electrical_heating,
 )
@@ -338,18 +340,15 @@ def _build_grid_laplacian(rows=6, cols=8):
     ei = np.asarray(edges_i, dtype=np.int64)
     ej = np.asarray(edges_j, dtype=np.int64)
     eg = np.asarray(edges_g, dtype=np.float64)
-    lap = sp.coo_matrix(
-        (
-            np.concatenate([eg, eg, -eg, -eg]),
-            (
-                np.concatenate([ei, ej, ei, ej]),
-                np.concatenate([ei, ej, ej, ei]),
-            ),
-        ),
+    lap = _coo_to_csr(
+        np.concatenate([ei, ej, ei, ej]),
+        np.concatenate([ei, ej, ej, ei]),
+        np.concatenate([eg, eg, -eg, -eg]),
         shape=(n_total, n_total),
-    ).tocsr()
+        dtype=np.float64,
+    )
     solve_nodes = np.arange(1, n_total, dtype=np.int64)
-    sub_lap = lap[solve_nodes][:, solve_nodes].tocsr()
+    sub_lap = _csr_principal_submatrix(lap, solve_nodes)
     sub_rhs = np.zeros(solve_nodes.size, dtype=np.float64)
     sub_rhs[0] = 2.0
     sub_rhs[-1] = -2.0
@@ -507,64 +506,64 @@ def test_local_bbox_mapped_cell_counts_exact_for_all_primitives(monkeypatch):
 
 
 def test_solve_electrical_system_iterative_pcg_and_fallback(monkeypatch):
-    """Large systems use PCG and fall back to CSC spsolve on failure."""
+    """Large systems use PCG and fall back to dense direct solve on failure."""
     sub_lap, sub_rhs = _build_grid_laplacian(rows=8, cols=10)
-    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+    expected = _solve_dense_csr(sub_lap, sub_rhs)
 
-    # 1) Small system (< threshold) uses CSC spsolve directly without calling cg or warnings
+    # 1) Small system (< threshold) uses dense direct solve without calling _run_cg or warnings
     cg_calls = []
-    spsolve_formats = []
-    real_cg = spla.cg
-    real_spsolve = spla.spsolve
+    dense_calls = []
+    real_cg = electrical_solver._run_cg
+    real_dense = electrical_solver._solve_dense_csr
 
     def spy_cg(*args, **kwargs):
         cg_calls.append(True)
         return real_cg(*args, **kwargs)
 
-    def spy_spsolve(matrix, rhs, *args, **kwargs):
-        spsolve_formats.append(matrix.format)
-        return real_spsolve(matrix, rhs, *args, **kwargs)
+    def spy_dense(matrix, rhs, *args, **kwargs):
+        dense_calls.append(matrix.format)
+        return real_dense(matrix, rhs, *args, **kwargs)
 
-    monkeypatch.setattr(electrical_solver.spla, "cg", spy_cg)
-    monkeypatch.setattr(electrical_solver.spla, "spsolve", spy_spsolve)
+    monkeypatch.setattr(electrical_solver, "_run_cg", spy_cg)
+    monkeypatch.setattr(electrical_solver, "_solve_dense_csr", spy_dense)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         sol_small = _solve_electrical_system(sub_lap, sub_rhs, iterative_threshold=1000)
     np.testing.assert_allclose(sol_small, expected, rtol=1e-12, atol=1e-12)
     assert cg_calls == []
-    assert spsolve_formats == ["csc"]
-    assert not any(issubclass(w.category, sp.SparseEfficiencyWarning) for w in caught)
+    assert dense_calls == ["csr"]
+    assert not caught
 
-    # 2) Large system (>= threshold) solves via PCG without calling spsolve
+    # 2) Large system (>= threshold) solves via PCG without calling _solve_dense_csr
     cg_calls.clear()
-    spsolve_formats.clear()
+    dense_calls.clear()
     sol_pcg = _solve_electrical_system(sub_lap, sub_rhs, iterative_threshold=10)
     np.testing.assert_allclose(sol_pcg, expected, rtol=1e-7, atol=1e-10)
     assert cg_calls == [True]
-    assert spsolve_formats == []
+    assert dense_calls == []
 
-    # 3) PCG non-convergence safely falls back to CSC spsolve
-    spsolve_formats.clear()
+    # 3) PCG non-convergence safely falls back to dense direct solve
+    dense_calls.clear()
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "cg",
-        lambda a, b, **kwargs: (np.zeros_like(b), 4000),
+        electrical_solver,
+        "_run_cg",
+        lambda a, b, precond, **kwargs: (np.zeros_like(b), 4000),
     )
     sol_nonconv = _solve_electrical_system(sub_lap, sub_rhs, iterative_threshold=10)
     np.testing.assert_allclose(sol_nonconv, expected, rtol=1e-12, atol=1e-12)
-    assert spsolve_formats == ["csc"]
+    assert dense_calls == ["csr"]
 
-    # 4) PCG reporting info=0 with bad residual safely falls back to CSC spsolve
-    spsolve_formats.clear()
+    # 4) PCG reporting info=0 with bad residual safely falls back to dense direct solve
+    dense_calls.clear()
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "cg",
-        lambda a, b, **kwargs: (expected * 0.5, 0),
+        electrical_solver,
+        "_run_cg",
+        lambda a, b, precond, **kwargs: (expected * 0.5, 0),
     )
     sol_bad_res = _solve_electrical_system(sub_lap, sub_rhs, iterative_threshold=10)
     np.testing.assert_allclose(sol_bad_res, expected, rtol=1e-12, atol=1e-12)
-    assert spsolve_formats == ["csc"]
+    assert dense_calls == ["csr"]
 
 
 def test_end_to_end_joule_loss_matches_between_direct_and_pcg(monkeypatch):
@@ -2090,16 +2089,13 @@ def _build_multilayer_via_laplacian(layers=2, rows=44, cols=44):
     ei = np.concatenate(edges_i).astype(np.int64)
     ej = np.concatenate(edges_j).astype(np.int64)
     eg = np.concatenate(edges_g).astype(np.float64)
-    lap = sp.coo_matrix(
-        (
-            np.concatenate([eg, eg, -eg, -eg]),
-            (
-                np.concatenate([ei, ej, ei, ej]),
-                np.concatenate([ei, ej, ej, ei]),
-            ),
-        ),
+    lap = _coo_to_csr(
+        np.concatenate([ei, ej, ei, ej]),
+        np.concatenate([ei, ej, ej, ei]),
+        np.concatenate([eg, eg, -eg, -eg]),
         shape=(n_total, n_total),
-    ).tocsr()
+        dtype=np.float64,
+    )
 
     all_idx = np.arange(n_total, dtype=np.int64)
     node_l = all_idx // rc
@@ -2108,7 +2104,7 @@ def _build_multilayer_via_laplacian(layers=2, rows=44, cols=44):
     node_c = rem % cols
 
     solve_nodes = np.arange(1, n_total, dtype=np.int64)
-    sub_lap = lap[solve_nodes][:, solve_nodes].tocsr()
+    sub_lap = _csr_principal_submatrix(lap, solve_nodes)
     sub_rhs = np.zeros(solve_nodes.size, dtype=np.float64)
     src_global = 0 * rc + 4 * cols + 4
     sink_global = (layers - 1) * rc + (rows - 5) * cols + (cols - 5)
@@ -2119,14 +2115,14 @@ def _build_multilayer_via_laplacian(layers=2, rows=44, cols=44):
 
 
 def test_mg_pcg_multilayer_stitched_via_accuracy_and_warm_start(monkeypatch):
-    """MG-PCG achieves <1e-6 relative error vs SuperLU on multilayer stitched-via systems and supports warm-start x0."""
-    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=44, cols=44)
-    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+    """MG-PCG achieves <1e-6 relative error vs dense LAPACK on multilayer stitched-via systems and supports warm-start x0."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=32, cols=32)
+    expected = _solve_dense_csr(sub_lap, sub_rhs)
 
     cg_calls = []
-    spsolve_calls = []
-    real_cg = spla.cg
-    real_spsolve = spla.spsolve
+    dense_calls = []
+    real_cg = electrical_solver._run_cg
+    real_dense = electrical_solver._solve_dense_csr
 
     def spy_cg(*args, **kwargs):
         iter_count = [0]
@@ -2142,12 +2138,12 @@ def test_mg_pcg_multilayer_stitched_via_accuracy_and_warm_start(monkeypatch):
         cg_calls.append((iter_count[0], kwargs.get("x0") is not None, kwargs.get("maxiter")))
         return sol, info
 
-    def spy_spsolve(*args, **kwargs):
-        spsolve_calls.append(True)
-        return real_spsolve(*args, **kwargs)
+    def spy_dense(*args, **kwargs):
+        dense_calls.append(True)
+        return real_dense(*args, **kwargs)
 
-    monkeypatch.setattr(electrical_solver.spla, "cg", spy_cg)
-    monkeypatch.setattr(electrical_solver.spla, "spsolve", spy_spsolve)
+    monkeypatch.setattr(electrical_solver, "_run_cg", spy_cg)
+    monkeypatch.setattr(electrical_solver, "_solve_dense_csr", spy_dense)
 
     sol_mg = _solve_electrical_system(
         sub_lap,
@@ -2157,7 +2153,7 @@ def test_mg_pcg_multilayer_stitched_via_accuracy_and_warm_start(monkeypatch):
     )
     rel_err = float(np.linalg.norm(sol_mg - expected) / np.linalg.norm(expected))
     assert rel_err < 1e-6
-    assert spsolve_calls == []
+    assert dense_calls == []
     assert len(cg_calls) == 1
     cold_iters, has_x0, maxiter = cg_calls[0]
     assert not has_x0
@@ -2175,7 +2171,7 @@ def test_mg_pcg_multilayer_stitched_via_accuracy_and_warm_start(monkeypatch):
     )
     rel_err_warm = float(np.linalg.norm(sol_warm - expected) / np.linalg.norm(expected))
     assert rel_err_warm < 1e-6
-    assert spsolve_calls == []
+    assert dense_calls == []
     assert len(cg_calls) == 1
     warm_iters, has_x0_warm, _ = cg_calls[0]
     assert has_x0_warm
@@ -2486,20 +2482,20 @@ def test_parallel_multi_net_solve_deterministic_order_and_parity():
 
 
 def test_solve_electrical_system_accepts_positive_info_when_residual_converged(monkeypatch):
-    """Iterative solutions with info > 0 and rel_res <= 1e-6 are accepted without spsolve."""
+    """Iterative solutions with info > 0 and rel_res <= 1e-6 are accepted without dense direct solve."""
     sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=20, cols=20)
-    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+    expected = _solve_dense_csr(sub_lap, sub_rhs)
 
-    spsolve_calls = []
+    dense_calls = []
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "cg",
-        lambda a, b, **kwargs: (expected * (1.0 + 1e-8), 500),
+        electrical_solver,
+        "_run_cg",
+        lambda a, b, precond, **kwargs: (expected * (1.0 + 1e-8), 500),
     )
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "spsolve",
-        lambda *args, **kwargs: spsolve_calls.append(True),
+        electrical_solver,
+        "_solve_dense_csr",
+        lambda *args, **kwargs: dense_calls.append(True),
     )
 
     sol = _solve_electrical_system(
@@ -2509,24 +2505,24 @@ def test_solve_electrical_system_accepts_positive_info_when_residual_converged(m
         node_coords=coords,
     )
     np.testing.assert_allclose(sol, expected, rtol=1e-7, atol=1e-12)
-    assert spsolve_calls == []
+    assert dense_calls == []
 
 
-def test_mg_preconditioner_coarsest_splu_oom_uses_iterative_fallback(monkeypatch):
-    """Coarsest-level SuperLU MemoryError falls back to iterative coarse solve and still converges."""
-    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=44, cols=44)
-    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+def test_mg_preconditioner_coarsest_cholesky_oom_uses_iterative_fallback(monkeypatch):
+    """Coarsest-level Cholesky MemoryError falls back to iterative coarse solve and still converges."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=32, cols=32)
+    expected = _solve_dense_csr(sub_lap, sub_rhs)
 
-    spsolve_calls = []
+    dense_calls = []
 
-    def fail_splu(*args, **kwargs):
+    def fail_cholesky(*args, **kwargs):
         raise MemoryError("not enough memory to perform factorization")
 
-    monkeypatch.setattr(electrical_solver.spla, "splu", fail_splu)
+    monkeypatch.setattr(electrical_solver.np.linalg, "cholesky", fail_cholesky)
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "spsolve",
-        lambda *args, **kwargs: spsolve_calls.append(True),
+        electrical_solver,
+        "_solve_dense_csr",
+        lambda *args, **kwargs: dense_calls.append(True),
     )
 
     sol = _solve_electrical_system(
@@ -2537,21 +2533,21 @@ def test_mg_preconditioner_coarsest_splu_oom_uses_iterative_fallback(monkeypatch
     )
     rel_err = float(np.linalg.norm(sol - expected) / np.linalg.norm(expected))
     assert rel_err < 1e-5
-    assert spsolve_calls == []
+    assert dense_calls == []
 
 
-def test_solve_electrical_system_never_calls_spsolve_above_direct_limit(monkeypatch):
-    """Huge nets above _ELECTRICAL_DIRECT_MAX_NODES never invoke spla.spsolve."""
+def test_solve_electrical_system_never_calls_dense_above_direct_limit(monkeypatch):
+    """Nets above _ELECTRICAL_DIRECT_MAX_NODES never invoke _solve_dense_csr."""
     sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=22, cols=22)
-    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+    expected = _solve_dense_csr(sub_lap, sub_rhs)
     n_nodes = sub_lap.shape[0]
     assert n_nodes > 500
 
-    def forbid_spsolve(*args, **kwargs):
-        raise AssertionError("spla.spsolve must never be called above _ELECTRICAL_DIRECT_MAX_NODES")
+    def forbid_dense(*args, **kwargs):
+        raise AssertionError("_solve_dense_csr must never be called above _ELECTRICAL_DIRECT_MAX_NODES")
 
     monkeypatch.setattr(electrical_solver, "_ELECTRICAL_DIRECT_MAX_NODES", 500)
-    monkeypatch.setattr(electrical_solver.spla, "spsolve", forbid_spsolve)
+    monkeypatch.setattr(electrical_solver, "_solve_dense_csr", forbid_dense)
 
     # 1) Converged iterative solve succeeds even if iterative_threshold > _ELECTRICAL_DIRECT_MAX_NODES
     sol_ok = _solve_electrical_system(
@@ -2564,9 +2560,9 @@ def test_solve_electrical_system_never_calls_spsolve_above_direct_limit(monkeypa
 
     # 2) Best finite iterate within relaxed tolerance (<= 1e-4) is accepted with a warning
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "cg",
-        lambda a, b, **kwargs: (expected * (1.0 + 2e-5), 500),
+        electrical_solver,
+        "_run_cg",
+        lambda a, b, precond, **kwargs: (expected * (1.0 + 2e-5), 500),
     )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -2579,13 +2575,13 @@ def test_solve_electrical_system_never_calls_spsolve_above_direct_limit(monkeypa
     assert any(issubclass(w.category, RuntimeWarning) for w in caught)
     np.testing.assert_allclose(sol_relaxed, expected * (1.0 + 2e-5))
 
-    # 3) Total non-convergence raises RuntimeError without invoking spsolve
+    # 3) Total non-convergence raises RuntimeError without invoking _solve_dense_csr
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "cg",
-        lambda a, b, **kwargs: (np.zeros_like(b), 500),
+        electrical_solver,
+        "_run_cg",
+        lambda a, b, precond, **kwargs: (np.zeros_like(b), 500),
     )
-    with pytest.raises(RuntimeError, match="SuperLU"):
+    with pytest.raises(RuntimeError, match="dense direct solve"):
         _solve_electrical_system(
             sub_lap,
             sub_rhs,
@@ -2594,15 +2590,15 @@ def test_solve_electrical_system_never_calls_spsolve_above_direct_limit(monkeypa
         )
 
 
-def test_solve_electrical_system_small_net_spsolve_oom_falls_back_to_iterative(monkeypatch):
-    """When spla.spsolve raises MemoryError below _ELECTRICAL_DIRECT_MAX_NODES, iterative fallback solves it."""
+def test_solve_electrical_system_small_net_dense_oom_falls_back_to_iterative(monkeypatch):
+    """When _solve_dense_csr raises MemoryError below _ELECTRICAL_DIRECT_MAX_NODES, iterative fallback solves it."""
     sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=16, cols=16)
-    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+    expected = _solve_dense_csr(sub_lap, sub_rhs)
 
-    def oom_spsolve(*args, **kwargs):
+    def oom_dense(*args, **kwargs):
         raise MemoryError("not enough memory to perform factorization")
 
-    monkeypatch.setattr(electrical_solver.spla, "spsolve", oom_spsolve)
+    monkeypatch.setattr(electrical_solver, "_solve_dense_csr", oom_dense)
     sol = _solve_electrical_system(
         sub_lap,
         sub_rhs,
@@ -2751,14 +2747,14 @@ def test_solve_electrical_heating_ram_aware_worker_cap(monkeypatch):
 def test_solve_electrical_system_continuation_and_jacobi_warm_start(monkeypatch):
     """MG-PCG -> continuation MG-PCG -> Jacobi-CG passes preserve best finite iterate as x0."""
     sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=16, cols=16)
-    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+    expected = _solve_dense_csr(sub_lap, sub_rhs)
 
     # First MG-PCG returns expected * 0.9 (rel=0.1); continuation returns expected * 0.99 (rel=0.01);
     # Jacobi-CG receives expected * 0.99 as x0 and returns expected.
     x0_history = []
     call_idx = [0]
 
-    def scripted_cg(a, b, **kwargs):
+    def scripted_cg(a, b, precond, **kwargs):
         x0_history.append(kwargs.get("x0"))
         call_idx[0] += 1
         if call_idx[0] == 1:
@@ -2767,12 +2763,12 @@ def test_solve_electrical_system_continuation_and_jacobi_warm_start(monkeypatch)
             return expected * 0.99, 500
         return expected, 0
 
-    spsolve_calls = []
-    monkeypatch.setattr(electrical_solver.spla, "cg", scripted_cg)
+    dense_calls = []
+    monkeypatch.setattr(electrical_solver, "_run_cg", scripted_cg)
     monkeypatch.setattr(
-        electrical_solver.spla,
-        "spsolve",
-        lambda *args, **kwargs: spsolve_calls.append(True),
+        electrical_solver,
+        "_solve_dense_csr",
+        lambda *args, **kwargs: dense_calls.append(True),
     )
 
     sol = _solve_electrical_system(
@@ -2786,7 +2782,7 @@ def test_solve_electrical_system_continuation_and_jacobi_warm_start(monkeypatch)
     np.testing.assert_allclose(x0_history[1], expected * 0.9)
     np.testing.assert_allclose(x0_history[2], expected * 0.99)
     np.testing.assert_allclose(sol, expected)
-    assert spsolve_calls == []
+    assert dense_calls == []
 
 
 def test_keep_bundle_false_and_cropped_outputs_release_per_net_arrays():
@@ -2869,3 +2865,82 @@ def test_keep_bundle_false_and_cropped_outputs_release_per_net_arrays():
     reconstructed = np.zeros_like(one_full.q_joule)
     reconstructed[g_idx] = q_vals
     np.testing.assert_allclose(reconstructed, one_full.q_joule)
+
+
+def test_zero_scipy_csr_kernels_and_numpy_fallback_parity(monkeypatch):
+    """CSRMatrix helpers, v6 native CSR kernels, and pure-NumPy fallbacks agree exactly."""
+    # Duplicate COO entries + empty row 2 + unsorted input
+    rows = np.array([0, 0, 1, 1, 3, 0], dtype=np.int64)
+    cols = np.array([1, 0, 1, 0, 3, 1], dtype=np.int64)
+    vals = np.array([-1.5, 4.0, 3.0, -1.5, 5.0, -0.5], dtype=np.float64)
+    csr64 = _coo_to_csr(rows, cols, vals, shape=(4, 4), dtype=np.float64)
+    expected_dense = np.array(
+        [
+            [4.0, -2.0, 0.0, 0.0],
+            [-1.5, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 5.0],
+        ],
+        dtype=np.float64,
+    )
+    np.testing.assert_allclose(csr64.to_dense(), expected_dense)
+    np.testing.assert_allclose(csr64.diagonal(), np.diag(expected_dense))
+
+    x64 = np.array([1.0, -2.0, 3.5, 0.25], dtype=np.float64)
+    y_ref = expected_dense @ x64
+
+    csr32 = CSRMatrix(
+        shape=csr64.shape,
+        indptr=csr64.indptr,
+        indices=csr64.indices,
+        data=csr64.data.astype(np.float32),
+    )
+    x32 = x64.astype(np.float32)
+
+    # Native path (when available) and pure-NumPy fallback path must agree
+    for use_native in (True, False):
+        if use_native and not electrical_solver.HAS_NATIVE_CSR:
+            continue
+        monkeypatch.setattr(electrical_solver, "HAS_NATIVE_CSR", use_native)
+        monkeypatch.setattr(electrical_solver, "HAS_NATIVE_PCG", use_native)
+
+        y64 = electrical_solver._csr_spmv(csr64, x64)
+        np.testing.assert_allclose(y64, y_ref, rtol=1e-12, atol=1e-12)
+
+        y32 = electrical_solver._csr_spmv(csr32, x32)
+        np.testing.assert_allclose(y32, y_ref.astype(np.float32), rtol=1e-6, atol=1e-6)
+
+        # Connected components with 3 islands: {0, 1}, {2}, {3}
+        comp_count, labels = electrical_solver._csr_connected_components(
+            4,
+            np.array([0], dtype=np.int64),
+            np.array([1], dtype=np.int64),
+        )
+        assert comp_count == 3
+        assert labels[0] == labels[1]
+        assert len({int(labels[0]), int(labels[2]), int(labels[3])}) == 3
+
+        # Galerkin coarsening R @ A @ P parity against dense P.T @ A @ P
+        agg32 = np.array([0, 0, 1, 1], dtype=np.int32)
+        coarse_csr = electrical_solver._csr_galerkin_coarsen_f32(csr32, agg32, 2)
+        p_dense = np.array([[1, 0], [1, 0], [0, 1], [0, 1]], dtype=np.float32)
+        expected_coarse = p_dense.T @ csr32.to_dense() @ p_dense
+        np.testing.assert_allclose(coarse_csr.to_dense(), expected_coarse, rtol=1e-6, atol=1e-6)
+
+
+def test_native_v6_vs_numpy_mg_pcg_parity_on_large_net(monkeypatch):
+    """Native v6 CSR MG-PCG and pure-NumPy fallback produce matching solutions > 1,500 nodes."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=32, cols=32)
+    assert sub_lap.shape[0] > 1500
+
+    monkeypatch.setattr(electrical_solver, "HAS_NATIVE_CSR", False)
+    monkeypatch.setattr(electrical_solver, "HAS_NATIVE_PCG", False)
+    sol_np = _solve_electrical_system(sub_lap, sub_rhs, node_coords=coords)
+    rel_np = electrical_solver._relative_residual(sub_lap, sol_np, sub_rhs)
+    assert rel_np <= 1e-6
+
+    monkeypatch.undo()
+    sol_native = _solve_electrical_system(sub_lap, sub_rhs, node_coords=coords)
+    rel_native = electrical_solver._relative_residual(sub_lap, sol_native, sub_rhs)
+    assert rel_native <= 1e-6
+    np.testing.assert_allclose(sol_native, sol_np, rtol=1e-5, atol=1e-8)

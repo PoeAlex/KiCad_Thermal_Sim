@@ -660,16 +660,16 @@ class TestGridCoarsening:
         _, _, rt_vslow = plugin_mod._estimate_solver_cost(9_000_000, {"compute_engine": "auto"})
         assert (rt_fast, rt_mod, rt_vslow) == ("Fast", "Moderate", "Very slow")
 
-        # Below 50k threshold uses legacy direct estimates; legacy backend key ignored
+        # Below 50k threshold also uses unified matrix-free cost estimates; legacy backend key ignored
         legacy_val = "par" + "diso"
         c_plain = plugin_mod._estimate_solver_cost(40_000, {"compute_engine": "auto"})
         c_legacy = plugin_mod._estimate_solver_cost(
             40_000, {"compute_engine": "auto", "solver_backend": legacy_val}
         )
-        assert c_plain == (14, 48, "Fast")
+        assert c_plain == (6, 9, "Fast")
         assert c_plain == c_legacy
 
-        # NumPy/SciPy matrix-free without native MG
+        # NumPy matrix-free without native MG
         monkeypatch.setattr(plugin_mod, "HAS_NATIVE_MG", False)
         low_no_mg, high_no_mg, rt_no_mg = plugin_mod._estimate_solver_cost(
             1_000_000, {"compute_engine": "fast_native"}
@@ -921,19 +921,24 @@ class TestSteadyStatePluginWiring:
                 pass
 
         def fake_run_simulation(
-            config, K, C, Q, b, hA, layer_count, rows, cols, *args, **kwargs
+            config, op, C, Q, b, hA, *args, **kwargs
         ):
             return SolverResult(
-                T=np.full((layer_count, rows, cols), 40.0),
+                T=np.full((op.layer_count, op.rows, op.cols), 40.0),
+                aborted=False,
                 k_norm_info={},
                 step_counter=1,
                 total_solve_time=0.01,
-                total_factor_time=0.01,
-                factor_count=1,
+                total_factor_time=0.0,
+                factor_count=0,
+                snapshot_stats=[],
+                snapshot_files=[],
+                phase_metrics=[],
+                balance_history=[],
             )
 
         monkeypatch.setattr(plugin_mod, "SolverConfig", RecordingConfig)
-        monkeypatch.setattr(plugin_mod, "run_simulation", fake_run_simulation)
+        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", fake_run_simulation)
         monkeypatch.setattr(
             plugin_mod.wx, "ProgressDialog", RecordingProgressDialog, raising=False
         )
@@ -1013,9 +1018,9 @@ class TestSteadyStatePluginWiring:
     def test_run_simulation_fallback_config_preserves_steady_state(
         self, tmp_path, monkeypatch
     ):
+        """When the unified matrix-free solver raises, error dialog is shown without legacy SciPy fallback."""
         import ThermalSim.thermal_plugin as plugin_mod
         from ThermalSim.thermal_plugin import ThermalPlugin
-        from ThermalSim.thermal_solver import SolverResult
 
         pad = MockPad(
             position=VECTOR2I(5_000_000, 5_000_000),
@@ -1034,6 +1039,7 @@ class TestSteadyStatePluginWiring:
         desc = plugin._pad_descriptor(board, "U1", pad)
 
         captured_configs = []
+        msg_boxes = []
 
         class RecordingConfig:
             def __init__(self, **kwargs):
@@ -1042,18 +1048,6 @@ class TestSteadyStatePluginWiring:
 
         def failing_fast_solver(*args, **kwargs):
             raise RuntimeError("simulated fast solver failure")
-
-        def fake_legacy_solver(
-            config, K, C, Q, b, hA, layer_count, rows, cols, *args, **kwargs
-        ):
-            return SolverResult(
-                T=np.full((layer_count, rows, cols), 42.0),
-                k_norm_info={},
-                step_counter=1,
-                total_solve_time=0.01,
-                total_factor_time=0.01,
-                factor_count=1,
-            )
 
         class DummyProgressDialog:
             def __init__(self, *args, **kwargs):
@@ -1073,25 +1067,16 @@ class TestSteadyStatePluginWiring:
 
         monkeypatch.setattr(plugin_mod, "SolverConfig", RecordingConfig)
         monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", failing_fast_solver)
-        monkeypatch.setattr(plugin_mod, "run_simulation", fake_legacy_solver)
         monkeypatch.setattr(
             plugin_mod.wx, "ProgressDialog", DummyProgressDialog, raising=False
         )
+        monkeypatch.setattr(
+            plugin_mod.wx,
+            "MessageBox",
+            lambda msg, title="", *a, **k: msg_boxes.append((title, msg)),
+            raising=False,
+        )
         monkeypatch.setattr(plugin_mod.wx, "GetApp", lambda: None, raising=False)
-        monkeypatch.setattr(
-            plugin_mod, "show_results_all_layers", lambda *a, **k: str(tmp_path / "hm.png")
-        )
-        monkeypatch.setattr(
-            plugin_mod, "save_preview_image", lambda *a, **k: str(tmp_path / "prev.png")
-        )
-        monkeypatch.setattr(
-            plugin_mod, "build_interactive_heatmap_payload", lambda *a, **k: {}
-        )
-        import webbrowser
-        monkeypatch.setattr(webbrowser, "open", lambda *a, **k: True)
-        monkeypatch.setattr(
-            plugin_mod, "write_html_report", lambda *a, **k: str(tmp_path / "rep.html")
-        )
 
         settings = {
             "res": 2.0,
@@ -1119,9 +1104,9 @@ class TestSteadyStatePluginWiring:
             ["U1-1"],
         )
 
-        assert len(captured_configs) == 2
+        assert len(captured_configs) == 1
         assert captured_configs[0]["steady_state"] is True
-        assert captured_configs[1]["steady_state"] is True
+        assert any(title == "Solver Error" for title, _ in msg_boxes)
 
 
 class TestDynamicHeatsinkPluginWiring:
@@ -1358,17 +1343,18 @@ class TestDynamicHeatsinkPluginWiring:
         assert len(rec_legacy_mesh["build_calls"]) == 1
         assert rec_legacy_mesh["mf_kwargs"][0]["heatsink_model"]["kind"] == "full_heatsink_model"
 
-        # Legacy sparse path passes full heatsink_model
+        # Normalized legacy setting also routes through uniform matrix-free with compact heatsink_model
         rec_legacy = self._run_plugin_with_heatsink(
             tmp_path, monkeypatch, {"compute_engine": "legacy"}
         )
-        assert rec_legacy["legacy_kwargs"][0]["heatsink_model"]["kind"] == "full_heatsink_model"
+        assert rec_legacy["mf_kwargs"][0]["heatsink_model"]["kind"] == "full_heatsink_model"
+        assert len(rec_legacy["legacy_kwargs"]) == 0
 
         # Fixed mode records heatsink_mode='fixed' and pad_contact_factor, omits heatsink_model kwarg
         rec_fixed = self._run_plugin_with_heatsink(
             tmp_path, monkeypatch, {"compute_engine": "legacy", "pad_sink_mode": "fixed", "pad_contact_factor": 0.4}
         )
-        assert "heatsink_model" not in rec_fixed["legacy_kwargs"][0]
+        assert "heatsink_model" not in rec_fixed["mf_kwargs"][0]
         assert rec_fixed["report_k_norm"][0]["heatsink_mode"] == "fixed"
         assert rec_fixed["report_k_norm"][0]["pad_contact_factor"] == 0.4
 
@@ -1376,7 +1362,7 @@ class TestDynamicHeatsinkPluginWiring:
         rec_no_eco = self._run_plugin_with_heatsink(
             tmp_path, monkeypatch, {"compute_engine": "legacy", "pad_sink_mode": "heatsink"}, with_eco1=False
         )
-        assert "heatsink_model" not in rec_no_eco["legacy_kwargs"][0]
+        assert "heatsink_model" not in rec_no_eco["mf_kwargs"][0]
         info = rec_no_eco["report_k_norm"][0]
         assert info["heatsink_enabled"] is False
         assert info["heatsink_mode"] == "heatsink"
@@ -1539,31 +1525,37 @@ class TestCompactLowRamPluginWiring:
     def test_compact_uniform_falls_back_lazily_to_legacy_when_fast_solver_raises(
         self, tmp_path, monkeypatch
     ):
+        """Legacy compute_engine setting normalizes cleanly onto the compact matrix-free path."""
         import ThermalSim.thermal_plugin as plugin_mod
-        from ThermalSim.thermal_solver import SolverResult
+        from ThermalSim.thermal_solver import (
+            CompactStructuredThermalOperator,
+            SolverResult,
+            SparsePowerVector,
+        )
 
         plugin, board, pad, settings = self._setup_plugin_env(tmp_path, monkeypatch, with_eco1=True)
-        settings["compute_engine"] = "fast_native"
+        settings["compute_engine"] = "legacy"
         settings["mesh_mode"] = "uniform"
 
-        recorded = {"legacy_calls": [], "scratch_clears": 0}
+        recorded = {"mf_calls": [], "scratch_clears": 0}
 
-        def failing_mf(*args, **kwargs):
-            raise RuntimeError("boom")
-
-        def spy_legacy(config, K, C, Q, b, hA, layer_count, rows, cols, *args, **kwargs):
-            recorded["legacy_calls"].append((C, Q, kwargs.get("heatsink_model")))
+        def spy_mf(config, op, C, Q, b, hA, *args, **kwargs):
+            recorded["mf_calls"].append((op, C, Q, kwargs.get("heatsink_model")))
             return SolverResult(
-                T=np.full((layer_count, rows, cols), 42.0),
+                T=np.full((op.layer_count, op.rows, op.cols), 42.0),
+                aborted=False,
                 k_norm_info={},
                 step_counter=1,
                 total_solve_time=0.01,
-                total_factor_time=0.01,
-                factor_count=1,
+                total_factor_time=0.0,
+                factor_count=0,
+                snapshot_stats=[],
+                snapshot_files=[],
+                phase_metrics=[],
+                balance_history=[],
             )
 
-        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", failing_mf)
-        monkeypatch.setattr(plugin_mod, "run_simulation", spy_legacy)
+        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", spy_mf)
         monkeypatch.setattr(
             plugin_mod,
             "clear_native_scratch",
@@ -1581,13 +1573,14 @@ class TestCompactLowRamPluginWiring:
             ["U1-1"],
         )
 
-        assert len(recorded["legacy_calls"]) == 1
-        C_fb, Q_fb, hs_fb = recorded["legacy_calls"][0]
-        assert isinstance(C_fb, np.ndarray)
-        assert isinstance(Q_fb, np.ndarray)
-        assert np.isclose(np.sum(Q_fb), 2.0)
-        assert hs_fb is not None
-        assert hs_fb.bottom_layer_only is False
+        assert len(recorded["mf_calls"]) == 1
+        op_mf, C_mf, Q_mf, hs_mf = recorded["mf_calls"][0]
+        assert isinstance(op_mf, CompactStructuredThermalOperator)
+        assert C_mf is None
+        assert isinstance(Q_mf, SparsePowerVector)
+        assert np.isclose(Q_mf.total_power(), 2.0)
+        assert hs_mf is not None
+        assert hs_mf.bottom_layer_only is True
         assert recorded["scratch_clears"] == 1
 
     def test_dialog_close_callback_clears_in_memory_caches_only(self, tmp_path, monkeypatch):
@@ -2510,7 +2503,7 @@ class TestProgressEtaAndPcgReporting:
             def Destroy(self):
                 pass
 
-        def steady_pcg_solver(config, K, C, Q, b, hA, layer_count, rows, cols,
+        def steady_pcg_solver(config, op, C, Q, b, hA,
                               progress_cb, snap_cb, **kwargs):
             progress_cb(
                 45,
@@ -2524,12 +2517,12 @@ class TestProgressEtaAndPcgReporting:
                 "Solving steady-state (PCG iter 48, residual 8.1e-8 -> 1e-7)...",
             )
             return SolverResult(
-                T=np.full((layer_count, rows, cols), 42.0),
+                T=np.full((op.layer_count, op.rows, op.cols), 42.0),
                 aborted=False,
                 step_counter=48,
                 total_solve_time=0.08,
-                total_factor_time=0.01,
-                factor_count=1,
+                total_factor_time=0.0,
+                factor_count=0,
                 snapshot_stats=[],
                 snapshot_files=[],
                 phase_metrics=[],
@@ -2537,7 +2530,7 @@ class TestProgressEtaAndPcgReporting:
                 k_norm_info={},
             )
 
-        monkeypatch.setattr(plugin_mod, "run_simulation", steady_pcg_solver)
+        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", steady_pcg_solver)
         monkeypatch.setattr(plugin_mod.wx, "ProgressDialog", RecordingProgressDialog, raising=False)
         monkeypatch.setattr(plugin_mod.wx, "GetApp", lambda: None, raising=False)
         monkeypatch.setattr(plugin_mod, "show_results_all_layers", lambda *a, **k: str(tmp_path / "hm.png"))
@@ -2566,7 +2559,7 @@ class TestProgressEtaAndPcgReporting:
         fake_clock = {"offset": 0.0}
         monkeypatch.setattr(plugin_mod.time, "monotonic", lambda: orig_monotonic() + fake_clock["offset"])
 
-        def transient_solver(config, K, C, Q, b, hA, layer_count, rows, cols,
+        def transient_solver(config, op, C, Q, b, hA,
                              progress_cb, snap_cb, **kwargs):
             progress_cb(1, 10)
             fake_clock["offset"] = 2.0
@@ -2574,12 +2567,12 @@ class TestProgressEtaAndPcgReporting:
             eta_seen.wait(timeout=1.0)
             progress_cb(10, 10)
             return SolverResult(
-                T=np.full((layer_count, rows, cols), 42.0),
+                T=np.full((op.layer_count, op.rows, op.cols), 42.0),
                 aborted=False,
                 step_counter=10,
                 total_solve_time=0.08,
-                total_factor_time=0.01,
-                factor_count=1,
+                total_factor_time=0.0,
+                factor_count=0,
                 snapshot_stats=[],
                 snapshot_files=[],
                 phase_metrics=[],
@@ -2587,7 +2580,7 @@ class TestProgressEtaAndPcgReporting:
                 k_norm_info={},
             )
 
-        monkeypatch.setattr(plugin_mod, "run_simulation", transient_solver)
+        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", transient_solver)
         transient_settings = suite._make_settings(tmp_path, desc)
         transient_settings["steady_state"] = False
         plugin._run_simulation(
@@ -2862,11 +2855,16 @@ class TestV048PluginWiringAndSnapshot:
             "run_simulation_matrix_free",
             lambda config, op, C, Q, b, hA, *a, **k: SolverResult(
                 T=np.full((2, int(np.sqrt(C.size // 2)), int(np.sqrt(C.size // 2))), 30.0),
+                aborted=False,
                 k_norm_info={},
                 step_counter=1,
                 total_solve_time=0.01,
                 total_factor_time=0.0,
                 factor_count=0,
+                snapshot_stats=[],
+                snapshot_files=[],
+                phase_metrics=[],
+                balance_history=[],
             ),
         )
         captured_report = {}
@@ -3017,14 +3015,14 @@ class TestV049PluginElectricalGapAndCleanup:
         monkeypatch.setattr(plugin_mod, "solve_electrical_heating", spy_solve_electrical)
         monkeypatch.setattr(
             plugin_mod,
-            "run_simulation",
-            lambda config, K, C, Q, b, hA, lc, r, c, *a, **k: SolverResult(
-                T=np.full((lc, r, c), 25.0),
+            "run_simulation_matrix_free",
+            lambda config, op, C, Q, b, hA, *a, **k: SolverResult(
+                T=np.full((op.layer_count, op.rows, op.cols), 25.0),
                 aborted=False,
                 step_counter=1,
                 total_solve_time=0.01,
                 total_factor_time=0.0,
-                factor_count=1,
+                factor_count=0,
                 snapshot_stats=[],
                 snapshot_files=[],
                 phase_metrics=[],
@@ -3340,16 +3338,16 @@ class TestV050PluginFlowsCouplingAndBoardPads:
                 current_density_map=j_map,
             )
 
-        def spy_run_sim(config, K, C, Q, b, hA, lc, r, c, *args, **kwargs):
+        def spy_run_sim(config, op, C, Q, b, hA, *args, **kwargs):
             q_func = kwargs.get("Q_func")
             qfunc_totals.append(float(np.sum(q_func(0.5))))
             return SolverResult(
-                T=np.full((lc, r, c), 65.0),
+                T=np.full((op.layer_count, op.rows, op.cols), 65.0),
                 aborted=False,
                 step_counter=1,
                 total_solve_time=0.01,
                 total_factor_time=0.0,
-                factor_count=1,
+                factor_count=0,
                 snapshot_stats=[],
                 snapshot_files=[],
                 phase_metrics=[],
@@ -3358,7 +3356,7 @@ class TestV050PluginFlowsCouplingAndBoardPads:
             )
 
         monkeypatch.setattr(plugin_mod, "solve_electrical_heating", spy_solve_electrical)
-        monkeypatch.setattr(plugin_mod, "run_simulation", spy_run_sim)
+        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", spy_run_sim)
         monkeypatch.setattr(
             plugin_mod,
             "write_html_report",
@@ -3912,14 +3910,14 @@ class TestV053CouplingBundleAndWarmStart:
                 res_obj.potentials_by_net = pot_pass2
             return res_obj
 
-        def spy_run_sim(config, K, C, Q, b, hA, lc, r, c, *args, **kwargs):
+        def spy_run_sim(config, op, C, Q, b, hA, *args, **kwargs):
             return SolverResult(
-                T=np.full((lc, r, c), 65.0),
+                T=np.full((op.layer_count, op.rows, op.cols), 65.0),
                 aborted=False,
                 step_counter=1,
                 total_solve_time=0.01,
                 total_factor_time=0.0,
-                factor_count=1,
+                factor_count=0,
                 snapshot_stats=[],
                 snapshot_files=[],
                 phase_metrics=[],
@@ -3928,7 +3926,7 @@ class TestV053CouplingBundleAndWarmStart:
             )
 
         monkeypatch.setattr(plugin_mod, "solve_electrical_heating", spy_solve_electrical)
-        monkeypatch.setattr(plugin_mod, "run_simulation", spy_run_sim)
+        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", spy_run_sim)
         monkeypatch.setattr(
             plugin_mod,
             "write_html_report",

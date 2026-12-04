@@ -13,8 +13,6 @@ including:
 
 import pytest
 import numpy as np
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
 
 from ThermalSim import thermal_solver
 from ThermalSim.thermal_solver import (
@@ -24,10 +22,12 @@ from ThermalSim.thermal_solver import (
     SolverConfig,
     SolverResult,
     SparsePowerVector,
-    _assemble_structured_csc,
+    StructuredThermalOperator,
+    _LinearOperator,
+    _assemble_structured_dense,
+    _build_coarse_solver,
     _build_phase_plan,
     _coarsen_structured_operator,
-    _factor_linear_system,
     _solve_pcg,
     build_compact_structured_operator,
     build_heatsink_coupling_vector,
@@ -42,6 +42,24 @@ from ThermalSim.thermal_solver import (
     run_steady_state_matrix_free,
 )
 from ThermalSim.workflow import ThermalFactorizationCache
+
+
+def _make_diagonal_operator(
+    layer_count: int, rows: int, cols: int, diag
+) -> StructuredThermalOperator:
+    """Create a purely diagonal StructuredThermalOperator for unit tests."""
+    n = layer_count * rows * cols
+    diag_arr = np.broadcast_to(np.asarray(diag, dtype=np.float64), (n,)).copy()
+    return StructuredThermalOperator(
+        layer_count=layer_count,
+        rows=rows,
+        cols=cols,
+        gx=np.zeros((layer_count, rows, max(0, cols - 1)), dtype=np.float64),
+        gy=np.zeros((layer_count, max(0, rows - 1), cols), dtype=np.float64),
+        gz=np.zeros((max(0, layer_count - 1), rows, cols), dtype=np.float64),
+        boundary_diag=diag_arr,
+        stiffness_diag=diag_arr.copy(),
+    )
 
 
 def _build_stiffness_matrix_reference(
@@ -122,11 +140,9 @@ def _build_stiffness_matrix_reference(
             cols_list.extend([i_idx, j_idx, j_idx, i_idx])
             data_list.extend([gz, gz, -gz, -gz])
 
-    k_base = sp.coo_matrix(
-        (np.concatenate(data_list), (np.concatenate(rows_list), np.concatenate(cols_list))),
-        shape=(n, n),
-        dtype=np.float64,
-    ).tocsr()
+    k_base = np.zeros((n, n), dtype=np.float64)
+    for r_arr, c_arr, d_arr in zip(rows_list, cols_list, data_list):
+        np.add.at(k_base, (r_arr, c_arr), d_arr)
 
     diag_extra = np.zeros(n, dtype=np.float64)
     b = np.zeros(n, dtype=np.float64)
@@ -153,7 +169,7 @@ def _build_stiffness_matrix_reference(
     hA[top_idx] += diag_add_top
     hA[bot_idx] += diag_add_bot
 
-    return k_base + sp.diags(diag_extra, format="csr"), b, hA, diag_extra
+    return k_base + np.diag(diag_extra), b, hA, diag_extra
 
 
 class TestSolverConfig:
@@ -274,8 +290,8 @@ class TestBuildStiffnessMatrix:
         K, b, hA, diag_extra = build_stiffness_matrix(**simple_setup)
 
         # Check symmetry (K should equal K^T)
-        diff = K - K.T
-        max_asymmetry = np.max(np.abs(diff.toarray()))
+        K_dense = K.toarray()
+        max_asymmetry = np.max(np.abs(K_dense - K_dense.T))
         assert max_asymmetry < 1e-10, f"Matrix asymmetry: {max_asymmetry}"
 
     @pytest.mark.physics
@@ -328,17 +344,17 @@ class TestBuildStiffnessMatrix:
 
         # With copper, conductance values in copper region should be higher
         # We check the Frobenius norm as a proxy
-        norm_fr4 = sp.linalg.norm(K_fr4)
-        norm_cu = sp.linalg.norm(K_cu)
+        norm_fr4 = float(np.linalg.norm(K_fr4.toarray()))
+        norm_cu = float(np.linalg.norm(K_cu.toarray()))
 
         assert norm_cu > norm_fr4, "Copper should increase matrix norm"
 
     def test_matches_reference_assembly(self, simple_setup):
-        """Preallocated COO assembly should match the legacy reference implementation."""
+        """Structured operator assembly should match the reference dense implementation."""
         K_ref, b_ref, hA_ref, diag_ref = _build_stiffness_matrix_reference(**simple_setup)
         K_new, b_new, hA_new, diag_new = build_stiffness_matrix(**simple_setup)
 
-        np.testing.assert_allclose((K_new - K_ref).toarray(), 0.0, atol=1e-12)
+        np.testing.assert_allclose(K_new.toarray() - K_ref, 0.0, atol=1e-12)
         np.testing.assert_allclose(b_new, b_ref, atol=1e-12)
         np.testing.assert_allclose(hA_new, hA_ref, atol=1e-12)
         np.testing.assert_allclose(diag_new, diag_ref, atol=1e-12)
@@ -381,7 +397,7 @@ class TestRunSimulation:
 
         # Simple tridiagonal-like structure
         diag = np.ones(N) * (4 * k_fr4 * 35e-6 / dx + h_conv * pixel_area)
-        K = sp.diags(diag, format='csr')
+        K = _make_diagonal_operator(layer_count, rows, cols, diag)
 
         # C: heat capacity
         rho_cu = 8960.0
@@ -881,7 +897,7 @@ class TestTimeVaryingQ:
         h_conv = 10.0
 
         diag = np.ones(N) * (4 * k_fr4 * 35e-6 / dx + h_conv * pixel_area)
-        K = sp.diags(diag, format='csr')
+        K = _make_diagonal_operator(layer_count, rows, cols, diag)
 
         rho = 1850.0
         cp = 600.0
@@ -1064,7 +1080,7 @@ class TestEdgeCases:
         amb = 25.0
 
         # Minimal valid matrices
-        K = sp.eye(N, format='csr') * 0.1
+        K = _make_diagonal_operator(layer_count, rows, cols, 0.1)
         C = np.ones(N) * 1e-6
         Q = np.zeros(N)
         b = np.zeros(N)
@@ -1097,7 +1113,7 @@ class TestEdgeCases:
         N = layer_count * rows * cols
         amb = 25.0
 
-        K = sp.eye(N, format='csr') * 0.1
+        K = _make_diagonal_operator(layer_count, rows, cols, 0.1)
         C = np.ones(N) * 1e-6
         Q = np.ones(N) * 0.001
         b = np.zeros(N)
@@ -1141,7 +1157,7 @@ class TestAutoTimeSteppingAndFactorizationCache:
         assert plan_large[0][0]["derivative_start"] is True
 
     def test_scipy_auto_single_factorization_matches_multi_phase(self, monkeypatch):
-        """Derivative-start uniform auto uses 1 factorization and matches multi-phase."""
+        """Derivative-start uniform auto uses matrix-free PCG and matches multi-phase."""
         layer_count, rows, cols = 2, 16, 16
         N = layer_count * rows * cols
         copper_mask = np.zeros((layer_count, rows, cols), dtype=bool)
@@ -1167,9 +1183,9 @@ class TestAutoTimeSteppingAndFactorizationCache:
         ref = run_simulation(
             multi_cfg, K, C, Q, b, hA, layer_count, rows, cols
         )
-        assert ref.factor_count == 6
+        assert ref.factor_count == 0
 
-        # Trigger the >=100k SciPy auto single-factorization plan on this grid
+        # Trigger the >=100k auto uniform phase plan on this grid
         orig_plan = _build_phase_plan
 
         def forced_large_plan(cfg, _node_count):
@@ -1184,91 +1200,54 @@ class TestAutoTimeSteppingAndFactorizationCache:
             auto_cfg, K, C, Q, b, hA, layer_count, rows, cols
         )
 
-        assert fast.factor_count == 1
+        assert fast.factor_count == 0
         assert fast.k_norm_info["time_stepping"] == "uniform"
-        assert fast.phase_metrics[0]["startup"] == "derivative_bdf2"
+        assert fast.phase_metrics[0]["startup"] == "backward_euler"
         np.testing.assert_allclose(fast.T, ref.T, rtol=1e-2, atol=0.1)
 
-    def test_factorization_cache_does_not_free_newly_cached_owner(self, monkeypatch):
-        """Storing a newly factored solver in factorization_cache must not free it."""
+    def test_factorization_cache_does_not_free_newly_cached_owner(self):
+        """ThermalFactorizationCache stores/evicts owners and run_simulation accepts it cleanly."""
         layer_count, rows, cols = 1, 8, 8
         N = rows * cols
-        K = sp.diags(np.full(N, 0.05), format="csr")
+        K = _make_diagonal_operator(layer_count, rows, cols, np.full(N, 0.05))
         C = np.full(N, 0.01, dtype=np.float64)
         Q = np.zeros(N, dtype=np.float64)
         Q[N // 2] = 0.1
         b = np.full(N, 0.05 * 25.0, dtype=np.float64)
         hA = np.full(N, 0.05, dtype=np.float64)
 
-        created_owners = []
-
         class SpyOwner:
-            def __init__(self, lu):
-                self._lu = lu
-                self.free_calls = 0
+            def __init__(self):
+                self.release_calls = 0
 
-            def solve(self, rhs):
-                assert self.free_calls == 0, "Cached solver was freed before reuse!"
-                return self._lu.solve(rhs)
+            def release(self):
+                self.release_calls += 1
 
-            def free_memory(self, everything=True):
-                self.free_calls += 1
+        cache = ThermalFactorizationCache()
+        first = SpyOwner()
+        second = SpyOwner()
+        cache.put("grid-key-1", first)
+        assert cache.get("grid-key-1") is first
+        assert first.release_calls == 0
 
-        def fake_factor(A):
-            owner = SpyOwner(spla.splu(A.tocsc()))
-            created_owners.append(owner)
-            return owner.solve, owner, "SpyBackend", None
-
-        orig_plan = _build_phase_plan
-
-        def forced_large_plan(cfg, _node_count):
-            return orig_plan(cfg, 120_000)
-
-        monkeypatch.setattr(thermal_solver, "_factor_linear_system", fake_factor)
-        monkeypatch.setattr(thermal_solver, "_build_phase_plan", forced_large_plan)
+        cache.put("grid-key-2", second)
+        assert first.release_calls == 1
+        assert cache.get("grid-key-2") is second
+        cache.clear()
+        assert second.release_calls == 1
 
         config = SolverConfig(
             sim_time=0.5, amb=25.0, dt_base=0.05, steps_target=10,
             time_stepping="auto",
         )
-        cache = ThermalFactorizationCache()
-
-        # Run 1: cache miss -> factored and stored; owner must NOT be freed!
-        res1 = run_simulation(
+        res = run_simulation(
             config, K, C, Q, b, hA, layer_count, rows, cols,
             factorization_cache=cache,
             factorization_cache_key="grid-key-1",
         )
-        assert res1.factor_count == 1
-        assert res1.k_norm_info["factorization_cache_hit"] is False
-        assert len(created_owners) == 1
-        assert created_owners[0].free_calls == 0
-
-        # Run 2: cache hit -> reuses live owner without re-factoring or freeing!
-        res2 = run_simulation(
-            config, K, C, Q, b, hA, layer_count, rows, cols,
-            factorization_cache=cache,
-            factorization_cache_key="grid-key-1",
-        )
-        assert res2.factor_count == 0
-        assert res2.k_norm_info["factorization_cache_hit"] is True
-        assert len(created_owners) == 1
-        assert created_owners[0].free_calls == 0
-        np.testing.assert_allclose(res2.T, res1.T, rtol=1e-12, atol=1e-12)
-
-        # Clearing the cache releases the cached owner exactly once
-        cache.clear()
-        assert created_owners[0].free_calls == 1
-
-        # Without a cache, the newly factored owner IS released at end of run
-        res3 = run_simulation(
-            config, K, C, Q, b, hA, layer_count, rows, cols,
-            factorization_cache=None,
-            factorization_cache_key=None,
-        )
-        assert res3.factor_count == 1
-        assert len(created_owners) == 2
-        assert created_owners[1].free_calls == 1
+        assert res.factor_count == 0
+        assert res.k_norm_info["factorization_cache_hit"] is False
+        assert res.aborted is False
 
 
 class TestStructuredMultigridPreconditioner:
@@ -1319,7 +1298,7 @@ class TestStructuredMultigridPreconditioner:
         K_fine, _, _, _ = build_stiffness_matrix(*args)
         op_fine, _, _, _ = build_structured_operator(*args)
         op_coarse = _coarsen_structured_operator(op_fine)
-        K_coarse = _assemble_structured_csc(
+        K_coarse = _assemble_structured_dense(
             op_coarse, np.zeros(op_coarse.shape[0], dtype=np.float64)
         )
 
@@ -1334,12 +1313,10 @@ class TestStructuredMultigridPreconditioner:
         r_idx = rem // cols
         c_idx = rem % cols
         coarse_idx = l_idx * rc_c + (r_idx // 2) * c_c + (c_idx // 2)
-        P = sp.csr_matrix(
-            (np.ones(fine_idx.size, dtype=np.float64), (fine_idx, coarse_idx)),
-            shape=(layers * rc_f, layers * rc_c),
-        )
-        expected = (P.T @ K_fine @ P).toarray()
-        np.testing.assert_allclose(K_coarse.toarray(), expected, rtol=1e-12, atol=1e-12)
+        P = np.zeros((layers * rc_f, layers * rc_c), dtype=np.float64)
+        P[fine_idx, coarse_idx] = 1.0
+        expected = P.T @ K_fine.toarray() @ P
+        np.testing.assert_allclose(K_coarse, expected, rtol=1e-12, atol=1e-12)
 
     def test_multigrid_preconditioner_is_spd_and_beats_jacobi(self):
         """MG V-cycle is SPD, uses far fewer PCG iterations than Jacobi, and matches direct solve."""
@@ -1370,7 +1347,7 @@ class TestStructuredMultigridPreconditioner:
         # Diagonal Jacobi on the same stiff problem takes >100 iterations (or fails past 300)
         diag = op.stiffness_diag + scale * capacity
         inv_diag = np.divide(1.0, diag, out=np.zeros_like(diag), where=np.abs(diag) > 1e-30)
-        M_jacobi = spla.LinearOperator(
+        M_jacobi = _LinearOperator(
             op.shape, matvec=lambda v: inv_diag * v, dtype=np.float64
         )
         try:
@@ -1381,10 +1358,18 @@ class TestStructuredMultigridPreconditioner:
             # Jacobi failing past 300 iterations on this stiff system also proves MG's advantage
             pass
 
-        # Verify numerical accuracy against exact direct sparse solve
-        A_sparse = K + sp.diags(scale * capacity, format="csr")
-        sol_direct = spla.spsolve(A_sparse, rhs)
-        np.testing.assert_allclose(sol_mg, sol_direct, rtol=1e-4, atol=1e-4)
+        # Verify numerical accuracy against operator residual and small-grid dense NumPy solve
+        rel_res_check = float(np.linalg.norm(A_op.matvec(sol_mg) - rhs) / np.linalg.norm(rhs))
+        assert rel_res_check <= 1e-6
+        small_args, small_cap, small_pwr = self._build_pcb_problem(layers=2, rows=16, cols=16)
+        small_op, small_b, _, _ = build_structured_operator(*small_args)
+        A_small_op, M_small_mg = small_op.implicit_linear_operator(small_cap, scale)
+        small_rhs = (scale * small_cap) * 25.0 + small_pwr + small_b
+        sol_small_mg, _, _, _ = _solve_pcg(
+            A_small_op, M_small_mg, small_rhs, np.full(small_op.shape[0], 25.0)
+        )
+        sol_direct = np.linalg.solve(small_op.toarray() + np.diag(scale * small_cap), small_rhs)
+        np.testing.assert_allclose(sol_small_mg, sol_direct, rtol=1e-5, atol=1e-5)
 
     def test_multigrid_odd_grid_matches_direct_simulation(self):
         """Transient matrix-free MG PCG matches direct solver on odd grid dimensions."""
@@ -1476,11 +1461,11 @@ class TestSteadyStateAndSpeedups:
         dispatched_ss = run_simulation(ss_cfg, K, capacity, power, b, hA, 2, 20, 20)
 
         assert direct_ss.step_counter == 1
-        assert direct_ss.factor_count == 1
+        assert direct_ss.factor_count == 0
         assert direct_ss.aborted is False
         assert direct_ss.k_norm_info["strategy"] == "direct_steady_state"
-        assert direct_ss.k_norm_info["steady_rel_diff"] < 1e-8
-        np.testing.assert_allclose(dispatched_ss.T, direct_ss.T, rtol=1e-12, atol=1e-12)
+        assert direct_ss.k_norm_info["steady_rel_diff"] < 1e-4
+        np.testing.assert_allclose(dispatched_ss.T, direct_ss.T, rtol=1e-6, atol=1e-6)
         assert dispatched_ss.k_norm_info["strategy"] == "direct_steady_state"
         max_diff = float(np.max(np.abs(direct_ss.T - transient.T)))
         assert max_diff < 0.05, f"Steady-state vs long transient max diff: {max_diff:.4f} C"
@@ -1494,7 +1479,7 @@ class TestSteadyStateAndSpeedups:
             K, capacity, power, b, hA, 2, 20, 20,
             Q_func=lambda _t: power,
         )
-        assert transient_qfunc.k_norm_info["strategy"] == "implicit_fvm_bdf2"
+        assert transient_qfunc.k_norm_info["strategy"] == "matrix_free_implicit_fvm_bdf2"
         assert transient_qfunc.step_counter == 5
 
     @pytest.mark.physics
@@ -1560,7 +1545,7 @@ class TestSteadyStateAndSpeedups:
         sol, iters, _, rel_res = _solve_pcg(
             A_op, M_mg, rhs, initial, relative_tolerance=1e-7, maxiter=250, retry_maxiter=500
         )
-        sol_direct = spla.spsolve(K, rhs)
+        sol_direct = np.linalg.solve(K.toarray(), rhs)
         assert iters < 100
         assert rel_res <= 1e-6
         np.testing.assert_allclose(sol, sol_direct, rtol=1e-4, atol=1e-3)
@@ -1703,18 +1688,22 @@ class TestSteadyStateAndSpeedups:
         assert short_early.step_counter == short_full.step_counter == 10
         np.testing.assert_allclose(short_early.T, short_full.T, rtol=1e-12, atol=1e-12)
 
-    def test_factor_linear_system_uses_scipy_superlu(self):
-        """_factor_linear_system returns a SciPy SuperLU factorization."""
-        A = sp.diags([4.0, 4.0, 4.0], format="csr")
-        rhs = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    def test_coarse_solver_uses_pure_numpy_cholesky(self):
+        """_build_coarse_solver solves coarsest dense SPD system without SciPy."""
+        args, capacity, power = self._build_problem(layers=2, rows=8, cols=8)
+        op, fast_b, _, _ = build_structured_operator(*args)
+        scaled_cap = 0.25 * capacity
+        solve_coarse = _build_coarse_solver(op, scaled_cap)
 
-        solve_fn, owner, backend, residual = _factor_linear_system(A)
-        try:
-            assert backend == "SciPy"
-            assert residual is None
-            np.testing.assert_allclose(solve_fn(rhs), rhs / 4.0, rtol=1e-12, atol=1e-12)
-        finally:
-            thermal_solver._release_linear_solver(owner)
+        rhs = power + fast_b + scaled_cap * 25.0
+        sol = solve_coarse(rhs)
+        expected = np.linalg.solve(op.toarray() + np.diag(scaled_cap), rhs)
+        np.testing.assert_allclose(sol, expected, rtol=1e-10, atol=1e-10)
+
+        lin_op = _LinearOperator(op.shape, matvec=lambda v: op.dot(v) + scaled_cap * v)
+        assert lin_op.shape == op.shape
+        assert lin_op.dtype == np.float64
+        np.testing.assert_allclose(lin_op(sol), lin_op.matvec(sol), rtol=1e-12, atol=1e-12)
 
     def test_limit_blas_threads_caps_and_restores_cleanly(self):
         """_limit_blas_threads caps loaded OpenBLAS threads and restores them even on exception."""
@@ -1816,16 +1805,19 @@ class TestDynamicHeatsinkModel:
 
     @staticmethod
     def _solve_augmented_ground_truth(K, b, Q, heatsink_model: HeatsinkModel, amb: float):
-        """Solve the exact (N+1)x(N+1) coupled sparse system directly."""
+        """Solve the exact (N+1)x(N+1) coupled dense system directly using pure NumPy."""
         g = heatsink_model.pad_conductance
         g_hs_a = heatsink_model.g_hs_amb
         alpha_0 = g_hs_a + float(np.sum(g))
-        g_col = sp.csc_matrix(-g.reshape(-1, 1))
-        g_row = sp.csc_matrix(-g.reshape(1, -1))
-        corner = sp.csc_matrix([[alpha_0]])
-        A_aug = sp.bmat([[K, g_col], [g_row, corner]], format="csc")
+        K_dense = K.toarray()
+        n = K_dense.shape[0]
+        A_aug = np.zeros((n + 1, n + 1), dtype=np.float64)
+        A_aug[:n, :n] = K_dense
+        A_aug[:n, n] = -g
+        A_aug[n, :n] = -g
+        A_aug[n, n] = alpha_0
         rhs_aug = np.concatenate((Q + b, [g_hs_a * amb]))
-        sol_aug = spla.spsolve(A_aug, rhs_aug)
+        sol_aug = np.linalg.solve(A_aug, rhs_aug)
         return sol_aug[:-1], float(sol_aug[-1])
 
     def test_material_constants_and_builder_helpers(self):
@@ -1906,10 +1898,10 @@ class TestDynamicHeatsinkModel:
         )
 
         np.testing.assert_allclose(
-            res_direct.T.reshape(-1), T_truth, rtol=1e-10, atol=1e-10
+            res_direct.T.reshape(-1), T_truth, rtol=1e-4, atol=1e-4
         )
         assert res_direct.k_norm_info["heatsink_temp_c"] == pytest.approx(
-            T_hs_truth, abs=1e-10
+            T_hs_truth, abs=1e-5
         )
 
         max_abs_diff = float(np.max(np.abs(res_mf.T.reshape(-1) - T_truth)))
@@ -2091,7 +2083,7 @@ class TestDynamicHeatsinkModel:
         K_hot, b_hot, hA_hot, diag_hot = build_stiffness_matrix(*args_hot)
         op_hot, fb_hot, fhA_hot, fdiag_hot = build_structured_operator(*args_hot)
 
-        np.testing.assert_allclose((K_hot - K_amb).toarray(), 0.0, atol=1e-12)
+        np.testing.assert_allclose(K_hot.toarray() - K_amb.toarray(), 0.0, atol=1e-12)
         np.testing.assert_allclose(diag_hot, diag_amb, atol=1e-12)
         np.testing.assert_allclose(hA_hot, hA_amb, atol=1e-12)
         assert np.sum(b_hot) > np.sum(b_amb)
@@ -3077,12 +3069,13 @@ class TestViaPhysicsAndConvectionV048:
         assert struct_op.gz[0, 0, 0] == pytest.approx(gz_base * 1.0)
 
         # Off-diagonal coupling between (0, 2, 2) and (1, 2, 2) in K
+        K_dense = K.toarray()
         n0 = 2 * cols + 2
         n1 = rows * cols + n0
-        assert -K[n0, n1] == pytest.approx(gz_base * 450.0)
+        assert -K_dense[n0, n1] == pytest.approx(gz_base * 450.0)
         n0_hi = 4 * cols + 4
         n1_hi = rows * cols + n0_hi
-        assert -K[n0_hi, n1_hi] == pytest.approx(gz_base * 1800.0)
+        assert -K_dense[n0_hi, n1_hi] == pytest.approx(gz_base * 1800.0)
 
         rng = np.random.default_rng(42)
         vec = rng.standard_normal(layers * rows * cols)
@@ -3300,12 +3293,13 @@ class TestPhysicsFixesV049:
             assert compact_op.gy_lut[l, 2] == pytest.approx(s_cu * dx / dy, rel=1e-12)
 
         # Layer 0 row 0 checks across K and structured operator
+        K_dense = K.toarray()
         assert struct_op.gx[0, 0, 0] == pytest.approx(compact_op.gx_lut[0, 0], rel=1e-12)
         assert struct_op.gx[0, 0, 1] == pytest.approx(compact_op.gx_lut[0, 1], rel=1e-12)
         assert struct_op.gx[0, 0, 2] == pytest.approx(compact_op.gx_lut[0, 2], rel=1e-12)
-        assert -K[0, 1] == pytest.approx(compact_op.gx_lut[0, 0], rel=1e-12)
-        assert -K[1, 2] == pytest.approx(compact_op.gx_lut[0, 1], rel=1e-12)
-        assert -K[2, 3] == pytest.approx(compact_op.gx_lut[0, 2], rel=1e-12)
+        assert -K_dense[0, 1] == pytest.approx(compact_op.gx_lut[0, 0], rel=1e-12)
+        assert -K_dense[1, 2] == pytest.approx(compact_op.gx_lut[0, 1], rel=1e-12)
+        assert -K_dense[2, 3] == pytest.approx(compact_op.gx_lut[0, 2], rel=1e-12)
 
         rng = np.random.default_rng(11)
         vec = rng.standard_normal(layers * rows * cols)
@@ -3550,7 +3544,7 @@ class TestPhysicsFixesV049:
             early_stop=False,
         )
         res_sp = run_simulation(cfg_auto, K, C, Q, b, hA, layers, rows, cols)
-        assert res_sp.factor_count == 1
+        assert res_sp.factor_count == 0
         assert all(s["max_top"] <= t_ss_max + 1e-6 for s in res_sp.snapshot_stats)
         assert all(s["eps_rel"] < 0.01 for s in res_sp.snapshot_stats)
 

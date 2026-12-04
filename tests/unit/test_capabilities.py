@@ -42,6 +42,11 @@ class TestCapabilityFlags:
         from ThermalSim.capabilities import HAS_NATIVE_ZLINE
         assert isinstance(HAS_NATIVE_ZLINE, bool)
 
+    def test_has_native_csr_is_boolean(self):
+        """Test that HAS_NATIVE_CSR is a boolean value."""
+        from ThermalSim.capabilities import HAS_NATIVE_CSR
+        assert isinstance(HAS_NATIVE_CSR, bool)
+
     def test_has_numba_is_boolean(self):
         """Test that HAS_NUMBA is a boolean value."""
         from ThermalSim.capabilities import HAS_NUMBA
@@ -68,12 +73,38 @@ class TestCapabilityFlags:
         assert isinstance(HAS_WX, bool)
 
     def test_has_libs_is_composite(self):
-        """Test that HAS_LIBS is the AND of individual flags."""
+        """Test that HAS_LIBS is the AND of required flags (numpy, matplotlib, wx)."""
         from ThermalSim.capabilities import (
-            HAS_LIBS, HAS_NUMPY, HAS_SCIPY, HAS_MATPLOTLIB, HAS_WX
+            HAS_LIBS, HAS_NUMPY, HAS_MATPLOTLIB, HAS_WX
         )
-        expected = HAS_NUMPY and HAS_SCIPY and HAS_MATPLOTLIB and HAS_WX
+        expected = HAS_NUMPY and HAS_MATPLOTLIB and HAS_WX
         assert HAS_LIBS == expected
+
+    def test_capabilities_without_scipy(self, monkeypatch):
+        """Test that missing scipy sets HAS_SCIPY=False without marking core libs missing."""
+        import builtins
+        import ThermalSim.capabilities as capabilities
+
+        real_import = builtins.__import__
+
+        def _block_scipy(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "scipy" or name.startswith("scipy."):
+                raise ImportError("Simulated missing scipy")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setitem(sys.modules, "scipy", None)
+        monkeypatch.setattr(builtins, "__import__", _block_scipy)
+        try:
+            reloaded = importlib.reload(capabilities)
+            assert reloaded.HAS_SCIPY is False
+            assert reloaded.HAS_LIBS == (
+                reloaded.HAS_NUMPY and reloaded.HAS_MATPLOTLIB and reloaded.HAS_WX
+            )
+            missing_names = [imp for imp, _ in reloaded.get_missing_packages()]
+            assert "scipy" not in missing_names
+        finally:
+            monkeypatch.undo()
+            importlib.reload(capabilities)
 
     def test_has_libs_reflects_imports(self):
         """Test that HAS_LIBS reflects actual import availability."""
@@ -144,10 +175,10 @@ class TestGetMissingPackages:
             assert len(item) == 2
 
     def test_empty_when_all_installed(self):
-        """Test that list is empty when all deps are installed."""
-        from ThermalSim.capabilities import get_missing_packages, HAS_NUMPY, HAS_SCIPY, HAS_MATPLOTLIB
+        """Test that list is empty when required core deps are installed."""
+        from ThermalSim.capabilities import get_missing_packages, HAS_NUMPY, HAS_MATPLOTLIB
         result = get_missing_packages()
-        if HAS_NUMPY and HAS_SCIPY and HAS_MATPLOTLIB:
+        if HAS_NUMPY and HAS_MATPLOTLIB:
             assert result == []
 
     def test_contains_numpy_when_missing(self):
@@ -161,16 +192,22 @@ class TestGetMissingPackages:
         finally:
             capabilities.HAS_NUMPY = original
 
-    def test_contains_scipy_when_missing(self):
-        """Test that scipy is listed when missing."""
+    def test_does_not_require_scipy(self):
+        """Test that scipy is optional and never listed in missing packages."""
         from ThermalSim import capabilities
-        original = capabilities.HAS_SCIPY
+        orig_np = capabilities.HAS_NUMPY
+        orig_sp = capabilities.HAS_SCIPY
+        orig_mpl = capabilities.HAS_MATPLOTLIB
         try:
+            capabilities.HAS_NUMPY = True
             capabilities.HAS_SCIPY = False
+            capabilities.HAS_MATPLOTLIB = True
             result = capabilities.get_missing_packages()
-            assert ("scipy", "scipy") in result
+            assert result == []
         finally:
-            capabilities.HAS_SCIPY = original
+            capabilities.HAS_NUMPY = orig_np
+            capabilities.HAS_SCIPY = orig_sp
+            capabilities.HAS_MATPLOTLIB = orig_mpl
 
     def test_contains_matplotlib_when_missing(self):
         """Test that matplotlib is listed when missing."""
@@ -184,7 +221,7 @@ class TestGetMissingPackages:
             capabilities.HAS_MATPLOTLIB = original
 
     def test_all_missing(self):
-        """Test that all three are listed when all missing."""
+        """Test that numpy and matplotlib are listed when missing (never scipy)."""
         from ThermalSim import capabilities
         orig_np = capabilities.HAS_NUMPY
         orig_sp = capabilities.HAS_SCIPY
@@ -194,11 +231,11 @@ class TestGetMissingPackages:
             capabilities.HAS_SCIPY = False
             capabilities.HAS_MATPLOTLIB = False
             result = capabilities.get_missing_packages()
-            assert len(result) == 3
+            assert len(result) == 2
             pip_names = [pip for _, pip in result]
             assert "numpy" in pip_names
-            assert "scipy" in pip_names
             assert "matplotlib" in pip_names
+            assert "scipy" not in pip_names
         finally:
             capabilities.HAS_NUMPY = orig_np
             capabilities.HAS_SCIPY = orig_sp
@@ -271,6 +308,12 @@ class TestGetCapabilitiesSummary:
         from ThermalSim.capabilities import get_capabilities_summary
         result = get_capabilities_summary()
         assert "Native Red-Black Z-line smoother" in result
+
+    def test_contains_native_csr_status(self):
+        """Test that summary mentions the native CSR electrical kernels."""
+        from ThermalSim.capabilities import get_capabilities_summary
+        result = get_capabilities_summary()
+        assert "Native CSR electrical kernels" in result
 
     def test_contains_numba_status(self):
         """Test that summary mentions Numba."""
@@ -361,6 +404,19 @@ class TestCapabilityFlagsConsistency:
                     assert 'Not available' in line
                 break
 
+    def test_native_csr_flag_matches_summary(self):
+        """Test that HAS_NATIVE_CSR flag matches summary text."""
+        from ThermalSim.capabilities import HAS_NATIVE_CSR, get_capabilities_summary
+        summary = get_capabilities_summary()
+
+        for line in summary.split('\n'):
+            if 'Native CSR electrical kernels' in line:
+                if HAS_NATIVE_CSR:
+                    assert 'Available' in line
+                else:
+                    assert 'Not available' in line
+                break
+
     def test_numba_flag_matches_summary(self):
         """Test that HAS_NUMBA flag matches summary text."""
         from ThermalSim.capabilities import HAS_NUMBA, get_capabilities_summary
@@ -386,7 +442,7 @@ class TestModuleImportBehavior:
     def test_reimport_stable(self):
         """Test that reimporting gives same flags."""
         from ThermalSim.capabilities import (
-            HAS_LIBS, HAS_NATIVE_CORE, HAS_NATIVE_MG, HAS_NATIVE_COMPACT, HAS_NATIVE_PCG, HAS_NATIVE_ZLINE, HAS_NUMBA
+            HAS_LIBS, HAS_NATIVE_CORE, HAS_NATIVE_MG, HAS_NATIVE_COMPACT, HAS_NATIVE_PCG, HAS_NATIVE_ZLINE, HAS_NATIVE_CSR, HAS_NUMBA
         )
 
         # Reimport
@@ -398,6 +454,7 @@ class TestModuleImportBehavior:
         from ThermalSim.capabilities import HAS_NATIVE_COMPACT as HAS_NATIVE_COMPACT2
         from ThermalSim.capabilities import HAS_NATIVE_PCG as HAS_NATIVE_PCG2
         from ThermalSim.capabilities import HAS_NATIVE_ZLINE as HAS_NATIVE_ZLINE2
+        from ThermalSim.capabilities import HAS_NATIVE_CSR as HAS_NATIVE_CSR2
         from ThermalSim.capabilities import HAS_NUMBA as HAS_NUMBA2
 
         assert HAS_NATIVE_CORE == HAS_NATIVE_CORE2
@@ -405,6 +462,7 @@ class TestModuleImportBehavior:
         assert HAS_NATIVE_COMPACT == HAS_NATIVE_COMPACT2
         assert HAS_NATIVE_PCG == HAS_NATIVE_PCG2
         assert HAS_NATIVE_ZLINE == HAS_NATIVE_ZLINE2
+        assert HAS_NATIVE_CSR == HAS_NATIVE_CSR2
         assert HAS_NUMBA == HAS_NUMBA2
 
     def test_attributes_exist(self):
@@ -422,6 +480,7 @@ class TestModuleImportBehavior:
         assert hasattr(capabilities, 'HAS_NATIVE_COMPACT')
         assert hasattr(capabilities, 'HAS_NATIVE_PCG')
         assert hasattr(capabilities, 'HAS_NATIVE_ZLINE')
+        assert hasattr(capabilities, 'HAS_NATIVE_CSR')
         assert hasattr(capabilities, 'get_capabilities_summary')
         assert hasattr(capabilities, 'get_missing_packages')
 
@@ -468,3 +527,4 @@ class TestEdgeCases:
         assert capabilities.HAS_NATIVE_COMPACT in [True, False]
         assert capabilities.HAS_NATIVE_PCG in [True, False]
         assert capabilities.HAS_NATIVE_ZLINE in [True, False]
+        assert capabilities.HAS_NATIVE_CSR in [True, False]

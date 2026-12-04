@@ -2,8 +2,8 @@
 Auto-dependency installer dialog for ThermalSim.
 
 This module provides a wxPython dialog that detects missing Python packages
-and offers to install them via pip. It is designed to work without numpy,
-scipy, or matplotlib being installed.
+and offers to install them via pip. It is designed to work without numpy or
+matplotlib being installed.
 
 Only imports wx, sys, subprocess, and threading — all available in KiCad's
 Python environment regardless of whether scientific packages are installed.

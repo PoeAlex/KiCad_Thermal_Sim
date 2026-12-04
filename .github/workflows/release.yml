@@ -86,7 +86,7 @@ jobs:
             fi
           fi
 
-      - name: Verify native core ABI v5 and kernels
+      - name: Verify native core ABI v6 and kernels
         shell: bash
         run: |
           python - <<'EOF'
@@ -102,13 +102,15 @@ jobs:
           print(
               f"Loaded {binary.name}: version={core.version}, "
               f"has_mg={core.has_mg}, has_compact={core.has_compact}, "
-              f"has_pcg={core.has_pcg}, has_zline={core.has_zline}"
+              f"has_pcg={core.has_pcg}, has_zline={core.has_zline}, "
+              f"has_csr={core.has_csr}"
           )
-          assert core.version == 5, f"Expected ABI v5, got {core.version}"
+          assert core.version >= 6, f"Expected ABI v6+, got {core.version}"
           assert core.has_mg is True
           assert core.has_compact is True
           assert core.has_pcg is True
           assert core.has_zline is True
+          assert core.has_csr is True
 
           # Exercise OpenMP parallel vector kernel (> 65536 elements)
           rng = np.random.default_rng(42)
@@ -178,6 +180,37 @@ jobs:
               reverse=False,
           )
           assert x_f32.shape == (n,) and np.all(np.isfinite(x_f32))
+
+          # Exercise CSR electrical kernels (ABI v6)
+          indptr = np.array([0, 2, 4, 6, 8], dtype=np.int32)
+          indices = np.array([0, 1, 0, 1, 2, 3, 2, 3], dtype=np.int32)
+          data_f64 = np.array([2.0, -1.0, -1.0, 2.0, 2.0, -1.0, -1.0, 2.0], dtype=np.float64)
+          data_f32 = data_f64.astype(np.float32)
+          n_comp, labels = core.csr_connected_components(4, indptr, indices)
+          assert n_comp == 2 and labels.shape == (4,)
+          y64 = core.csr_spmv_f64(4, indptr, indices, data_f64, np.ones(4, dtype=np.float64))
+          assert np.allclose(y64, np.ones(4, dtype=np.float64))
+          y32 = core.csr_spmv_f32(4, indptr, indices, data_f32, np.ones(4, dtype=np.float32))
+          assert np.allclose(y32, np.ones(4, dtype=np.float32))
+          x_csr = core.csr_jacobi_smooth_f32(
+              4,
+              indptr,
+              indices,
+              data_f32,
+              np.full(4, 0.335, dtype=np.float32),
+              np.ones(4, dtype=np.float32),
+              None,
+              steps=2,
+              zero_init=True,
+          )
+          assert x_csr.shape == (4,) and np.all(np.isfinite(x_csr))
+          agg = np.array([0, 0, 1, 1], dtype=np.int32)
+          c_indptr, c_indices, c_data = core.csr_galerkin_coarsen_f32(
+              4, 2, indptr, indices, data_f32, agg
+          )
+          assert np.array_equal(c_indptr, np.array([0, 1, 2], dtype=np.int32))
+          assert np.array_equal(c_indices, np.array([0, 1], dtype=np.int32))
+          assert np.allclose(c_data, np.array([2.0, 2.0], dtype=np.float32))
           print("Native core smoke test passed.")
           EOF
 

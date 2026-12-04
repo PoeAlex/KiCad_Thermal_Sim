@@ -1704,7 +1704,24 @@ class TestV049GeometryFixes:
 
     def test_narrow_015mm_traces_and_arcs_stay_continuous_on_05mm_grid(self):
         """Sub-grid 0.15 mm horizontal, diagonal, and arc traces never fragment on a 0.5 mm grid."""
-        from scipy.ndimage import label
+        def _count_connected_components_4(mask: np.ndarray) -> int:
+            rows, cols = mask.shape
+            visited = np.zeros((rows, cols), dtype=bool)
+            count = 0
+            for r in range(rows):
+                for c in range(cols):
+                    if mask[r, c] and not visited[r, c]:
+                        count += 1
+                        visited[r, c] = True
+                        stack = [(r, c)]
+                        while stack:
+                            cr, cc = stack.pop()
+                            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                                nr, nc = cr + dr, cc + dc
+                                if 0 <= nr < rows and 0 <= nc < cols and mask[nr, nc] and not visited[nr, nc]:
+                                    visited[nr, nc] = True
+                                    stack.append((nr, nc))
+            return count
 
         class _MockArc(MockTrack):
             def __init__(self, *, layer, start, middle, end, width, bbox):
@@ -1753,7 +1770,7 @@ class TestV049GeometryFixes:
                 res=res,
                 settings={"ignore_traces": False, "ignore_polygons": True, "use_heatsink": False},
             )
-            num_components = label(state.copper_mask[0])[1]
+            num_components = _count_connected_components_4(state.copper_mask[0])
             assert num_components == 1, f"Expected 1 connected component, got {num_components}"
             s = trace.GetStart()
             e = trace.GetEnd()

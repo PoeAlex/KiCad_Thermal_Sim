@@ -54,6 +54,14 @@ class SparsePadContribution:
     weights: np.ndarray
 
 
+def normalize_compute_engine(value: Any) -> str:
+    """Normalize compute_engine setting, mapping deprecated 'legacy' to 'auto'."""
+    raw = str(value or "auto").strip().lower()
+    if raw == "fast_native":
+        return "fast_native"
+    return "auto"
+
+
 def auto_fast_engine_threshold(has_native_mg: bool) -> int:
     """Return the node threshold for switching Auto compute_engine to matrix-free."""
     return 50_000 if has_native_mg else 250_000
@@ -206,41 +214,31 @@ def estimate_solver_cost(
     compact_enabled = (
         HAS_NATIVE_COMPACT if has_native_compact is None else bool(has_native_compact)
     )
-    compute_engine = str(
-        settings.get("compute_engine", "auto") or "auto"
-    ).strip().lower()
-    fast_engine = (
-        compute_engine == "fast_native"
-        or (compute_engine == "auto" and nodes >= auto_fast_engine_threshold(mg_enabled))
-    )
+    _ = normalize_compute_engine(settings.get("compute_engine", "auto"))
+
     def _ceil_mb(mb_per_million: int) -> int:
         return (nodes * mb_per_million + 999_999) // 1_000_000
 
     current_enabled = bool(settings.get("current_enabled", False))
-    if fast_engine:
-        if compact_enabled and mg_enabled:
-            # Calibrated against real-world v0.5.5 measurements:
-            # - Thermal-only 93.7M nodes -> 5.0 GiB Peak RSS (~54 MB/M)
-            # - Coupled Current Heating 21.1M nodes -> 1.79 GiB Peak RSS (~87 MB/M)
-            if current_enabled:
-                memory_low = _ceil_mb(85)
-                memory_high = _ceil_mb(130)
-            else:
-                memory_low = _ceil_mb(55)
-                memory_high = _ceil_mb(85)
-            thresholds = (2_000_000, 8_000_000, 20_000_000)
-        elif mg_enabled:
-            memory_low = _ceil_mb(160 if current_enabled else 130)
-            memory_high = _ceil_mb(265 if current_enabled else 220)
-            thresholds = (800_000, 3_000_000, 8_000_000)
+    if compact_enabled and mg_enabled:
+        # Calibrated against real-world v0.5.5 measurements:
+        # - Thermal-only 93.7M nodes -> 5.0 GiB Peak RSS (~54 MB/M)
+        # - Coupled Current Heating 21.1M nodes -> 1.79 GiB Peak RSS (~87 MB/M)
+        if current_enabled:
+            memory_low = _ceil_mb(85)
+            memory_high = _ceil_mb(130)
         else:
-            memory_low = _ceil_mb(140 if current_enabled else 110)
-            memory_high = _ceil_mb(235 if current_enabled else 190)
-            thresholds = (500_000, 2_000_000, 7_000_000)
+            memory_low = _ceil_mb(55)
+            memory_high = _ceil_mb(85)
+        thresholds = (2_000_000, 8_000_000, 20_000_000)
+    elif mg_enabled:
+        memory_low = _ceil_mb(160 if current_enabled else 130)
+        memory_high = _ceil_mb(265 if current_enabled else 220)
+        thresholds = (800_000, 3_000_000, 8_000_000)
     else:
-        memory_low = _ceil_mb(380 if current_enabled else 350)
-        memory_high = _ceil_mb(1250 if current_enabled else 1200)
-        thresholds = (150_000, 500_000, 1_000_000)
+        memory_low = _ceil_mb(140 if current_enabled else 110)
+        memory_high = _ceil_mb(235 if current_enabled else 190)
+        thresholds = (500_000, 2_000_000, 7_000_000)
 
     if nodes < thresholds[0]:
         runtime = "Fast"

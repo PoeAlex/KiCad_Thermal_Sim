@@ -1287,21 +1287,38 @@ class TestSimulationDetailSettings:
         for text in gui_mod.TOOLTIP_TEXTS.values():
             assert legacy_key not in text.lower()
 
-        # Capabilities label reflects HAS_NATIVE_MG / HAS_NATIVE_CORE
+        # Capabilities label reflects HAS_NATIVE_MG / HAS_NATIVE_CORE (zero SciPy)
         monkeypatch.setattr(gui_mod, "HAS_NATIVE_MG", True)
         monkeypatch.setattr(gui_mod, "HAS_NATIVE_CORE", True)
         dlg_mg = gui_mod.SettingsDialog(None, 1, 0.5, ["F.Cu", "B.Cu"])
-        assert dlg_mg.lbl_capabilities.GetLabel() == "Engine: Native C++/OpenMP + SciPy"
+        assert dlg_mg.lbl_capabilities.GetLabel() == "Engine: Native C++/OpenMP (Matrix-Free)"
 
         monkeypatch.setattr(gui_mod, "HAS_NATIVE_MG", False)
         monkeypatch.setattr(gui_mod, "HAS_NATIVE_CORE", True)
         dlg_core = gui_mod.SettingsDialog(None, 1, 0.5, ["F.Cu", "B.Cu"])
-        assert dlg_core.lbl_capabilities.GetLabel() == "Engine: Native C++ + SciPy"
+        assert dlg_core.lbl_capabilities.GetLabel() == "Engine: Native C++ (Matrix-Free)"
 
         monkeypatch.setattr(gui_mod, "HAS_NATIVE_MG", False)
         monkeypatch.setattr(gui_mod, "HAS_NATIVE_CORE", False)
         dlg_py = gui_mod.SettingsDialog(None, 1, 0.5, ["F.Cu", "B.Cu"])
-        assert dlg_py.lbl_capabilities.GetLabel() == "Engine: NumPy + SciPy"
+        assert dlg_py.lbl_capabilities.GetLabel() == "Engine: NumPy (Matrix-Free)"
+
+        # Legacy compute_engine normalizes to 'auto'; fast_native selects choice 1
+        dlg_legacy_eng = gui_mod.SettingsDialog(
+            None, 1, 0.5, ["F.Cu", "B.Cu"],
+            defaults={'compute_engine': 'legacy'},
+        )
+        assert dlg_legacy_eng.compute_engine_choice.GetSelection() == 0
+        assert dlg_legacy_eng.get_values()['compute_engine'] == 'auto'
+        assert not dlg_legacy_eng.solver_pane.IsExpanded()
+
+        dlg_fast = gui_mod.SettingsDialog(
+            None, 1, 0.5, ["F.Cu", "B.Cu"],
+            defaults={'compute_engine': 'fast_native'},
+        )
+        assert dlg_fast.compute_engine_choice.GetSelection() == 1
+        assert dlg_fast.get_values()['compute_engine'] == 'fast_native'
+        assert dlg_fast.solver_pane.IsExpanded()
 
     def test_area_settings_use_current_aware_mode_and_margin(self):
         """The geometry checkbox should serialize the new area settings."""

@@ -324,6 +324,7 @@ except ImportError:  # pragma: no cover
     save_current_density_map = None
 from .thermal_report import write_html_report
 from .headless_api import (
+    compute_self_rth_by_pad_matrix_free,
     compute_self_rth_by_pad_sparse,
     resolve_pad_rth_heatsink_temp_c,
     serialize_electrical_net_summary,
@@ -369,6 +370,7 @@ from .simulation_core import (
     estimate_solver_cost,
     estimate_solver_grid,
     format_memory_error_message,
+    normalize_compute_engine,
     pad_target_layer_index as _pad_target_layer_index,
     resolve_convection_settings,
     resolve_grid_limits as _resolve_grid_limits,
@@ -2232,16 +2234,9 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 layer_count,
             )
             t_fr4_eff_mm = (t_fr4_eff * 1e3).tolist()
-            engine_setting = str(
-                settings.get("compute_engine", "auto") or "auto"
-            ).strip().lower()
-            if engine_setting not in {"auto", "fast_native", "legacy"}:
-                engine_setting = "auto"
-            use_fast_engine = (
-                engine_setting == "fast_native"
-                or (engine_setting == "auto" and grid.nodes >= _auto_fast_engine_threshold())
-            )
-            resolved_engine = "fast_native" if use_fast_engine else "legacy"
+            _ = normalize_compute_engine(settings.get("compute_engine"))
+            use_fast_engine = True
+            resolved_engine = "fast_native"
 
             use_compact_uniform = (
                 use_fast_engine
@@ -2630,9 +2625,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 else:
                     if not operator_cache_hit:
                         H_map_float = H_map.astype(np.float64, copy=False)
-                        builder = build_structured_operator if use_fast_engine else build_stiffness_matrix
                         K_matrix, b, hA, _ = reporter.run_in_background(
-                            lambda: builder(
+                            lambda: build_structured_operator(
                                 layer_count, rows, cols, copper_mask, t_cu, t_fr4_eff,
                                 k_cu, k_fr4, dx, dy, V_map, gap_m, H_map_float, settings, amb
                             ),
@@ -2740,43 +2734,28 @@ class ThermalPlugin(pcbnew.ActionPlugin):
 
             def solver_worker():
                 try:
-                    if use_fast_engine:
-                        solver_power = Q_sparse if Q_sparse is not None else Q
-                        mf_kwargs = {}
-                        if solver_heatsink_model is not None:
-                            mf_kwargs["heatsink_model"] = solver_heatsink_model
-                        if (
-                            steady_state
-                            and Q_func is None
-                            and solver_power is Q
-                            and Q is not None
-                            and not has_pwl_sources
-                            and N > 1_000_000
-                            and _supports_kwarg(run_simulation_matrix_free, "consume_q")
-                        ):
-                            mf_kwargs["consume_q"] = True
-                        worker_result["result"] = run_simulation_matrix_free(
-                            config, K_matrix, C, solver_power,
-                            b, hA,
-                            progress_callback, snapshot_callback,
-                            Q_func=Q_func,
-                            cancel_check=lambda: cancel_token.cancelled,
-                            **mf_kwargs,
-                        )
-                    else:
-                        legacy_kwargs = {}
-                        if heatsink_model is not None:
-                            legacy_kwargs["heatsink_model"] = heatsink_model
-                        worker_result["result"] = run_simulation(
-                            config, K_matrix, C, Q, b, hA,
-                            layer_count, rows, cols,
-                            progress_callback, snapshot_callback,
-                            Q_func=Q_func,
-                            cancel_check=lambda: cancel_token.cancelled,
-                            factorization_cache=self.factorization_cache,
-                            factorization_cache_key=factorization_cache_key,
-                            **legacy_kwargs,
-                        )
+                    solver_power = Q_sparse if Q_sparse is not None else Q
+                    mf_kwargs = {}
+                    if solver_heatsink_model is not None:
+                        mf_kwargs["heatsink_model"] = solver_heatsink_model
+                    if (
+                        steady_state
+                        and Q_func is None
+                        and solver_power is Q
+                        and Q is not None
+                        and not has_pwl_sources
+                        and N > 1_000_000
+                        and _supports_kwarg(run_simulation_matrix_free, "consume_q")
+                    ):
+                        mf_kwargs["consume_q"] = True
+                    worker_result["result"] = run_simulation_matrix_free(
+                        config, K_matrix, C, solver_power,
+                        b, hA,
+                        progress_callback, snapshot_callback,
+                        Q_func=Q_func,
+                        cancel_check=lambda: cancel_token.cancelled,
+                        **mf_kwargs,
+                    )
                 except MemoryError as mem_exc:
                     worker_result["memory_error"] = format_memory_error_message(
                         N,
@@ -2789,109 +2768,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     )
                     worker_result["traceback"] = traceback.format_exc()
                 except Exception:
-                    fast_traceback = traceback.format_exc()
-                    if use_fast_engine and N <= 1_000_000 and not cancel_token.cancelled:
-                        try:
-                            print(
-                                "[ThermalSim][WARN] Fast CPU solver failed; "
-                                "retrying the safe legacy backend."
-                            )
-                            H_map_float = H_map.astype(np.float64, copy=False)
-                            fallback_C = (
-                                C
-                                if C is not None
-                                else _build_dense_capacity(
-                                    layer_count,
-                                    rows,
-                                    cols,
-                                    copper_mask,
-                                    t_cu,
-                                    t_fr4_eff,
-                                    pixel_area,
-                                    rho_cu,
-                                    cp_cu,
-                                    rho_fr4,
-                                    cp_fr4,
-                                    pad_cap_areal,
-                                    H_map,
-                                )
-                            )
-                            if Q is not None:
-                                fallback_Q = Q
-                                fallback_Q_func = Q_func
-                            elif Q_sparse is not None:
-                                fallback_Q = Q_sparse.to_dense()
-                                fallback_Q_func = None
-                            else:
-                                fallback_Q, fallback_Q_func = _build_power_vector(
-                                    pad_sources, pad_contributions, N
-                                )
-                            fallback_matrix, fallback_b, fallback_h_area, _ = (
-                                build_stiffness_matrix(
-                                    layer_count, rows, cols, copper_mask,
-                                    t_cu, t_fr4_eff, k_cu, k_fr4,
-                                    dx, dy, V_map, gap_m, H_map_float, settings, amb,
-                                )
-                            )
-                            fallback_config = SolverConfig(
-                                sim_time=sim_time,
-                                amb=amb,
-                                dt_base=dt,
-                                steps_target=steps_target,
-                                use_multi_phase=True,
-                                time_stepping=settings.get("time_stepping", "auto"),
-                                snapshots_enabled=(
-                                    bool(settings.get("snapshots", False))
-                                    and not steady_state
-                                ),
-                                snap_times=snap_times,
-                                **steady_state_kwargs,
-                            )
-                            fallback_heatsink = (
-                                heatsink_model
-                                if (
-                                    heatsink_model is not None
-                                    and not getattr(heatsink_model, "bottom_layer_only", False)
-                                )
-                                else build_heatsink_model(
-                                    layer_count, rows, cols, dx, dy, H_map_float, settings, amb
-                                )
-                            )
-                            fallback_kwargs = {}
-                            if fallback_heatsink is not None:
-                                fallback_kwargs["heatsink_model"] = fallback_heatsink
-                            worker_result["result"] = run_simulation(
-                                fallback_config,
-                                fallback_matrix,
-                                fallback_C,
-                                fallback_Q,
-                                fallback_b,
-                                fallback_h_area,
-                                layer_count,
-                                rows,
-                                cols,
-                                progress_callback,
-                                snapshot_callback,
-                                Q_func=fallback_Q_func,
-                                cancel_check=lambda: cancel_token.cancelled,
-                                **fallback_kwargs,
-                            )
-                            worker_result["result"].k_norm_info.update({
-                                "compute_engine": "legacy_fallback",
-                                "fast_engine_error": fast_traceback,
-                            })
-                            grid_info.update({
-                                "mesh_mode": "uniform",
-                                "equivalent_uniform_nodes": int(N),
-                            })
-                        except Exception:
-                            worker_result["traceback"] = (
-                                fast_traceback
-                                + "\nLegacy fallback also failed:\n"
-                                + traceback.format_exc()
-                            )
-                    else:
-                        worker_result["traceback"] = fast_traceback
+                    worker_result["traceback"] = traceback.format_exc()
 
             def _solver_progress_message(state):
                 msg = state.get("message")
@@ -3071,12 +2948,23 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     if electrical_summary is not None
                     else 0.0
                 )
-                if steady_state and not use_fast_engine and not getattr(result, "aborted", False):
-                    self_rth_by_pad = compute_self_rth_by_pad_sparse(
+                if (
+                    steady_state
+                    and not getattr(result, "aborted", False)
+                    and (
+                        bool(settings.get("compute_self_rth", False))
+                        or N < _auto_fast_engine_threshold()
+                    )
+                ):
+                    self_rth_by_pad = compute_self_rth_by_pad_matrix_free(
+                        config,
                         K_matrix,
+                        C,
+                        hA,
+                        N,
                         pad_sources,
                         pad_contributions,
-                        heatsink_model=heatsink_model,
+                        heatsink_model=solver_heatsink_model,
                         joule_loss_w=joule_loss_w,
                     )
             finally:

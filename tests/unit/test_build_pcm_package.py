@@ -163,6 +163,7 @@ class TestBuildPcmPackage:
         with zipfile.ZipFile(zips[0], 'r') as zf:
             raw_meta = zf.read("metadata.json").decode("utf-8")
             assert "pardiso" not in raw_meta.lower()
+            assert "scipy" not in raw_meta.lower()
             meta = json.loads(raw_meta)
             assert meta["versions"][0]["version"] == "0.5.6"
             assert meta["versions"][0]["kicad_version"] == "9.0"

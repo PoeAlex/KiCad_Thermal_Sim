@@ -15,9 +15,40 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import warnings
 
 import numpy as np
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
-from scipy.sparse.csgraph import connected_components
+
+try:
+    from .native_core import (
+        HAS_NATIVE_PCG,
+        pcg_update_xr_norm2_native,
+        pcg_update_p_native,
+        f64_to_f32_native,
+        f32_to_f64_dot_native,
+        dot_f64_native,
+    )
+except ImportError:
+    HAS_NATIVE_PCG = False
+    pcg_update_xr_norm2_native = None
+    pcg_update_p_native = None
+    f64_to_f32_native = None
+    f32_to_f64_dot_native = None
+    dot_f64_native = None
+
+try:
+    from .native_core import (
+        HAS_NATIVE_CSR,
+        csr_connected_components_native,
+        csr_spmv_f64_native,
+        csr_spmv_f32_native,
+        csr_jacobi_smooth_f32_native,
+        csr_galerkin_coarsen_f32_native,
+    )
+except ImportError:
+    HAS_NATIVE_CSR = False
+    csr_connected_components_native = None
+    csr_spmv_f64_native = None
+    csr_spmv_f32_native = None
+    csr_jacobi_smooth_f32_native = None
+    csr_galerkin_coarsen_f32_native = None
 
 import pcbnew
 
@@ -41,15 +72,410 @@ from .geometry_mapper import (
 )
 from .stackup_parser import parse_stackup_from_board_file
 
-_ELECTRICAL_ITERATIVE_NODE_THRESHOLD = 25_000
-_ELECTRICAL_DIRECT_MAX_NODES = 100_000
+_ELECTRICAL_ITERATIVE_NODE_THRESHOLD = 1_501
+_ELECTRICAL_DIRECT_MAX_NODES = 1_500
 _ELECTRICAL_ITERATIVE_RTOL = 1e-6
 _ELECTRICAL_ITERATIVE_RELAXED_RTOL = 1e-4
 _ELECTRICAL_ITERATIVE_MAXITER = 4000
 _ELECTRICAL_MG_MAXITER = 500
 _ELECTRICAL_MG_MAX_LEVELS = 12
-_ELECTRICAL_MG_COARSEST_MAX_NODES = 2000
-_ELECTRICAL_MG_SPLU_MAX_NODES = 12_000
+_ELECTRICAL_MG_COARSEST_MAX_NODES = 1_500
+_ELECTRICAL_MG_DENSE_MAX_NODES = 1_500
+
+
+@dataclass
+class CSRMatrix:
+    """Lightweight Compressed Sparse Row (CSR) matrix (zero-SciPy)."""
+
+    shape: Tuple[int, int]
+    indptr: np.ndarray
+    indices: np.ndarray
+    data: np.ndarray
+    format: str = "csr"
+
+    @property
+    def dtype(self) -> np.dtype:
+        """Return the scalar dtype of ``data``."""
+        return self.data.dtype
+
+    @property
+    def nnz(self) -> int:
+        """Return the number of stored non-zero entries."""
+        return int(self.data.size)
+
+    def tocsr(self) -> "CSRMatrix":
+        """Return self for compatibility with CSR matrix callers."""
+        return self
+
+    def diagonal(self) -> np.ndarray:
+        """Return the main diagonal as a 1D ndarray."""
+        return _csr_diagonal(self)
+
+    def dot(self, x: np.ndarray) -> np.ndarray:
+        """Compute matrix-vector product ``A @ x``."""
+        return _csr_spmv(self, x)
+
+    def to_dense(self) -> np.ndarray:
+        """Convert this CSR matrix into a dense 2D ndarray."""
+        n_rows, n_cols = int(self.shape[0]), int(self.shape[1])
+        dense = np.zeros((n_rows, n_cols), dtype=self.data.dtype)
+        if n_rows == 0 or self.data.size == 0:
+            return dense
+        row_lens = self.indptr[1:n_rows + 1] - self.indptr[:n_rows]
+        rows = np.repeat(np.arange(n_rows, dtype=np.int32), row_lens)
+        nnz_used = int(self.indptr[n_rows])
+        np.add.at(dense, (rows, self.indices[:nnz_used]), self.data[:nnz_used])
+        return dense
+
+    def __matmul__(self, other: np.ndarray) -> np.ndarray:
+        """Compute matrix-vector product ``A @ other``."""
+        return self.dot(other)
+
+
+def _dot_f64(a: np.ndarray, b: np.ndarray) -> float:
+    """Return float64 dot product using native OpenMP v4 kernel when available."""
+    a_c = np.ascontiguousarray(a, dtype=np.float64).reshape(-1)
+    b_c = np.ascontiguousarray(b, dtype=np.float64).reshape(-1)
+    if HAS_NATIVE_PCG and dot_f64_native is not None:
+        val = dot_f64_native(a_c, b_c)
+        if val is not None:
+            return float(val)
+    return float(np.dot(a_c, b_c))
+
+
+def _coo_to_csr(
+    rows: np.ndarray,
+    cols: np.ndarray,
+    data: np.ndarray,
+    shape: Tuple[int, int],
+    dtype: Any = np.float64,
+) -> CSRMatrix:
+    """Build a canonical CSRMatrix from COO arrays, summing duplicates and sorting columns."""
+    n_rows, n_cols = int(shape[0]), int(shape[1])
+    rows_arr = np.asarray(rows, dtype=np.int64).reshape(-1)
+    cols_arr = np.asarray(cols, dtype=np.int64).reshape(-1)
+    data_arr = np.asarray(data, dtype=dtype).reshape(-1)
+    if rows_arr.size == 0 or n_rows == 0 or n_cols == 0:
+        return CSRMatrix(
+            shape=(n_rows, n_cols),
+            indptr=np.zeros(n_rows + 1, dtype=np.int32),
+            indices=np.empty(0, dtype=np.int32),
+            data=np.empty(0, dtype=dtype),
+        )
+
+    use_packed = n_rows * n_cols < (1 << 62)
+    if use_packed:
+        keys = rows_arr * np.int64(n_cols) + cols_arr
+        order = np.argsort(keys, kind="quicksort")
+        sorted_keys = keys[order]
+        sorted_data = data_arr[order]
+        del keys, order
+
+        is_new = np.empty(sorted_keys.size, dtype=bool)
+        is_new[0] = True
+        if sorted_keys.size > 1:
+            np.not_equal(sorted_keys[1:], sorted_keys[:-1], out=is_new[1:])
+        if np.all(is_new):
+            uniq_keys = sorted_keys
+            uniq_data = sorted_data
+        else:
+            group_starts = np.flatnonzero(is_new)
+            uniq_keys = sorted_keys[group_starts]
+            uniq_data = np.add.reduceat(sorted_data, group_starts)
+        uniq_rows = (uniq_keys // np.int64(n_cols)).astype(np.int32)
+        uniq_cols = (uniq_keys % np.int64(n_cols)).astype(np.int32)
+    else:
+        order = np.lexsort((cols_arr, rows_arr))
+        s_rows = rows_arr[order]
+        s_cols = cols_arr[order]
+        s_data = data_arr[order]
+        is_new = np.empty(s_rows.size, dtype=bool)
+        is_new[0] = True
+        if s_rows.size > 1:
+            is_new[1:] = (s_rows[1:] != s_rows[:-1]) | (s_cols[1:] != s_cols[:-1])
+        if np.all(is_new):
+            uniq_rows = s_rows.astype(np.int32)
+            uniq_cols = s_cols.astype(np.int32)
+            uniq_data = s_data
+        else:
+            group_starts = np.flatnonzero(is_new)
+            uniq_rows = s_rows[group_starts].astype(np.int32)
+            uniq_cols = s_cols[group_starts].astype(np.int32)
+            uniq_data = np.add.reduceat(s_data, group_starts)
+
+    row_counts = np.bincount(uniq_rows, minlength=n_rows)
+    indptr = np.empty(n_rows + 1, dtype=np.int32)
+    indptr[0] = 0
+    np.cumsum(row_counts, out=indptr[1:])
+    return CSRMatrix(
+        shape=(n_rows, n_cols),
+        indptr=indptr,
+        indices=np.ascontiguousarray(uniq_cols, dtype=np.int32),
+        data=np.ascontiguousarray(uniq_data, dtype=dtype),
+    )
+
+
+def _csr_diagonal(mat: CSRMatrix) -> np.ndarray:
+    """Return the main diagonal of a CSRMatrix."""
+    n = min(int(mat.shape[0]), int(mat.shape[1]))
+    diag = np.zeros(n, dtype=mat.data.dtype)
+    if n == 0 or mat.data.size == 0:
+        return diag
+    row_lens = mat.indptr[1:n + 1] - mat.indptr[:n]
+    rows = np.repeat(np.arange(n, dtype=np.int32), row_lens)
+    nnz_used = int(mat.indptr[n])
+    is_diag = mat.indices[:nnz_used] == rows
+    if np.any(is_diag):
+        np.add.at(diag, rows[is_diag], mat.data[:nnz_used][is_diag])
+    return diag
+
+
+def _csr_spmv(
+    mat: CSRMatrix,
+    x: np.ndarray,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Compute ``y = mat @ x`` using native v6 OpenMP CSR SpMV or pure-NumPy fallback."""
+    n_rows = int(mat.shape[0])
+    dtype = mat.data.dtype
+    x_arr = np.ascontiguousarray(x, dtype=dtype).reshape(-1)
+    if n_rows == 0 or mat.data.size == 0:
+        if out is not None:
+            out.fill(0.0)
+            return out
+        return np.zeros(n_rows, dtype=dtype)
+
+    if out is None:
+        y = np.empty(n_rows, dtype=dtype)
+    else:
+        y = out
+
+    if HAS_NATIVE_CSR and y.dtype == dtype and y.flags.c_contiguous:
+        if dtype == np.float64 and csr_spmv_f64_native is not None:
+            res = csr_spmv_f64_native(
+                n_rows, mat.indptr, mat.indices, mat.data, x_arr, out=y
+            )
+            if res is not None:
+                return res
+        elif dtype == np.float32 and csr_spmv_f32_native is not None:
+            res = csr_spmv_f32_native(
+                n_rows, mat.indptr, mat.indices, mat.data, x_arr, out=y
+            )
+            if res is not None:
+                return res
+
+    prod = mat.data * x_arr[mat.indices]
+    row_starts = mat.indptr[:-1]
+    row_lens = mat.indptr[1:] - row_starts
+    non_empty = row_lens > 0
+    y.fill(0.0)
+    if np.any(non_empty):
+        y[non_empty] = np.add.reduceat(prod, row_starts[non_empty])
+    return y
+
+
+def _csr_jacobi_smooth_f32(
+    mat_f32: CSRMatrix,
+    omega_inv_diag_f32: np.ndarray,
+    rhs_f32: np.ndarray,
+    x_f32: np.ndarray,
+    scratch_f32: np.ndarray,
+    *,
+    steps: int,
+    zero_init: bool,
+) -> None:
+    """Run ``steps`` damped-Jacobi sweeps in float32 using v6 native CSR kernel or NumPy."""
+    if steps <= 0:
+        if zero_init:
+            x_f32.fill(0.0)
+        return
+    if HAS_NATIVE_CSR and csr_jacobi_smooth_f32_native is not None:
+        n_nodes = int(mat_f32.shape[0])
+        res = csr_jacobi_smooth_f32_native(
+            n_nodes,
+            mat_f32.indptr,
+            mat_f32.indices,
+            mat_f32.data,
+            omega_inv_diag_f32,
+            rhs_f32,
+            x_f32,
+            steps=steps,
+            zero_init=zero_init,
+            scratch=scratch_f32,
+        )
+        if res is not None:
+            return
+
+    if zero_init:
+        np.multiply(omega_inv_diag_f32, rhs_f32, out=x_f32)
+        steps_left = steps - 1
+    else:
+        steps_left = steps
+    for _ in range(steps_left):
+        _csr_spmv(mat_f32, x_f32, out=scratch_f32)
+        np.subtract(rhs_f32, scratch_f32, out=scratch_f32)
+        scratch_f32 *= omega_inv_diag_f32
+        x_f32 += scratch_f32
+
+
+def _csr_galerkin_coarsen_f32(
+    mat_f32: CSRMatrix,
+    agg32: np.ndarray,
+    n_coarse: int,
+) -> CSRMatrix:
+    """Compute Galerkin coarse CSR matrix ``R @ A @ P`` in float32."""
+    n_fine = int(mat_f32.shape[0])
+    if n_fine == 0 or n_coarse == 0 or mat_f32.data.size == 0:
+        return CSRMatrix(
+            shape=(n_coarse, n_coarse),
+            indptr=np.zeros(n_coarse + 1, dtype=np.int32),
+            indices=np.empty(0, dtype=np.int32),
+            data=np.empty(0, dtype=np.float32),
+        )
+    if HAS_NATIVE_CSR and csr_galerkin_coarsen_f32_native is not None:
+        res = csr_galerkin_coarsen_f32_native(
+            n_fine,
+            n_coarse,
+            mat_f32.indptr,
+            mat_f32.indices,
+            mat_f32.data,
+            agg32,
+        )
+        if res is not None:
+            c_indptr, c_indices, c_data = res
+            return CSRMatrix(
+                shape=(n_coarse, n_coarse),
+                indptr=c_indptr,
+                indices=c_indices,
+                data=c_data,
+            )
+
+    row_lens = mat_f32.indptr[1:] - mat_f32.indptr[:-1]
+    fine_rows = np.repeat(np.arange(n_fine, dtype=np.int32), row_lens)
+    c_rows = agg32[fine_rows]
+    c_cols = agg32[mat_f32.indices]
+    return _coo_to_csr(
+        c_rows,
+        c_cols,
+        mat_f32.data,
+        shape=(n_coarse, n_coarse),
+        dtype=np.float32,
+    )
+
+
+def _csr_connected_components(
+    n: int,
+    edge_i: np.ndarray,
+    edge_j: np.ndarray,
+) -> Tuple[int, np.ndarray]:
+    """Compute connected components on undirected graph ``(edge_i, edge_j)``."""
+    if n == 0:
+        return 0, np.empty(0, dtype=np.int32)
+    if edge_i.size == 0:
+        return n, np.arange(n, dtype=np.int32)
+
+    u = np.concatenate([edge_i, edge_j]).astype(np.int32, copy=False)
+    v = np.concatenate([edge_j, edge_i]).astype(np.int32, copy=False)
+    deg = np.bincount(u, minlength=n)
+    indptr = np.empty(n + 1, dtype=np.int32)
+    indptr[0] = 0
+    np.cumsum(deg, out=indptr[1:])
+    order = np.argsort(u, kind="quicksort")
+    indices = np.ascontiguousarray(v[order], dtype=np.int32)
+    del u, v, deg, order
+
+    if HAS_NATIVE_CSR and csr_connected_components_native is not None:
+        res = csr_connected_components_native(n, indptr, indices)
+        if res is not None:
+            return res
+
+    indptr_list = indptr.tolist()
+    indices_list = indices.tolist()
+    labels_list = [-1] * n
+    comp_id = 0
+    for start in range(n):
+        if labels_list[start] != -1:
+            continue
+        labels_list[start] = comp_id
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            for idx in range(indptr_list[node], indptr_list[node + 1]):
+                nbr = indices_list[idx]
+                if labels_list[nbr] == -1:
+                    labels_list[nbr] = comp_id
+                    stack.append(nbr)
+        comp_id += 1
+    return comp_id, np.asarray(labels_list, dtype=np.int32)
+
+
+def _csr_principal_submatrix(mat: CSRMatrix, keep_nodes: np.ndarray) -> CSRMatrix:
+    """Extract principal submatrix ``mat[keep_nodes][:, keep_nodes]`` as CSRMatrix."""
+    n = int(mat.shape[0])
+    nodes = np.asarray(keep_nodes, dtype=np.int32).reshape(-1)
+    m = int(nodes.size)
+    if m == 0:
+        return CSRMatrix(
+            shape=(0, 0),
+            indptr=np.zeros(1, dtype=np.int32),
+            indices=np.empty(0, dtype=np.int32),
+            data=np.empty(0, dtype=mat.data.dtype),
+        )
+    new_id = np.full(n, -1, dtype=np.int32)
+    new_id[nodes] = np.arange(m, dtype=np.int32)
+
+    row_starts = mat.indptr[nodes].astype(np.int64, copy=False)
+    row_ends = mat.indptr[nodes + 1].astype(np.int64, copy=False)
+    row_lens = row_ends - row_starts
+    total_row_nnz = int(np.sum(row_lens))
+    if total_row_nnz == 0:
+        return CSRMatrix(
+            shape=(m, m),
+            indptr=np.zeros(m + 1, dtype=np.int32),
+            indices=np.empty(0, dtype=np.int32),
+            data=np.empty(0, dtype=mat.data.dtype),
+        )
+
+    new_rows_all = np.repeat(np.arange(m, dtype=np.int32), row_lens)
+    cum_lens = np.empty(m, dtype=np.int64)
+    cum_lens[0] = 0
+    if m > 1:
+        np.cumsum(row_lens[:-1], out=cum_lens[1:])
+    offsets = np.arange(total_row_nnz, dtype=np.int64) - np.repeat(cum_lens, row_lens)
+    src_idx = np.repeat(row_starts, row_lens) + offsets
+
+    mapped_cols = new_id[mat.indices[src_idx]]
+    keep = mapped_cols >= 0
+
+    kept_rows = new_rows_all[keep]
+    kept_cols = mapped_cols[keep]
+    kept_data = mat.data[src_idx[keep]]
+
+    if m <= 1 or bool(np.all(nodes[1:] > nodes[:-1])):
+        counts = np.bincount(kept_rows, minlength=m)
+        out_indptr = np.empty(m + 1, dtype=np.int32)
+        out_indptr[0] = 0
+        np.cumsum(counts, out=out_indptr[1:])
+        return CSRMatrix(
+            shape=(m, m),
+            indptr=out_indptr,
+            indices=np.ascontiguousarray(kept_cols, dtype=np.int32),
+            data=np.ascontiguousarray(kept_data, dtype=mat.data.dtype),
+        )
+    return _coo_to_csr(
+        kept_rows,
+        kept_cols,
+        kept_data,
+        shape=(m, m),
+        dtype=mat.data.dtype,
+    )
+
+
+def _solve_dense_csr(mat_csr: CSRMatrix, rhs: np.ndarray) -> np.ndarray:
+    """Solve small SPD CSR linear system ``A x = b`` via dense NumPy LAPACK."""
+    a_dense = np.asarray(mat_csr.to_dense(), dtype=np.float64)
+    b_vec = np.asarray(rhs, dtype=np.float64).reshape(-1)
+    return np.asarray(np.linalg.solve(a_dense, b_vec), dtype=np.float64).reshape(-1)
 
 
 @dataclass
@@ -974,17 +1400,10 @@ def _solve_one_net(
         c_g = np.empty(0, dtype=np.float64)
 
     if c_i.size:
-        adj = sp.coo_matrix(
-            (
-                np.ones(c_i.size * 2, dtype=np.int8),
-                (np.concatenate([c_i, c_j]), np.concatenate([c_j, c_i])),
-            ),
-            shape=(super_count, super_count),
-        ).tocsr()
-        comp_count, labels = connected_components(adj, directed=False, return_labels=True)
+        comp_count, labels = _csr_connected_components(super_count, c_i, c_j)
     else:
         comp_count = super_count
-        labels = np.arange(super_count, dtype=np.int64)
+        labels = np.arange(super_count, dtype=np.int32)
 
     rhs_super = np.zeros(super_count, dtype=np.float64)
     terminal_components = set()
@@ -1051,12 +1470,23 @@ def _solve_one_net(
         return ElectricalResult(q_full, [], warnings, errors)
 
     if c_i.size:
-        rows = np.concatenate([c_i, c_j, c_i, c_j])
-        cols = np.concatenate([c_i, c_j, c_j, c_i])
-        data = np.concatenate([c_g, c_g, -c_g, -c_g])
-        lap = sp.coo_matrix((data, (rows, cols)), shape=(super_count, super_count)).tocsr()
+        diag_super = np.zeros(super_count, dtype=np.float64)
+        np.add.at(diag_super, c_i, c_g)
+        np.add.at(diag_super, c_j, c_g)
+        diag_nodes = np.arange(super_count, dtype=np.int64)
+        rows = np.concatenate([diag_nodes, c_i, c_j])
+        cols = np.concatenate([diag_nodes, c_j, c_i])
+        data = np.concatenate([diag_super, -c_g, -c_g])
+        lap = _coo_to_csr(rows, cols, data, shape=(super_count, super_count), dtype=np.float64)
+        del diag_super, diag_nodes, rows, cols, data
     else:
-        lap = sp.csr_matrix((super_count, super_count), dtype=np.float64)
+        lap = _coo_to_csr(
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.float64),
+            shape=(super_count, super_count),
+            dtype=np.float64,
+        )
 
     potentials_super = np.zeros(super_count, dtype=np.float64)
     init_pots: Optional[np.ndarray] = None
@@ -1077,7 +1507,7 @@ def _solve_one_net(
         ref = int(comp_nodes[0])
         solve_nodes = comp_nodes[comp_nodes != ref]
         try:
-            sub_lap = lap[solve_nodes][:, solve_nodes]
+            sub_lap = _csr_principal_submatrix(lap, solve_nodes)
             sub_rhs = rhs_super[solve_nodes]
             x0_sub = (init_pots[solve_nodes] - init_pots[ref]) if init_pots is not None else None
             node_coords_sub = (
@@ -1439,7 +1869,7 @@ def _solve_one_net(
 
 
 def _relative_residual(
-    matrix: sp.csr_matrix,
+    matrix: CSRMatrix,
     solution: np.ndarray,
     rhs: np.ndarray,
     rhs_norm: Optional[float] = None,
@@ -1448,23 +1878,158 @@ def _relative_residual(
     norm_b = float(np.linalg.norm(rhs)) if rhs_norm is None else float(rhs_norm)
     if norm_b <= 0.0:
         return 0.0
-    residual = matrix.dot(solution) - rhs
+    residual = _csr_spmv(matrix, solution) - rhs
     return float(np.linalg.norm(residual) / max(norm_b, 1e-30))
 
 
+class _ElectricalMgPreconditioner:
+    """Mixed-precision float32 Geometric-Aggregation Galerkin MG V-cycle preconditioner."""
+
+    def __init__(
+        self,
+        shape: Tuple[int, int],
+        levels: List[Tuple[CSRMatrix, np.ndarray, np.ndarray, int]],
+        coarsest_a: CSRMatrix,
+        coarsest_chol_inv: Optional[np.ndarray],
+        coarse_cur_a_f64: Optional[CSRMatrix],
+        coarse_inv_diag_f64: Optional[np.ndarray],
+        coarse_omega_inv_diag_f64: Optional[np.ndarray],
+    ) -> None:
+        self.shape = shape
+        self.dtype = np.dtype(np.float64)
+        self._levels = levels
+        self._coarsest_a = coarsest_a
+        self._coarsest_chol_inv = coarsest_chol_inv
+        self._coarse_cur_a_f64 = coarse_cur_a_f64
+        self._coarse_inv_diag_f64 = coarse_inv_diag_f64
+        self._coarse_omega_inv_diag_f64 = coarse_omega_inv_diag_f64
+
+        sizes = [int(lv[0].shape[0]) for lv in levels] + [int(coarsest_a.shape[0])]
+        self._x_bufs = [np.empty(sz, dtype=np.float32) for sz in sizes]
+        self._rhs_bufs = [np.empty(sz, dtype=np.float32) for sz in sizes]
+        self._res_bufs = [np.empty(sz, dtype=np.float32) for sz in sizes]
+        self._scratch_bufs = [np.empty(sz, dtype=np.float32) for sz in sizes]
+
+    def _solve_coarsest(self, b_f32: np.ndarray) -> np.ndarray:
+        if self._coarsest_chol_inv is not None:
+            b_f64 = np.asarray(b_f32, dtype=np.float64)
+            y = self._coarsest_chol_inv @ b_f64
+            return np.asarray(self._coarsest_chol_inv.T @ y, dtype=np.float32)
+        if not np.any(b_f32):
+            return np.zeros_like(b_f32, dtype=np.float32)
+        assert self._coarse_cur_a_f64 is not None
+        assert self._coarse_inv_diag_f64 is not None
+        assert self._coarse_omega_inv_diag_f64 is not None
+        b_f64 = np.asarray(b_f32, dtype=np.float64)
+        n_coarse = int(self._coarse_cur_a_f64.shape[0])
+        coarse_maxiter = min(500, max(64, n_coarse)) if n_coarse <= 25_000 else 64
+        coarse_rtol = 1e-5 if n_coarse <= 25_000 else 1e-3
+        inv_d = self._coarse_inv_diag_f64
+        try:
+            sol_c, _ = _run_cg(
+                self._coarse_cur_a_f64,
+                b_f64,
+                lambda vec: inv_d * vec,
+                rtol=coarse_rtol,
+                maxiter=coarse_maxiter,
+            )
+            if sol_c.shape == b_f64.shape and np.all(np.isfinite(sol_c)):
+                return sol_c.astype(np.float32)
+        except Exception:
+            pass
+        w_inv_d = self._coarse_omega_inv_diag_f64
+        x_c = w_inv_d * b_f64
+        for _ in range(15):
+            x_c += w_inv_d * (b_f64 - _csr_spmv(self._coarse_cur_a_f64, x_c))
+        return x_c.astype(np.float32)
+
+    def _v_cycle(self, lv_idx: int) -> None:
+        if lv_idx >= len(self._levels):
+            self._x_bufs[lv_idx][...] = self._solve_coarsest(self._rhs_bufs[lv_idx])
+            return
+        mat_f32, w_inv_d_f32, agg32, nc = self._levels[lv_idx]
+        b_vec = self._rhs_bufs[lv_idx]
+        x_vec = self._x_bufs[lv_idx]
+        res_vec = self._res_bufs[lv_idx]
+        scr_vec = self._scratch_bufs[lv_idx]
+
+        _csr_jacobi_smooth_f32(
+            mat_f32,
+            w_inv_d_f32,
+            b_vec,
+            x_vec,
+            scr_vec,
+            steps=2,
+            zero_init=True,
+        )
+        _csr_spmv(mat_f32, x_vec, out=res_vec)
+        np.subtract(b_vec, res_vec, out=res_vec)
+        bc = np.bincount(agg32, weights=res_vec, minlength=nc)
+        np.copyto(self._rhs_bufs[lv_idx + 1], bc, casting="unsafe")
+        self._v_cycle(lv_idx + 1)
+        np.take(self._x_bufs[lv_idx + 1], agg32, out=scr_vec)
+        x_vec += scr_vec
+        _csr_jacobi_smooth_f32(
+            mat_f32,
+            w_inv_d_f32,
+            b_vec,
+            x_vec,
+            scr_vec,
+            steps=2,
+            zero_init=False,
+        )
+
+    def solve_into_and_dot(self, rhs_f64: np.ndarray, out_f64: np.ndarray) -> float:
+        """Apply one float32 V-cycle into ``out_f64`` and return ``dot(rhs_f64, out_f64)``."""
+        rhs_arr = np.ascontiguousarray(rhs_f64, dtype=np.float64).reshape(-1)
+        if not (
+            HAS_NATIVE_PCG
+            and f64_to_f32_native is not None
+            and f64_to_f32_native(rhs_arr, self._rhs_bufs[0])
+        ):
+            np.copyto(self._rhs_bufs[0], rhs_arr, casting="unsafe")
+        self._v_cycle(0)
+        x0_f32 = self._x_bufs[0]
+        if HAS_NATIVE_PCG and f32_to_f64_dot_native is not None:
+            dot_val = f32_to_f64_dot_native(x0_f32, rhs_arr, out_f64)
+            if dot_val is not None:
+                return float(dot_val)
+        np.copyto(out_f64, x0_f32)
+        return _dot_f64(rhs_arr, out_f64)
+
+    def matvec(self, vec: np.ndarray) -> np.ndarray:
+        """Apply one V-cycle to ``vec`` and return a fresh float64 array."""
+        rhs_arr = np.ascontiguousarray(vec, dtype=np.float64).reshape(-1)
+        out = np.empty(int(self.shape[0]), dtype=np.float64)
+        if not (
+            HAS_NATIVE_PCG
+            and f64_to_f32_native is not None
+            and f64_to_f32_native(rhs_arr, self._rhs_bufs[0])
+        ):
+            np.copyto(self._rhs_bufs[0], rhs_arr, casting="unsafe")
+        self._v_cycle(0)
+        np.copyto(out, self._x_bufs[0])
+        return out
+
+
 def _build_mg_preconditioner(
-    a_csr: sp.csr_matrix,
+    a_csr: CSRMatrix,
     node_l: np.ndarray,
     node_r: np.ndarray,
     node_c: np.ndarray,
-) -> spla.LinearOperator:
-    """Build a symmetric Geometric-Aggregation Galerkin Multigrid V-cycle preconditioner."""
-    levels: List[Tuple[sp.csr_matrix, np.ndarray, np.ndarray, int]] = []
-    cur_A = a_csr
+) -> _ElectricalMgPreconditioner:
+    """Build a symmetric float32 Geometric-Aggregation Galerkin Multigrid V-cycle preconditioner."""
+    levels: List[Tuple[CSRMatrix, np.ndarray, np.ndarray, int]] = []
+    cur_A = CSRMatrix(
+        shape=a_csr.shape,
+        indptr=np.ascontiguousarray(a_csr.indptr, dtype=np.int32),
+        indices=np.ascontiguousarray(a_csr.indices, dtype=np.int32),
+        data=np.ascontiguousarray(a_csr.data, dtype=np.float32),
+    )
     cur_l = np.asarray(node_l, dtype=np.int64).reshape(-1)
     cur_r = np.asarray(node_r, dtype=np.int64).reshape(-1)
     cur_c = np.asarray(node_c, dtype=np.int64).reshape(-1)
-    omega = 0.67
+    omega = np.float32(0.67)
 
     for lv in range(_ELECTRICAL_MG_MAX_LEVELS):
         n = int(cur_A.shape[0])
@@ -1483,21 +2048,15 @@ def _build_mg_preconditioner(
         if nc >= 0.88 * n:
             break
 
-        diag = np.asarray(cur_A.diagonal(), dtype=np.float64)
+        diag = _csr_diagonal(cur_A)
         omega_inv_diag = np.divide(
             omega,
             diag,
             out=np.zeros_like(diag),
-            where=np.abs(diag) > 1e-30,
+            where=np.abs(diag) > np.float32(1e-30),
         )
         del diag
-        P = sp.csr_matrix(
-            (np.ones(n, dtype=np.float64), (np.arange(n, dtype=np.int32), agg32)),
-            shape=(n, nc),
-        )
-        R = P.T.tocsr()
-        next_A = (R @ cur_A @ P).tocsr()
-        del P, R
+        next_A = _csr_galerkin_coarsen_f32(cur_A, agg32, nc)
 
         levels.append((cur_A, omega_inv_diag, agg32, nc))
         cur_A = next_A
@@ -1507,103 +2066,143 @@ def _build_mg_preconditioner(
         cur_l = tmp // max_r
         del keys, agg, uniq_keys, tmp
 
-    coarsest_lu = None
-    if int(cur_A.shape[0]) <= _ELECTRICAL_MG_SPLU_MAX_NODES:
+    n_coarse = int(cur_A.shape[0])
+    coarsest_chol_inv: Optional[np.ndarray] = None
+    if n_coarse <= _ELECTRICAL_MG_DENSE_MAX_NODES and n_coarse > 0:
         try:
-            coarsest_lu = spla.splu(cur_A.tocsc())
-        except Exception:
-            coarsest_lu = None
+            a_dense = np.asarray(cur_A.to_dense(), dtype=np.float64)
+            chol_l = np.linalg.cholesky(a_dense)
+            coarsest_chol_inv = np.linalg.solve(chol_l, np.eye(n_coarse, dtype=np.float64))
+            del a_dense, chol_l
+        except (np.linalg.LinAlgError, MemoryError, ValueError):
+            coarsest_chol_inv = None
 
-    coarse_inv_diag: Optional[np.ndarray] = None
-    coarse_omega_inv_diag: Optional[np.ndarray] = None
-    coarse_jacobi_op: Optional[spla.LinearOperator] = None
-    if coarsest_lu is None:
-        coarse_diag = np.asarray(cur_A.diagonal(), dtype=np.float64)
-        coarse_inv_diag = np.divide(
+    coarse_cur_a_f64: Optional[CSRMatrix] = None
+    coarse_inv_diag_f64: Optional[np.ndarray] = None
+    coarse_omega_inv_diag_f64: Optional[np.ndarray] = None
+    if coarsest_chol_inv is None:
+        coarse_cur_a_f64 = CSRMatrix(
+            shape=cur_A.shape,
+            indptr=cur_A.indptr,
+            indices=cur_A.indices,
+            data=np.ascontiguousarray(cur_A.data, dtype=np.float64),
+        )
+        coarse_diag = _csr_diagonal(coarse_cur_a_f64)
+        coarse_inv_diag_f64 = np.divide(
             1.0,
             coarse_diag,
             out=np.zeros_like(coarse_diag),
             where=np.abs(coarse_diag) > 1e-30,
         )
-        coarse_omega_inv_diag = omega * coarse_inv_diag
-        coarse_jacobi_op = spla.LinearOperator(
-            cur_A.shape,
-            matvec=lambda vec: coarse_inv_diag * vec,
-            dtype=np.float64,
-        )
+        coarse_omega_inv_diag_f64 = 0.67 * coarse_inv_diag_f64
 
-    def _solve_coarsest(b_vec: np.ndarray) -> np.ndarray:
-        if coarsest_lu is not None:
-            return np.asarray(coarsest_lu.solve(b_vec), dtype=np.float64)
-        if not np.any(b_vec):
-            return np.zeros_like(b_vec, dtype=np.float64)
-        n_coarse = int(cur_A.shape[0])
-        coarse_maxiter = min(500, max(64, n_coarse)) if n_coarse <= 25_000 else 64
-        coarse_rtol = 1e-5 if n_coarse <= 25_000 else 1e-3
-        try:
-            sol_c, _ = _run_cg(
-                cur_A,
-                b_vec,
-                coarse_jacobi_op,
-                rtol=coarse_rtol,
-                maxiter=coarse_maxiter,
-            )
-            if sol_c.shape == b_vec.shape and np.all(np.isfinite(sol_c)):
-                return sol_c
-        except Exception:
-            pass
-        x_c = coarse_omega_inv_diag * b_vec
-        for _ in range(15):
-            x_c += coarse_omega_inv_diag * (b_vec - cur_A.dot(x_c))
-        return x_c
-
-    def _v_cycle(lv_idx: int, b_vec: np.ndarray) -> np.ndarray:
-        if lv_idx >= len(levels):
-            return _solve_coarsest(b_vec)
-        mat, w_inv_d, agg32, nc = levels[lv_idx]
-        x = w_inv_d * b_vec
-        x += w_inv_d * (b_vec - mat.dot(x))
-        res = b_vec - mat.dot(x)
-        bc = np.bincount(agg32, weights=res, minlength=nc)
-        ec = _v_cycle(lv_idx + 1, bc)
-        x += ec[agg32]
-        x += w_inv_d * (b_vec - mat.dot(x))
-        x += w_inv_d * (b_vec - mat.dot(x))
-        return x
-
-    return spla.LinearOperator(
-        a_csr.shape,
-        matvec=lambda vec: _v_cycle(0, np.asarray(vec, dtype=np.float64).reshape(-1)),
-        dtype=np.float64,
+    return _ElectricalMgPreconditioner(
+        shape=a_csr.shape,
+        levels=levels,
+        coarsest_a=cur_A,
+        coarsest_chol_inv=coarsest_chol_inv,
+        coarse_cur_a_f64=coarse_cur_a_f64,
+        coarse_inv_diag_f64=coarse_inv_diag_f64,
+        coarse_omega_inv_diag_f64=coarse_omega_inv_diag_f64,
     )
 
 
 def _run_cg(
-    matrix: sp.csr_matrix,
+    matrix: CSRMatrix,
     rhs: np.ndarray,
-    preconditioner: spla.LinearOperator,
+    preconditioner: Any,
     *,
     rtol: float,
     maxiter: int,
     x0: Optional[np.ndarray] = None,
+    callback: Optional[Callable[[np.ndarray], None]] = None,
 ) -> Tuple[np.ndarray, int]:
-    """Run SciPy CG with ``rtol``/``tol`` compatibility across SciPy versions."""
-    kwargs: Dict[str, Any] = {
-        "M": preconditioner,
-        "atol": 0.0,
-        "maxiter": maxiter,
-    }
+    """Run float64 Preconditioned Conjugate Gradients using v4/v6 native kernels or NumPy."""
+    n = int(matrix.shape[0])
+    b = np.ascontiguousarray(rhs, dtype=np.float64).reshape(-1)
+    if n == 0:
+        return np.empty(0, dtype=np.float64), 0
+
+    b_norm2 = _dot_f64(b, b)
+    if b_norm2 == 0.0:
+        return np.zeros(n, dtype=np.float64), 0
+    tol2 = (float(rtol) ** 2) * b_norm2
+
     if x0 is not None:
-        kwargs["x0"] = x0
-    try:
-        solution, info = spla.cg(matrix, rhs, rtol=rtol, **kwargs)
-    except TypeError:
-        solution, info = spla.cg(matrix, rhs, tol=rtol, **kwargs)
-    return np.asarray(solution, dtype=np.float64).reshape(-1), int(info)
+        x = np.ascontiguousarray(x0, dtype=np.float64).copy().reshape(-1)
+        ap = np.empty(n, dtype=np.float64)
+        _csr_spmv(matrix, x, out=ap)
+        r = np.ascontiguousarray(b - ap, dtype=np.float64)
+    else:
+        x = np.zeros(n, dtype=np.float64)
+        r = b.copy()
+        ap = np.empty(n, dtype=np.float64)
+
+    r_norm2 = _dot_f64(r, r)
+    if r_norm2 <= tol2:
+        return x, 0
+
+    solve_into_and_dot = getattr(preconditioner, "solve_into_and_dot", None)
+    matvec_fn = getattr(preconditioner, "matvec", None)
+    z = np.empty(n, dtype=np.float64)
+
+    def _apply_precond() -> float:
+        if solve_into_and_dot is not None:
+            return float(solve_into_and_dot(r, z))
+        if matvec_fn is not None:
+            np.copyto(z, np.asarray(matvec_fn(r), dtype=np.float64).reshape(-1))
+            return _dot_f64(r, z)
+        if callable(preconditioner):
+            np.copyto(z, np.asarray(preconditioner(r), dtype=np.float64).reshape(-1))
+            return _dot_f64(r, z)
+        np.copyto(z, r)
+        return _dot_f64(r, z)
+
+    rz = _apply_precond()
+    if not np.isfinite(rz) or rz <= 0.0:
+        return x, 1
+
+    p = z.copy()
+    use_native_xr = bool(HAS_NATIVE_PCG and pcg_update_xr_norm2_native is not None)
+    use_native_p = bool(HAS_NATIVE_PCG and pcg_update_p_native is not None)
+
+    for it in range(1, int(maxiter) + 1):
+        _csr_spmv(matrix, p, out=ap)
+        p_ap = _dot_f64(p, ap)
+        if not np.isfinite(p_ap) or p_ap <= 0.0:
+            return x, it
+        alpha = rz / p_ap
+
+        r_norm2_next = (
+            pcg_update_xr_norm2_native(x, r, p, ap, alpha)
+            if use_native_xr
+            else None
+        )
+        if r_norm2_next is None:
+            x += alpha * p
+            r -= alpha * ap
+            r_norm2_next = float(np.dot(r, r))
+        if callback is not None:
+            callback(x)
+        if not np.isfinite(r_norm2_next):
+            return x, it
+        if r_norm2_next <= tol2:
+            return x, 0
+
+        rz_new = _apply_precond()
+        if not np.isfinite(rz_new) or rz_new <= 0.0:
+            return x, it
+        beta = rz_new / rz
+        if not (use_native_p and pcg_update_p_native(p, z, beta)):
+            p *= beta
+            p += z
+        rz = rz_new
+
+    return x, int(maxiter)
 
 
 def _solve_electrical_iterative(
-    sub_lap_csr: sp.csr_matrix,
+    sub_lap_csr: CSRMatrix,
     rhs: np.ndarray,
     *,
     rhs_norm: float,
@@ -1624,7 +2223,7 @@ def _solve_electrical_iterative(
                 best_rel = cand_rel
 
     if node_coords is not None:
-        m_mg: Optional[spla.LinearOperator] = None
+        m_mg: Optional[_ElectricalMgPreconditioner] = None
         try:
             node_l, node_r, node_c = node_coords
             cur_l = np.asarray(node_l, dtype=np.int64).reshape(-1)
@@ -1666,23 +2265,18 @@ def _solve_electrical_iterative(
             m_mg = None
 
     try:
-        diag = np.asarray(sub_lap_csr.diagonal(), dtype=np.float64)
+        diag = _csr_diagonal(sub_lap_csr).astype(np.float64, copy=False)
         inv_diag = np.divide(
             1.0,
             diag,
             out=np.zeros_like(diag),
             where=np.abs(diag) > 1e-30,
         )
-        preconditioner = spla.LinearOperator(
-            sub_lap_csr.shape,
-            matvec=lambda vec: inv_diag * vec,
-            dtype=np.float64,
-        )
         jacobi_x0 = best_x if best_x is not None else x0
         solution, _ = _run_cg(
             sub_lap_csr,
             rhs,
-            preconditioner,
+            lambda vec: inv_diag * vec,
             rtol=1e-7,
             maxiter=_ELECTRICAL_ITERATIVE_MAXITER,
             x0=jacobi_x0,
@@ -1695,7 +2289,7 @@ def _solve_electrical_iterative(
 
 
 def _solve_electrical_system(
-    sub_lap: sp.spmatrix,
+    sub_lap: CSRMatrix,
     sub_rhs: np.ndarray,
     *,
     iterative_threshold: Optional[int] = None,
@@ -1706,15 +2300,16 @@ def _solve_electrical_system(
 
     The grounded copper-network Laplacian is symmetric positive definite.
     Solver selection order:
-    1. For large systems (``N >= iterative_threshold``) with ``node_coords``,
-       Geometric-Aggregation Galerkin Multigrid-preconditioned Conjugate
-       Gradients (``MG-PCG``) plus one warm-started continuation pass,
-       verified by relative residual (``<= 1e-6``) without requiring ``info == 0``.
-    2. Warm-started Jacobi-preconditioned Conjugate Gradients (``spla.cg``)
-       verified against the relative residual tolerance as fallback.
-    3. Direct SciPy SuperLU (``spla.spsolve``) on a CSC matrix ONLY when
-       ``N <= _ELECTRICAL_DIRECT_MAX_NODES`` (with OOM fallback to iterative);
-       huge nets above ``_ELECTRICAL_DIRECT_MAX_NODES`` never invoke ``spsolve``.
+    1. For systems ``N >= iterative_threshold`` with ``node_coords``,
+       float32 Geometric-Aggregation Galerkin Multigrid-preconditioned
+       float64 Conjugate Gradients (``MG-PCG``) plus one warm-started
+       continuation pass, verified by relative residual (``<= 1e-6``).
+    2. Warm-started Jacobi-preconditioned Conjugate Gradients verified
+       against the relative residual tolerance as fallback.
+    3. Direct dense NumPy LAPACK solve (``_solve_dense_csr``) ONLY when
+       ``N <= _ELECTRICAL_DIRECT_MAX_NODES`` (1,500 nodes, with fallback to
+       iterative); nets above ``_ELECTRICAL_DIRECT_MAX_NODES`` never allocate
+       a dense matrix.
     """
     rhs = np.asarray(sub_rhs, dtype=np.float64).reshape(-1)
     n_nodes = int(sub_lap.shape[0])
@@ -1726,7 +2321,7 @@ def _solve_electrical_system(
         return np.zeros(n_nodes, dtype=np.float64)
 
     sub_lap_csr = (
-        sub_lap if getattr(sub_lap, "format", None) == "csr" else sub_lap.tocsr()
+        sub_lap if isinstance(sub_lap, CSRMatrix) else sub_lap.tocsr()
     )
 
     valid_x0: Optional[np.ndarray] = None
@@ -1768,7 +2363,7 @@ def _solve_electrical_system(
         if best_x is not None and best_rel <= _ELECTRICAL_ITERATIVE_RELAXED_RTOL:
             warnings.warn(
                 f"Electrical iterative solver reached relaxed relative residual "
-                f"{best_rel:.2e} for {n_nodes}-node system (direct SuperLU skipped "
+                f"{best_rel:.2e} for {n_nodes}-node system (dense direct solve skipped "
                 f"above {_ELECTRICAL_DIRECT_MAX_NODES:,} nodes to prevent OOM).",
                 RuntimeWarning,
                 stacklevel=2,
@@ -1776,16 +2371,13 @@ def _solve_electrical_system(
             return best_x
         raise RuntimeError(
             f"Electrical iterative solver did not converge for {n_nodes}-node system "
-            f"(best relative residual={best_rel:.3e}); direct SuperLU factorization is "
+            f"(best relative residual={best_rel:.3e}); dense direct solve is "
             f"disabled above {_ELECTRICAL_DIRECT_MAX_NODES:,} nodes to avoid out-of-memory failure."
         )
 
     try:
-        sub_lap_csc = (
-            sub_lap if getattr(sub_lap, "format", None) == "csc" else sub_lap_csr.tocsc()
-        )
-        return np.asarray(spla.spsolve(sub_lap_csc, rhs), dtype=np.float64).reshape(-1)
-    except (MemoryError, RuntimeError) as exc:
+        return _solve_dense_csr(sub_lap_csr, rhs)
+    except (MemoryError, RuntimeError, np.linalg.LinAlgError) as exc:
         if n_nodes < threshold:
             best_x, best_rel = _solve_electrical_iterative(
                 sub_lap_csr,
@@ -1798,7 +2390,7 @@ def _solve_electrical_system(
                 return best_x
         if best_x is not None and best_rel <= _ELECTRICAL_ITERATIVE_RELAXED_RTOL:
             warnings.warn(
-                f"Direct electrical SuperLU solve failed ({exc}); accepting iterative "
+                f"Direct dense electrical solve failed ({exc}); accepting iterative "
                 f"solution with relative residual {best_rel:.2e} for {n_nodes}-node system.",
                 RuntimeWarning,
                 stacklevel=2,

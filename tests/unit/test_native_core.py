@@ -295,16 +295,18 @@ _MG_SHAPES = [
 
 @pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
 def test_compiled_core_reports_v5_and_zline_support(compiled_native_core):
-    assert compiled_native_core.version == 5
+    assert compiled_native_core.version >= 5
     assert compiled_native_core.has_mg is True
     assert compiled_native_core.has_compact is True
     assert compiled_native_core.has_pcg is True
     assert compiled_native_core.has_zline is True
+    assert compiled_native_core.has_csr is True
     assert native_core.HAS_NATIVE_CORE is True
     assert native_core.HAS_NATIVE_MG is True
     assert native_core.HAS_NATIVE_COMPACT is True
     assert native_core.HAS_NATIVE_PCG is True
     assert native_core.HAS_NATIVE_ZLINE is True
+    assert native_core.HAS_NATIVE_CSR is True
 
 
 @pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
@@ -1515,3 +1517,352 @@ def test_v4_library_disables_zline_cleanly(tmp_path, monkeypatch):
     assert native_core.rbgs_zline_f32_native(
         1, 1, 1, empty_f32, empty_f32, empty_f32, f32_one, f32_one, None, steps=1, zero_init=True
     ) is None
+
+
+def _dense_to_csr(mat, dtype):
+    """Build (indptr, indices, data) CSR arrays in pure NumPy without scipy."""
+    rows, _ = mat.shape
+    indptr = np.zeros(rows + 1, dtype=np.int32)
+    idx_parts = []
+    val_parts = []
+    for r in range(rows):
+        nz = np.flatnonzero(mat[r] != 0)
+        idx_parts.append(nz.astype(np.int32))
+        val_parts.append(mat[r, nz].astype(dtype))
+        indptr[r + 1] = indptr[r] + nz.size
+    indices = np.concatenate(idx_parts) if idx_parts else np.empty(0, dtype=np.int32)
+    data = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=dtype)
+    return indptr, indices, data
+
+
+def _csr_to_dense(n_rows, n_cols, indptr, indices, data, dtype=np.float64):
+    """Expand CSR arrays to a dense NumPy matrix without scipy."""
+    out = np.zeros((n_rows, n_cols), dtype=dtype)
+    for r in range(n_rows):
+        s = int(indptr[r])
+        e = int(indptr[r + 1])
+        out[r, indices[s:e]] = data[s:e].astype(dtype)
+    return out
+
+
+def _make_sparse_laplacian_csr(n, seed, dtype, extra_edges=2):
+    """Build a deterministic symmetric SPD-like sparse CSR matrix without scipy."""
+    rng = np.random.default_rng(seed)
+    rows_edges = [[] for _ in range(n)]
+    for i in range(n):
+        if i + 1 < n and (i % 7 != 6):
+            g = float(rng.uniform(0.2, 2.5))
+            rows_edges[i].append((i + 1, -g))
+            rows_edges[i + 1].append((i, -g))
+        for step in range(1, extra_edges + 1):
+            j = i + step * 5 + int(rng.integers(1, 5))
+            if j < n:
+                g = float(rng.uniform(0.1, 1.5))
+                rows_edges[i].append((j, -g))
+                rows_edges[j].append((i, -g))
+
+    indptr = np.zeros(n + 1, dtype=np.int32)
+    idx_list = []
+    val_list = []
+    for i in range(n):
+        merged = {}
+        diag = float(rng.uniform(0.1, 1.0))
+        for j, v in rows_edges[i]:
+            merged[j] = merged.get(j, 0.0) + v
+            diag -= v
+        merged[i] = diag
+        cols = sorted(merged.keys())
+        idx_list.extend(cols)
+        val_list.extend(merged[c] for c in cols)
+        indptr[i + 1] = indptr[i] + len(cols)
+    return (
+        indptr,
+        np.asarray(idx_list, dtype=np.int32),
+        np.asarray(val_list, dtype=dtype),
+    )
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+def test_compiled_core_v6_and_has_csr(compiled_native_core):
+    assert compiled_native_core.version == 6
+    assert compiled_native_core.has_csr is True
+    assert native_core.HAS_NATIVE_CSR is True
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+def test_v5_library_disables_csr_cleanly(tmp_path, monkeypatch):
+    v5_src = tmp_path / "v5_stub.cpp"
+    v5_so = tmp_path / "libv5_stub.so"
+    v5_src.write_text(
+        """
+        extern "C" __attribute__((visibility("default")))
+        int thermalsim_core_version() { return 5; }
+        extern "C" __attribute__((visibility("default")))
+        int thermalsim_apply_structured(
+            int, int, int, const double*, const double*, const double*,
+            const double*, const double*, double*
+        ) { return 0; }
+        """,
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["g++", "-O2", "-shared", "-fPIC", str(v5_src), "-o", str(v5_so)],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    v5_core = native_core.NativeCore(v5_so)
+    assert v5_core.version == 5
+    assert v5_core.has_csr is False
+    monkeypatch.setattr(native_core, "NATIVE_CORE", v5_core)
+
+    indptr = np.array([0, 1], dtype=np.int32)
+    indices = np.array([0], dtype=np.int32)
+    f64_one = np.ones(1, dtype=np.float64)
+    f32_one = np.ones(1, dtype=np.float32)
+    assert native_core.csr_connected_components_native(1, indptr, indices) is None
+    assert native_core.csr_spmv_f64_native(1, indptr, indices, f64_one, f64_one) is None
+    assert native_core.csr_spmv_f32_native(1, indptr, indices, f32_one, f32_one) is None
+    assert native_core.csr_jacobi_smooth_f32_native(
+        1, indptr, indices, f32_one, f32_one, f32_one, None, steps=1, zero_init=True
+    ) is None
+    assert native_core.csr_galerkin_coarsen_f32_native(
+        1, 1, indptr, indices, f32_one, np.zeros(1, dtype=np.int32)
+    ) is None
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+def test_compiled_csr_connected_components(compiled_native_core, monkeypatch):
+    monkeypatch.setattr(native_core, "NATIVE_CORE", compiled_native_core)
+
+    # Empty graph
+    n_comp0, labels0 = native_core.csr_connected_components_native(
+        0, np.zeros(1, dtype=np.int32), np.empty(0, dtype=np.int32)
+    )
+    assert n_comp0 == 0
+    assert labels0.dtype == np.int32 and labels0.size == 0
+
+    # Isolated nodes only (nnz == 0)
+    n_comp_iso, labels_iso = native_core.csr_connected_components_native(
+        5, np.zeros(6, dtype=np.int32), np.empty(0, dtype=np.int32)
+    )
+    assert n_comp_iso == 5
+    assert len(set(labels_iso.tolist())) == 5
+
+    # Multi-component graph with self-loops, duplicate edges, and isolated vertex
+    # Components: {0, 2, 4}, {1}, {3, 5}
+    adj_rows = [
+        [0, 2, 2],
+        [],
+        [0, 4],
+        [5],
+        [2, 4],
+        [3],
+    ]
+    indptr = np.zeros(7, dtype=np.int32)
+    idx = []
+    for i, nbrs in enumerate(adj_rows):
+        idx.extend(nbrs)
+        indptr[i + 1] = len(idx)
+    indices = np.asarray(idx, dtype=np.int32)
+    n_comp, labels = native_core.csr_connected_components_native(6, indptr, indices)
+    assert n_comp == 3
+    assert labels[0] == labels[2] == labels[4]
+    assert labels[3] == labels[5]
+    assert len({int(labels[0]), int(labels[1]), int(labels[3])}) == 3
+
+    # Long chain (10,000 nodes) to ensure iterative BFS avoids recursion limits
+    chain_n = 10_000
+    c_indptr = np.zeros(chain_n + 1, dtype=np.int32)
+    c_idx = []
+    for i in range(chain_n):
+        if i > 0:
+            c_idx.append(i - 1)
+        if i + 1 < chain_n:
+            c_idx.append(i + 1)
+        c_indptr[i + 1] = len(c_idx)
+    c_comp, c_labels = native_core.csr_connected_components_native(
+        chain_n, c_indptr, np.asarray(c_idx, dtype=np.int32)
+    )
+    assert c_comp == 1
+    assert np.all(c_labels == 0)
+
+    # Out-of-bounds index triggers clean failure
+    bad_indptr = np.array([0, 1], dtype=np.int32)
+    bad_indices = np.array([5], dtype=np.int32)
+    assert native_core.csr_connected_components_native(1, bad_indptr, bad_indices) is None
+    with pytest.raises(RuntimeError):
+        compiled_native_core.csr_connected_components(1, bad_indptr, bad_indices)
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+@pytest.mark.parametrize("n_rows,n_cols,seed", [
+    (0, 0, 1),
+    (1, 1, 2),
+    (7, 11, 3),
+    (64, 64, 4),
+    (12_000, 12_000, 5),
+])
+def test_compiled_csr_spmv_f64_and_f32(compiled_native_core, monkeypatch, n_rows, n_cols, seed):
+    monkeypatch.setattr(native_core, "NATIVE_CORE", compiled_native_core)
+    rng = np.random.default_rng(seed)
+
+    if n_rows == n_cols and n_rows >= 64:
+        indptr, indices, data_f64 = _make_sparse_laplacian_csr(n_rows, seed, np.float64)
+        x_f64 = rng.normal(1.0, 2.0, size=n_cols)
+        # Verify against reference per-row dot product
+        expected_f64 = np.empty(n_rows, dtype=np.float64)
+        for r in range(n_rows):
+            s, e = int(indptr[r]), int(indptr[r + 1])
+            expected_f64[r] = np.dot(data_f64[s:e], x_f64[indices[s:e]])
+    else:
+        dense = rng.normal(0.0, 2.0, size=(n_rows, n_cols))
+        dense[rng.random((n_rows, n_cols)) < 0.6] = 0.0
+        indptr, indices, data_f64 = _dense_to_csr(dense, np.float64)
+        x_f64 = rng.normal(1.0, 2.0, size=n_cols)
+        expected_f64 = dense @ x_f64 if n_rows > 0 and n_cols > 0 else np.zeros(n_rows, dtype=np.float64)
+
+    y_f64 = native_core.csr_spmv_f64_native(n_rows, indptr, indices, data_f64, x_f64)
+    assert y_f64 is not None and y_f64.dtype == np.float64
+    np.testing.assert_allclose(y_f64, expected_f64, rtol=1e-13, atol=1e-13)
+
+    data_f32 = data_f64.astype(np.float32)
+    x_f32 = x_f64.astype(np.float32)
+    expected_f32 = np.empty(n_rows, dtype=np.float64)
+    for r in range(n_rows):
+        s, e = int(indptr[r]), int(indptr[r + 1])
+        expected_f32[r] = np.dot(
+            data_f32[s:e].astype(np.float64), x_f32[indices[s:e]].astype(np.float64)
+        )
+    y_f32 = native_core.csr_spmv_f32_native(n_rows, indptr, indices, data_f32, x_f32)
+    assert y_f32 is not None and y_f32.dtype == np.float32
+    np.testing.assert_allclose(y_f32.astype(np.float64), expected_f32, rtol=1e-5, atol=1e-5)
+
+    # Pre-allocated out buffer and alias rejection
+    if n_rows > 0:
+        out_buf = np.empty(n_rows, dtype=np.float64)
+        ret = compiled_native_core.csr_spmv_f64(
+            n_rows, indptr, indices, data_f64, x_f64, out=out_buf
+        )
+        assert ret is out_buf
+        np.testing.assert_allclose(out_buf, expected_f64, rtol=1e-13, atol=1e-13)
+        if n_rows == n_cols:
+            with pytest.raises(ValueError):
+                compiled_native_core.csr_spmv_f64(
+                    n_rows, indptr, indices, data_f64, x_f64, out=x_f64
+                )
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+@pytest.mark.parametrize("n,seed", [(0, 10), (1, 11), (37, 12), (10_000, 13)])
+@pytest.mark.parametrize("zero_init,steps", [
+    (True, 0),
+    (True, 1),
+    (True, 2),
+    (False, 1),
+    (False, 3),
+])
+def test_compiled_csr_jacobi_smooth_f32(compiled_native_core, monkeypatch, n, seed, zero_init, steps):
+    monkeypatch.setattr(native_core, "NATIVE_CORE", compiled_native_core)
+    rng = np.random.default_rng(seed)
+
+    indptr, indices, data = _make_sparse_laplacian_csr(n, seed, np.float32)
+    diag = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        s, e = int(indptr[i]), int(indptr[i + 1])
+        for k in range(s, e):
+            if indices[k] == i:
+                diag[i] = float(data[k])
+                break
+    omega_inv_diag = np.where(np.abs(diag) > 1e-30, 0.67 / diag, 0.0).astype(np.float32)
+    rhs = rng.normal(0.0, 2.0, size=n).astype(np.float32)
+    x0 = rng.normal(0.0, 1.0, size=n).astype(np.float32)
+
+    # Pure-NumPy reference Jacobi iterations
+    x_ref = np.zeros(n, dtype=np.float64) if zero_init else x0.astype(np.float64).copy()
+    w_ref = omega_inv_diag.astype(np.float64)
+    b_ref = rhs.astype(np.float64)
+    for step in range(steps):
+        if zero_init and step == 0:
+            x_ref = w_ref * b_ref
+        else:
+            ax = np.empty(n, dtype=np.float64)
+            for i in range(n):
+                s, e = int(indptr[i]), int(indptr[i + 1])
+                ax[i] = np.dot(data[s:e].astype(np.float64), x_ref[indices[s:e]])
+            x_ref = x_ref + w_ref * (b_ref - ax)
+
+    x_buf = None if zero_init else x0.copy()
+    actual = native_core.csr_jacobi_smooth_f32_native(
+        n, indptr, indices, data, omega_inv_diag, rhs, x_buf, steps=steps, zero_init=zero_init
+    )
+    assert actual is not None and actual.dtype == np.float32
+    np.testing.assert_allclose(actual.astype(np.float64), x_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+@pytest.mark.parametrize("n_fine,n_coarse,seed", [
+    (0, 0, 20),
+    (0, 4, 21),
+    (12, 1, 22),
+    (25, 9, 23),
+    (120, 35, 24),
+    (10_000, 2_500, 25),
+    (40_000, 10_000, 26),
+])
+def test_compiled_csr_galerkin_coarsen_f32_matches_dense_rap(
+    compiled_native_core, monkeypatch, n_fine, n_coarse, seed
+):
+    monkeypatch.setattr(native_core, "NATIVE_CORE", compiled_native_core)
+    rng = np.random.default_rng(seed)
+
+    indptr, indices, data = _make_sparse_laplacian_csr(n_fine, seed, np.float32)
+    if n_fine == 0:
+        agg = np.empty(0, dtype=np.int32)
+    elif n_coarse == 1:
+        agg = np.zeros(n_fine, dtype=np.int32)
+    else:
+        # Grouped aggregates plus intentionally leaving one aggregate possibly empty on n_fine=25
+        agg = (np.arange(n_fine, dtype=np.int32) * max(n_coarse - (1 if n_fine == 25 else 0), 1)) // max(n_fine, 1)
+        if n_fine == 120:
+            agg = rng.integers(0, n_coarse, size=n_fine, dtype=np.int32)
+
+    res = native_core.csr_galerkin_coarsen_f32_native(
+        n_fine, n_coarse, indptr, indices, data, agg
+    )
+    assert res is not None
+    c_indptr, c_indices, c_data = res
+    assert c_indptr.dtype == np.int32 and c_indptr.shape == (n_coarse + 1,)
+    assert c_indices.dtype == np.int32
+    assert c_data.dtype == np.float32
+    assert c_indptr[0] == 0
+    assert c_indices.size == c_data.size == int(c_indptr[-1])
+
+    # Every coarse row must have strictly sorted column indices
+    for r in range(n_coarse):
+        s, e = int(c_indptr[r]), int(c_indptr[r + 1])
+        row_cols = c_indices[s:e]
+        assert np.all(row_cols >= 0) and np.all(row_cols < n_coarse)
+        if row_cols.size > 1:
+            assert np.all(row_cols[:-1] < row_cols[1:])
+
+    if n_fine <= 200:
+        A_dense = _csr_to_dense(n_fine, n_fine, indptr, indices, data, dtype=np.float64)
+        P = np.zeros((n_fine, n_coarse), dtype=np.float64)
+        if n_fine > 0:
+            P[np.arange(n_fine), agg] = 1.0
+        expected_C = P.T @ A_dense @ P
+        actual_C = _csr_to_dense(n_coarse, n_coarse, c_indptr, c_indices, c_data, dtype=np.float64)
+        np.testing.assert_allclose(actual_C, expected_C, rtol=1e-5, atol=1e-5)
+    else:
+        # Large graph: verify Galerkin identity y^T C z == (P y)^T A (P z)
+        y = rng.normal(0.0, 1.0, size=n_coarse)
+        z = rng.normal(0.0, 1.0, size=n_coarse)
+        py = y[agg].astype(np.float32)
+        pz = z[agg].astype(np.float32)
+        apy = compiled_native_core.csr_spmv_f32(n_fine, indptr, indices, data, py)
+        cz = compiled_native_core.csr_spmv_f32(
+            n_coarse, c_indptr, c_indices, c_data, z.astype(np.float32)
+        )
+        lhs = float(np.dot(y.astype(np.float32).astype(np.float64), cz.astype(np.float64)))
+        rhs_val = float(np.dot(pz.astype(np.float64), apy.astype(np.float64)))
+        np.testing.assert_allclose(lhs, rhs_val, rtol=1e-4, atol=1e-4)

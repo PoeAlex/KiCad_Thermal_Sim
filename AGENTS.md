@@ -4,17 +4,17 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-ThermalSim (**v0.5.6**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v5** Compact Low-RAM Multigrid & Fused PCG core (with symmetric Red-Black Z-line Thomas smoother and pure NumPy/SciPy fallback), and BDF2 time integration.
+ThermalSim (**v0.5.6**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v6** Compact Low-RAM Multigrid, Fused PCG & Electrical CSR core (with symmetric Red-Black Z-line Thomas smoother and pure-NumPy fallback, zero runtime SciPy dependency), and BDF2 time integration.
 
 ## Dependencies
 
 Core runtime packages required in KiCad's Python environment:
 ```bash
-pip install numpy scipy matplotlib
+pip install numpy matplotlib
 ```
 
 Optional native acceleration (compiled shared library in `native/bin/`, packaged automatically into PCM releases):
-- **Native C++/OpenMP v5 Core** (`thermalsim_core.dll` / `libthermalsim_core.so` / `libthermalsim_core.dylib`) built from `native/thermalsim_core.cpp`.
+- **Native C++/OpenMP v6 Core** (`thermalsim_core.dll` / `libthermalsim_core.so` / `libthermalsim_core.dylib`) built from `native/thermalsim_core.cpp`.
 
 ## Architecture
 
@@ -26,11 +26,11 @@ KiCad_Thermal_Sim/
 ├── thermal_plugin.py         # KiCad ActionPlugin orchestrator, progress/ETA, and caches
 ├── headless_api.py           # Zero-GUI JSON API (inspect, validate, run, sweep, compare)
 ├── thermalsim_cli.py         # Agent-friendly JSON CLI entrypoint with semantic exit codes
-├── capabilities.py           # Runtime detection of numpy, scipy, matplotlib, wx, native v1-v5 ABI
-├── native_core.py            # ctypes loader and Python wrappers for Native C++/OpenMP v1-v5 kernels
+├── capabilities.py           # Runtime detection of numpy, matplotlib, wx, optional scipy, native v1-v6 ABI
+├── native_core.py            # ctypes loader and Python wrappers for Native C++/OpenMP v1-v6 kernels
 ├── native/
 │   ├── CMakeLists.txt        # Cross-platform CMake build for thermalsim_core (x86-64 AVX2/FMA)
-│   └── thermalsim_core.cpp   # OpenMP v5 compact stencil, Z-line MG smoother, & fused PCG kernels
+│   └── thermalsim_core.cpp   # OpenMP v6 compact stencil, Z-line MG smoother, fused PCG, & CSR kernels
 ├── stackup_parser.py         # S-expression parser for .kicad_pcb stackups
 ├── gui_dialogs.py            # wxPython tabbed SettingsDialog with live preflight & 0D heatsink UI
 ├── geometry_mapper.py        # Exact KiCad 9/10 pad/trace/via/zone/Eco1 rasterization & GeometryState
@@ -52,9 +52,9 @@ KiCad_Thermal_Sim/
 | Module | Purpose |
 |--------|---------|
 | `simulation_core.py` | Zero-`wx` single source of truth for board area/grid estimation, calibrated RAM/runtime cost estimation, stackup thickness derivation, capacity assembly, multi-layer PTH/SMD sparse pad power distribution, and per-pad `R_th` / `Z_th(t)` metrics with housing-cooled `R_th,Top->Bot` / `R_th,TIM` split (`compute_pad_rth_metrics`) |
-| `capabilities.py` | Runtime detection of `numpy`, `scipy`, `matplotlib`, `wx`, and native core ABI levels (`HAS_NATIVE_CORE`, `HAS_NATIVE_MG`, `HAS_NATIVE_COMPACT`, `HAS_NATIVE_PCG`, `HAS_NATIVE_ZLINE`) |
-| `native_core.py` | Cross-platform loader (`ctypes`) and wrappers for the Native C++/OpenMP v5 kernels (`rbgs_zline_compact_f32_native`, `rbgs_zline_f32_native`, `apply_compact_dot_native`, `pcg_update_xr_norm2_native`, `pcg_update_p_native`, `f64_to_f32_native`, `f32_to_f64_dot_native`, `dot_f64_native`) |
-| `native/thermalsim_core.cpp` | C++/OpenMP v5 fused single-pass compact mask+LUT stencil operators (with exact harmonic series Cu/FR4 interface conductance and parallel FR4 on copper cells), symmetric Red-Black Z-line Thomas smoother, `float32` multigrid smooth/restrict/prolong/coarsen kernels, 64-thread OpenMP cap, and fused `float64` PCG vector/dot kernels |
+| `capabilities.py` | Runtime detection of `numpy`, `matplotlib`, `wx`, optional `scipy`, and native core ABI levels (`HAS_NATIVE_CORE`, `HAS_NATIVE_MG`, `HAS_NATIVE_COMPACT`, `HAS_NATIVE_PCG`, `HAS_NATIVE_ZLINE`, `HAS_NATIVE_CSR`) |
+| `native_core.py` | Cross-platform loader (`ctypes`) and wrappers for the Native C++/OpenMP v6 kernels (`rbgs_zline_compact_f32_native`, `rbgs_zline_f32_native`, `apply_compact_dot_native`, `pcg_update_xr_norm2_native`, `pcg_update_p_native`, `f64_to_f32_native`, `f32_to_f64_dot_native`, `dot_f64_native`, `csr_connected_components_native`, `csr_spmv_f64_native`, `csr_spmv_f32_native`, `csr_jacobi_smooth_f32_native`, `csr_galerkin_coarsen_f32_native`) |
+| `native/thermalsim_core.cpp` | C++/OpenMP v6 fused single-pass compact mask+LUT stencil operators (with exact harmonic series Cu/FR4 interface conductance and parallel FR4 on copper cells), symmetric Red-Black Z-line Thomas smoother, `float32` multigrid smooth/restrict/prolong/coarsen kernels, 64-thread OpenMP cap, fused `float64` PCG vector/dot kernels, and OpenMP CSR electrical kernels |
 | `stackup_parser.py` | Parse copper/dielectric layers and thicknesses from `.kicad_pcb` S-expressions |
 | `gui_dialogs.py` | Resizable wxPython `SettingsDialog` (Overview, Heat Sources, Current Heating, Advanced) |
 | `geometry_mapper.py` | Rasterize continuous sub-grid tracks, arcs, rotated/offset SMD/THT pads (`GetLayerSet()`), vias, fast scanline zone polygons, and `User.Eco1` thermal pads into `GeometryState` / `FillContext` |
@@ -120,9 +120,9 @@ Built binaries in `native/bin/` (`libthermalsim_core.so`, `thermalsim_core.dll`,
 `run_tests.py` installs `pcbnew_mock` and `wx_mock` before invoking `pytest`. Run with `uv` or your Python environment:
 
 ```bash
-uv run --with pytest --with pytest-mock --with numpy --with scipy --with matplotlib python run_tests.py -v
-uv run --with pytest --with pytest-mock --with numpy --with scipy --with matplotlib python run_tests.py -v tests/unit/test_thermal_solver.py
-uv run --with pytest --with pytest-mock --with numpy --with scipy --with matplotlib python run_tests.py -m physics
+uv run --with pytest --with pytest-mock --with numpy --with matplotlib python run_tests.py -v
+uv run --with pytest --with pytest-mock --with numpy --with matplotlib python run_tests.py -v tests/unit/test_thermal_solver.py
+uv run --with pytest --with pytest-mock --with numpy --with matplotlib python run_tests.py -m physics
 ```
 
 On Windows:
@@ -183,13 +183,13 @@ THERMALSIM_HEADLESS=1 python3 benchmark_real_board.py /path/to/board.kicad_pcb -
 
 ## Key Numerical Methods
 
-- **Direct Steady-State (`run_steady_state` / `run_steady_state_matrix_free`)**: Solves $K \cdot T = Q + b$ directly in a single solve for constant heat sources (using `scipy.sparse.linalg.splu` for small grids or matrix-free PCG for large grids).
-- **FMG-Preconditioned PCG**: Full-Multigrid (FMG) initial guess (`_fmg_initial_guess`) feeds a `float64` outer PCG solver (`_solve_pcg`) using Native C++/OpenMP v5 fused single-pass stencil and vector/dot kernels (`apply_compact_dot_native`, `pcg_update_xr_norm2_native`, `pcg_update_p_native`, `f64_to_f32_native`, `f32_to_f64_dot_native`) with a 64-thread OpenMP cap and −240 MiB Peak RAM at 93.7M nodes.
-- **Mixed-Precision Multigrid**: Runs symmetric `float32` V-cycle smoothing (symmetric Red-Black Z-line Thomas smoother with damped Jacobi fallback), 2x2 restriction, and prolongation (`_CompactGeometricMultigrid` / `_StructuredGeometricMultigrid` / `_GeometricMultigrid`) inside the `float64` outer PCG loop, with coarse direct solve via `scipy.sparse.linalg.factorized`.
+- **Direct Steady-State (`run_steady_state` / `run_steady_state_matrix_free`)**: Solves $K \cdot T = Q + b$ directly in a single solve for constant heat sources (pure-NumPy dense/CG for small grids or matrix-free PCG for large grids).
+- **FMG-Preconditioned PCG**: Full-Multigrid (FMG) initial guess (`_fmg_initial_guess`) feeds a `float64` outer PCG solver (`_solve_pcg`) using Native C++/OpenMP v6 fused single-pass stencil and vector/dot kernels (`apply_compact_dot_native`, `pcg_update_xr_norm2_native`, `pcg_update_p_native`, `f64_to_f32_native`, `f32_to_f64_dot_native`) with a 64-thread OpenMP cap and −240 MiB Peak RAM at 93.7M nodes.
+- **Mixed-Precision Multigrid**: Runs symmetric `float32` V-cycle smoothing (symmetric Red-Black Z-line Thomas smoother with damped Jacobi fallback), 2x2 restriction, and prolongation (`_CompactGeometricMultigrid` / `_StructuredGeometricMultigrid` / `_GeometricMultigrid`) inside the `float64` outer PCG loop, with pure-NumPy dense Cholesky/solve on the coarsest grid.
 - **Geometric Matrix-Free Transient (`_build_geometric_phase_plan`)**: 5-phase geometrically growing BDF2 time stepping for `time_stepping="auto"` / `"geometric"` in matrix-free transient runs (reusing the cached MG hierarchy per phase and stopping losslessly when steady state is reached). For PWL profiles, solver steps align with PWL breakpoints and use exact step-averaged power quadrature with integrated energy balance diagnostics. Legacy direct solver supports `auto`, `multi_phase`, `two_phase`, and `uniform` BDF2.
 - **Exact In-Plane Sheet Conductance & Energy Balance**: Copper/FR4 interface conductances use exact series harmonic mean of effective cell sheet conductances (including parallel FR4 on copper cells), and fixed-temperature thermal-pad energy balance evaluates heat flow against `pad_sink_temp_c`.
 - **Dynamic 0D Heatsink via Sherman-Morrison (`_HeatsinkPhaseState`)**: Couples the lumped 0D heatsink node ($R_{\text{th}}$, $C_{\text{hs}}$) to the PCB `User.Eco1` thermal pad via an exact rank-1 Sherman-Morrison update $(A + \alpha u v^T)^{-1}$ using one precomputed solve per phase/steady solve.
-- **Fast Electrical DC Solver (`electrical_solver.py`)**: Uses 12-level `int64` Geometric-Aggregation Galerkin Multigrid PCG (`MG-PCG`, with iterative coarse fallback, continuation MG-PCG, warm-started Jacobi-CG, and a 100k-node SuperLU OOM guard) on large nets (`>= 25,000` nodes), per-net tight 2D bounding-box cropping with full-board coordinate alignment, RAM-aware parallel multi-net solving via `ThreadPoolExecutor`, and `ElectricalGeometryBundle` + `initial_potentials` warm-start reuse across electro-thermal coupling passes.
+- **Fast Electrical DC Solver (`electrical_solver.py`)**: Zero-SciPy solver using 12-level `int64` Geometric-Aggregation `float32` Galerkin Multigrid PCG (`MG-PCG` accelerated by Native C++/OpenMP v6 CSR kernels `csr_connected_components_native`, `csr_spmv_f64_native`, `csr_spmv_f32_native`, `csr_jacobi_smooth_f32_native`, `csr_galerkin_coarsen_f32_native`, plus fused v4 PCG vector/dot kernels and pure-NumPy fallbacks) for nets `> 1,500` nodes, dense `np.linalg.cholesky` / `np.linalg.solve` for small nets (`<= 1,500`) and coarsest MG levels (`<= 1,500`), per-net tight 2D bounding-box cropping with full-board coordinate alignment, RAM-aware parallel multi-net solving via `ThreadPoolExecutor`, and `ElectricalGeometryBundle` + `initial_potentials` warm-start reuse across electro-thermal coupling passes.
 
 ## Output Files
 

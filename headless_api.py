@@ -30,7 +30,6 @@ from .capabilities import (
     HAS_NATIVE_CORE,
     HAS_NATIVE_MG,
     HAS_NUMPY,
-    HAS_SCIPY,
 )
 from .electrical_solver import (
     CurrentTerminal,
@@ -109,6 +108,7 @@ from .simulation_core import (
     estimate_solver_cost,
     estimate_solver_grid,
     format_memory_error_message,
+    normalize_compute_engine,
     normalize_via_fill,
     pad_target_layer_index as _pad_target_layer_index,
     resolve_convection_settings,
@@ -512,7 +512,7 @@ def _get_capabilities_dict() -> Dict[str, Any]:
         except Exception:
             core_version = None
     return {
-        "has_libs": bool(HAS_NUMPY and HAS_SCIPY and HAS_MATPLOTLIB),
+        "has_libs": bool(HAS_NUMPY and HAS_MATPLOTLIB),
         "native_core": bool(HAS_NATIVE_CORE),
         "native_mg": bool(HAS_NATIVE_MG),
         "native_compact": bool(HAS_NATIVE_COMPACT),
@@ -1012,9 +1012,7 @@ def normalize_job_config(
     # Spatial mesh is always uniform since v0.4.7; accept legacy keys silently.
     mesh_mode = "uniform"
 
-    compute_engine = str(raw.get("compute_engine") or "auto").strip().lower()
-    if compute_engine not in {"auto", "fast_native", "legacy"}:
-        compute_engine = "auto"
+    compute_engine = normalize_compute_engine(raw.get("compute_engine"))
 
     time_stepping = str(raw.get("time_stepping") or "auto").strip().lower()
     if time_stepping not in {"auto", "multi_phase", "two_phase", "uniform"}:
@@ -2253,71 +2251,48 @@ def compute_self_rth_by_pad_sparse(
     heatsink_model: Optional[HeatsinkModel] = None,
     joule_loss_w: float = 0.0,
 ) -> Optional[Dict[int, float]]:
-    """Compute exact isolated per-pad self R_th (K/W) using one sparse LU factorization."""
-    import scipy.sparse as sp
-    import scipy.sparse.linalg as spla
-
-    if K_matrix is None or not sp.issparse(K_matrix):
+    """Compatibility alias computing exact isolated per-pad self R_th (K/W) matrix-free."""
+    if K_matrix is None or not hasattr(K_matrix, "shape"):
         return None
     node_count = int(K_matrix.shape[0])
-    if K_matrix.shape != (node_count, node_count) or node_count <= 0:
+    if tuple(K_matrix.shape) != (node_count, node_count) or node_count <= 0:
         return None
-
-    active_indices = _active_constant_pad_indices(pad_sources, pad_contributions)
-    has_joule = float(joule_loss_w or 0.0) > 1e-9
-    if not active_indices or len(active_indices) > 12:
-        return None
-    if len(active_indices) == 1 and not has_joule:
-        return None
-
-    hs_active = heatsink_model is not None and heatsink_model.is_active
-    lu = spla.splu(K_matrix.tocsc())
-    try:
-        u_vec = None
-        delta = 0.0
-        g_vec = None
-        bottom_only = False
-        if hs_active:
-            g_vec = np.asarray(heatsink_model.pad_conductance, dtype=np.float64).reshape(-1)
-            bottom_only = bool(getattr(heatsink_model, "bottom_layer_only", False))
-            if (not bottom_only and g_vec.size != node_count) or g_vec.size > node_count:
-                hs_active = False
-            else:
-                if bottom_only:
-                    g_rhs = np.zeros(node_count, dtype=np.float64)
-                    g_rhs[-g_vec.size :] = g_vec
-                else:
-                    g_rhs = g_vec
-                u_vec = np.asarray(lu.solve(g_rhs), dtype=np.float64).reshape(-1)
-                g_dot_u = float(
-                    np.dot(g_vec, u_vec[-g_vec.size :] if bottom_only else u_vec)
-                )
-                alpha_hs = float(heatsink_model.g_hs_amb) + float(np.sum(g_vec))
-                delta = alpha_hs - g_dot_u
-                if delta <= 1e-18:
-                    return None
-
-        self_rth: Dict[int, float] = {}
-        rhs = np.zeros(node_count, dtype=np.float64)
-        for idx in active_indices:
-            contrib = pad_contributions[idx]
-            weights = np.asarray(contrib.weights, dtype=np.float64)
-            w_sum = float(np.sum(weights))
-            if w_sum <= 0.0:
-                continue
-            w_norm = weights / w_sum
-            rhs.fill(0.0)
-            rhs[contrib.indices] = w_norm
-            delta_t = np.asarray(lu.solve(rhs), dtype=np.float64).reshape(-1)
-            if hs_active and u_vec is not None and g_vec is not None:
-                g_dot_x1 = float(
-                    np.dot(g_vec, delta_t[-g_vec.size :] if bottom_only else delta_t)
-                )
-                delta_t = delta_t + (g_dot_x1 / delta) * u_vec
-            self_rth[idx] = float(np.sum(delta_t[contrib.indices] * w_norm))
-        return self_rth or None
-    finally:
-        del lu
+    unit_config = SolverConfig(
+        sim_time=1.0,
+        amb=0.0,
+        dt_base=1.0,
+        steps_target=1,
+        use_multi_phase=False,
+        time_stepping="steady_state",
+        snapshots_enabled=False,
+        snap_times=[],
+        steady_state=True,
+    )
+    is_compact = (
+        CompactStructuredThermalOperator is not None
+        and isinstance(K_matrix, CompactStructuredThermalOperator)
+    )
+    capacity = None if is_compact else np.zeros(node_count, dtype=np.float64)
+    h_area = (
+        None
+        if is_compact
+        else (
+            np.asarray(K_matrix.boundary_diag, dtype=np.float64).reshape(-1)
+            if hasattr(K_matrix, "boundary_diag")
+            else np.zeros(node_count, dtype=np.float64)
+        )
+    )
+    return compute_self_rth_by_pad_matrix_free(
+        unit_config,
+        K_matrix,
+        capacity,
+        h_area,
+        node_count,
+        pad_sources,
+        pad_contributions,
+        heatsink_model=heatsink_model,
+        joule_loss_w=joule_loss_w,
+    )
 
 
 def compute_self_rth_by_pad_matrix_free(
@@ -2822,12 +2797,9 @@ def run_headless_simulation(
     t_fr4_eff = _effective_fr4_control_volume_thicknesses(gap_m, total_thick_mm * 1e-3, layer_count)
     t_fr4_eff_mm = (t_fr4_eff * 1e3).tolist()
 
-    engine_setting = str(settings.get("compute_engine", "auto") or "auto").strip().lower()
-    use_fast_engine = (
-        engine_setting == "fast_native"
-        or (engine_setting == "auto" and grid.nodes >= _auto_fast_engine_threshold())
-    )
-    resolved_engine = "fast_native" if use_fast_engine else "legacy"
+    _ = normalize_compute_engine(settings.get("compute_engine"))
+    use_fast_engine = True
+    resolved_engine = "fast_native"
 
     use_compact_uniform = (
         use_fast_engine
@@ -3057,8 +3029,7 @@ def run_headless_simulation(
             )
         else:
             H_map_float = H_map.astype(np.float64, copy=False)
-            builder = build_structured_operator if use_fast_engine else build_stiffness_matrix
-            K_matrix, b, hA, _ = builder(
+            K_matrix, b, hA, _ = build_structured_operator(
                 layer_count,
                 rows,
                 cols,
@@ -3128,140 +3099,32 @@ def run_headless_simulation(
         )
 
         def _solve_thermal_once():
-            try:
-                if use_fast_engine:
-                    solver_power = Q_sparse if Q_sparse is not None else Q
-                    mf_kwargs = {}
-                    if solver_heatsink_model is not None:
-                        mf_kwargs["heatsink_model"] = solver_heatsink_model
-                    if (
-                        steady_state
-                        and Q_func is None
-                        and solver_power is Q
-                        and Q is not None
-                        and not has_pwl_sources
-                        and N > 1_000_000
-                        and _supports_kwarg(run_simulation_matrix_free, "consume_q")
-                    ):
-                        mf_kwargs["consume_q"] = True
-                    return run_simulation_matrix_free(
-                        config,
-                        K_matrix,
-                        C,
-                        solver_power,
-                        b,
-                        hA,
-                        None,
-                        snapshot_callback,
-                        Q_func=Q_func,
-                        **mf_kwargs,
-                    )
-                legacy_kwargs = {}
-                if heatsink_model is not None:
-                    legacy_kwargs["heatsink_model"] = heatsink_model
-                return run_simulation(
-                    config,
-                    K_matrix,
-                    C,
-                    Q,
-                    b,
-                    hA,
-                    layer_count,
-                    rows,
-                    cols,
-                    None,
-                    snapshot_callback,
-                    Q_func=Q_func,
-                    **legacy_kwargs,
-                )
-            except Exception:
-                if not (use_fast_engine and N <= 1_000_000):
-                    raise
-                fast_tb = traceback.format_exc()
-                H_map_float = H_map.astype(np.float64, copy=False)
-                fallback_C = (
-                    C
-                    if C is not None
-                    else _build_dense_capacity(
-                        layer_count,
-                        rows,
-                        cols,
-                        copper_mask,
-                        t_cu,
-                        t_fr4_eff,
-                        pixel_area,
-                        rho_cu,
-                        cp_cu,
-                        rho_fr4,
-                        cp_fr4,
-                        pad_cap_areal,
-                        H_map,
-                    )
-                )
-                if Q is not None:
-                    fallback_Q, fallback_Q_func = Q, Q_func
-                elif Q_sparse is not None:
-                    fallback_Q, fallback_Q_func = Q_sparse.to_dense(), None
-                else:
-                    fallback_Q, fallback_Q_func = _build_power_vector(pad_sources, pad_contributions, N)
-                fb_K, fb_b, fb_hA, _ = build_stiffness_matrix(
-                    layer_count,
-                    rows,
-                    cols,
-                    copper_mask,
-                    t_cu,
-                    t_fr4_eff,
-                    k_cu,
-                    k_fr4,
-                    dx,
-                    dy,
-                    V_map,
-                    gap_m,
-                    H_map_float,
-                    settings,
-                    amb,
-                )
-                fb_config = SolverConfig(
-                    sim_time=sim_time,
-                    amb=amb,
-                    dt_base=dt,
-                    steps_target=steps_target,
-                    use_multi_phase=True,
-                    time_stepping=settings.get("time_stepping", "auto"),
-                    snapshots_enabled=False,
-                    snap_times=[],
-                    steady_state=steady_state,
-                )
-                fb_hs = (
-                    heatsink_model
-                    if (heatsink_model is not None and not getattr(heatsink_model, "bottom_layer_only", False))
-                    else build_heatsink_model(layer_count, rows, cols, dx, dy, H_map_float, settings, amb)
-                )
-                fb_kwargs = {"heatsink_model": fb_hs} if fb_hs is not None else {}
-                fb_res = run_simulation(
-                    fb_config,
-                    fb_K,
-                    fallback_C,
-                    fallback_Q,
-                    fb_b,
-                    fb_hA,
-                    layer_count,
-                    rows,
-                    cols,
-                    None,
-                    None,
-                    Q_func=fallback_Q_func,
-                    **fb_kwargs,
-                )
-                fb_res.k_norm_info.update({
-                    "compute_engine": "legacy_fallback",
-                    "fast_engine_error": fast_tb,
-                })
-                grid_info.update({
-                    "mesh_mode": "uniform",
-                    "equivalent_uniform_nodes": int(N),
-                })
-                return fb_res
+            solver_power = Q_sparse if Q_sparse is not None else Q
+            mf_kwargs = {}
+            if solver_heatsink_model is not None:
+                mf_kwargs["heatsink_model"] = solver_heatsink_model
+            if (
+                steady_state
+                and Q_func is None
+                and solver_power is Q
+                and Q is not None
+                and not has_pwl_sources
+                and N > 1_000_000
+                and _supports_kwarg(run_simulation_matrix_free, "consume_q")
+            ):
+                mf_kwargs["consume_q"] = True
+            return run_simulation_matrix_free(
+                config,
+                K_matrix,
+                C,
+                solver_power,
+                b,
+                hA,
+                None,
+                snapshot_callback,
+                Q_func=Q_func,
+                **mf_kwargs,
+            )
 
         result = _solve_thermal_once()
 
@@ -3361,18 +3224,7 @@ def run_headless_simulation(
             else 0.0
         )
         if steady_state and not getattr(result, "aborted", False):
-            if not use_fast_engine:
-                self_rth_by_pad = compute_self_rth_by_pad_sparse(
-                    K_matrix,
-                    pad_sources,
-                    pad_contributions,
-                    heatsink_model=heatsink_model,
-                    joule_loss_w=joule_loss_w,
-                )
-            elif (
-                settings.get("compute_self_rth", False)
-                and result.k_norm_info.get("compute_engine") != "legacy_fallback"
-            ):
+            if settings.get("compute_self_rth", False):
                 self_rth_by_pad = compute_self_rth_by_pad_matrix_free(
                     config,
                     K_matrix,

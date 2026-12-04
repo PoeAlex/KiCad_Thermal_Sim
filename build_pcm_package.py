@@ -81,10 +81,10 @@ def build_metadata(version):
             "- KiCad 9.0 & 10.0 compatibility\n"
             "- Direct Steady-State mode (single-solve final temperature) and "
             "BDF2 transient time integration with early steady-state stop\n"
-            "- Native C++/OpenMP v5 Compact Low-RAM Multigrid (symmetric "
-            "Red-Black Z-line Thomas smoother) & Fused PCG CPU "
+            "- Native C++/OpenMP v6 Compact Low-RAM Multigrid (symmetric "
+            "Red-Black Z-line Thomas smoother) & Fused PCG + Electrical CSR CPU "
             "core (Windows, Linux, macOS) with mixed-precision V-cycles and "
-            "automatic NumPy/SciPy fallback\n"
+            "automatic pure-NumPy fallback\n"
             "- Automatic stackup detection from board file\n"
             "- Multi-layer heat spreading with via coupling\n"
             "- DC current-flow Joule heating in traces, vias, and zones\n"
@@ -96,7 +96,7 @@ def build_metadata(version):
             "hotspot-preserving interactive heatmaps\n"
             "- Headless CLI & JSON API (inspect, validate, run, sweep, compare) "
             "with semantic summary.json for AI agents and CI automation\n\n"
-            "Requires: numpy, scipy, matplotlib (auto-install dialog included)"
+            "Requires: numpy, matplotlib (auto-install dialog included)"
         ),
         "identifier": IDENTIFIER,
         "type": "plugin",

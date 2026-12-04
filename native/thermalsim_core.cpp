@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 #if defined(_OPENMP)
@@ -607,10 +608,76 @@ static inline int prolong_add_2x2_impl(
     return 0;
 }
 
+template <typename T>
+struct ScopedBuffer {
+    T* ptr = nullptr;
+    std::size_t cap = 0;
+
+    ScopedBuffer() = default;
+    ScopedBuffer(const ScopedBuffer&) = delete;
+    ScopedBuffer& operator=(const ScopedBuffer&) = delete;
+
+    ~ScopedBuffer() {
+        delete[] ptr;
+    }
+
+    bool reserve_discard(std::size_t needed) {
+        if (needed <= cap) {
+            return true;
+        }
+        std::size_t new_cap = (cap == 0) ? 256 : cap;
+        while (new_cap < needed) {
+            if (new_cap > (std::size_t(-1) / 2)) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        T* next = new (std::nothrow) T[new_cap];
+        if (next == nullptr) {
+            return false;
+        }
+        delete[] ptr;
+        ptr = next;
+        cap = new_cap;
+        return true;
+    }
+
+    bool ensure_preserve(std::size_t used, std::size_t needed) {
+        if (needed <= cap) {
+            return true;
+        }
+        std::size_t new_cap = (cap == 0) ? 256 : cap;
+        while (new_cap < needed) {
+            if (new_cap > (std::size_t(-1) / 2)) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        T* next = new (std::nothrow) T[new_cap];
+        if (next == nullptr) {
+            return false;
+        }
+        if (ptr != nullptr && used > 0) {
+            std::memcpy(next, ptr, used * sizeof(T));
+        }
+        delete[] ptr;
+        ptr = next;
+        cap = new_cap;
+        return true;
+    }
+};
+
+struct CoarsePair {
+    std::int32_t col;
+    float val;
+};
+
 }  // namespace
 
 THERMALSIM_EXPORT int thermalsim_core_version() {
-    return 5;
+    return 6;
 }
 
 THERMALSIM_EXPORT int thermalsim_apply_structured(
@@ -2731,4 +2798,619 @@ THERMALSIM_EXPORT int thermalsim_rbgs_zline_f32(
     }
 
     return alloc_failed.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+}
+
+THERMALSIM_EXPORT int thermalsim_csr_connected_components(
+    int n,
+    const std::int32_t* indptr,
+    const std::int32_t* indices,
+    std::int32_t* labels
+) {
+    if (n < 0) {
+        return -1;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    if (indptr == nullptr || labels == nullptr) {
+        return -1;
+    }
+    const std::int32_t nnz = indptr[n];
+    if (nnz < 0 || (nnz > 0 && indices == nullptr)) {
+        return -1;
+    }
+
+    ScopedBuffer<std::int32_t> queue_buf;
+    if (!queue_buf.reserve_discard(static_cast<std::size_t>(n))) {
+        return -1;
+    }
+    std::int32_t* queue = queue_buf.ptr;
+
+    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n); ++i) {
+        labels[i] = -1;
+    }
+
+    std::int32_t comp_id = 0;
+    for (std::ptrdiff_t start = 0; start < static_cast<std::ptrdiff_t>(n); ++start) {
+        if (labels[start] != -1) {
+            continue;
+        }
+        labels[start] = comp_id;
+        std::ptrdiff_t head = 0;
+        std::ptrdiff_t tail = 0;
+        queue[tail++] = static_cast<std::int32_t>(start);
+
+        while (head < tail) {
+            const std::int32_t u = queue[head++];
+            const std::int32_t row_begin = indptr[u];
+            const std::int32_t row_end = indptr[u + 1];
+            if (row_begin < 0 || row_end < row_begin || row_end > nnz) {
+                return -1;
+            }
+            for (std::int32_t k = row_begin; k < row_end; ++k) {
+                const std::int32_t v = indices[k];
+                if (v < 0 || v >= n) {
+                    return -1;
+                }
+                if (labels[v] == -1) {
+                    labels[v] = comp_id;
+                    queue[tail++] = v;
+                }
+            }
+        }
+        ++comp_id;
+    }
+
+    return static_cast<int>(comp_id);
+}
+
+THERMALSIM_EXPORT int thermalsim_csr_spmv_f64(
+    int n,
+    const std::int32_t* indptr,
+    const std::int32_t* indices,
+    const double* data,
+    const double* x,
+    double* y
+) {
+    if (n < 0) {
+        return 0;
+    }
+    if (n == 0) {
+        return 1;
+    }
+    if (indptr == nullptr || y == nullptr) {
+        return 0;
+    }
+    const std::int32_t nnz = indptr[n];
+    if (nnz < 0 || (nnz > 0 && (indices == nullptr || data == nullptr || x == nullptr))) {
+        return 0;
+    }
+
+#if defined(_OPENMP)
+    const std::ptrdiff_t work_est = std::max<std::ptrdiff_t>(n, nnz);
+    const int n_threads = choose_num_threads(work_est);
+    #pragma omp parallel for schedule(guided, 64) if(n_threads > 1) num_threads(n_threads)
+#endif
+    for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(n); ++row) {
+        const std::int32_t row_begin = indptr[row];
+        const std::int32_t row_end = indptr[row + 1];
+        double sum = 0.0;
+        for (std::int32_t k = row_begin; k < row_end; ++k) {
+            sum += data[k] * x[indices[k]];
+        }
+        y[row] = sum;
+    }
+    return 1;
+}
+
+THERMALSIM_EXPORT int thermalsim_csr_spmv_f32(
+    int n,
+    const std::int32_t* indptr,
+    const std::int32_t* indices,
+    const float* data,
+    const float* x,
+    float* y
+) {
+    if (n < 0) {
+        return 0;
+    }
+    if (n == 0) {
+        return 1;
+    }
+    if (indptr == nullptr || y == nullptr) {
+        return 0;
+    }
+    const std::int32_t nnz = indptr[n];
+    if (nnz < 0 || (nnz > 0 && (indices == nullptr || data == nullptr || x == nullptr))) {
+        return 0;
+    }
+
+#if defined(_OPENMP)
+    const std::ptrdiff_t work_est = std::max<std::ptrdiff_t>(n, nnz);
+    const int n_threads = choose_num_threads(work_est);
+    #pragma omp parallel for schedule(guided, 64) if(n_threads > 1) num_threads(n_threads)
+#endif
+    for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(n); ++row) {
+        const std::int32_t row_begin = indptr[row];
+        const std::int32_t row_end = indptr[row + 1];
+        double sum = 0.0;
+        for (std::int32_t k = row_begin; k < row_end; ++k) {
+            sum += static_cast<double>(data[k]) * static_cast<double>(x[indices[k]]);
+        }
+        y[row] = static_cast<float>(sum);
+    }
+    return 1;
+}
+
+THERMALSIM_EXPORT int thermalsim_csr_jacobi_smooth_f32(
+    int n,
+    const std::int32_t* indptr,
+    const std::int32_t* indices,
+    const float* data,
+    const float* omega_inv_diag,
+    const float* rhs,
+    float* x,
+    float* scratch,
+    int steps,
+    int zero_init
+) {
+    if (n < 0 || steps < 0) {
+        return 0;
+    }
+    if (n == 0) {
+        return 1;
+    }
+    if (indptr == nullptr || omega_inv_diag == nullptr || rhs == nullptr || x == nullptr || scratch == nullptr) {
+        return 0;
+    }
+    const std::int32_t nnz = indptr[n];
+    if (nnz < 0 || (nnz > 0 && (indices == nullptr || data == nullptr))) {
+        return 0;
+    }
+
+#if defined(_OPENMP)
+    const std::ptrdiff_t work_est = std::max<std::ptrdiff_t>(n, nnz);
+    const int n_threads = choose_num_threads(work_est);
+    #pragma omp parallel if(n_threads > 1) num_threads(n_threads)
+#endif
+    {
+        int remaining = steps;
+        if (zero_init != 0) {
+            if (remaining == 0) {
+#if defined(_OPENMP)
+                #pragma omp for schedule(static)
+#endif
+                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n); ++i) {
+                    x[i] = 0.0f;
+                }
+            } else {
+#if defined(_OPENMP)
+                #pragma omp for schedule(static)
+#endif
+                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n); ++i) {
+                    x[i] = static_cast<float>(
+                        static_cast<double>(omega_inv_diag[i]) * static_cast<double>(rhs[i])
+                    );
+                }
+                remaining -= 1;
+            }
+        }
+
+        float* src = x;
+        float* dst = scratch;
+        for (int iter = 0; iter < remaining; ++iter) {
+#if defined(_OPENMP)
+            #pragma omp for schedule(guided, 64)
+#endif
+            for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n); ++i) {
+                const std::int32_t row_begin = indptr[i];
+                const std::int32_t row_end = indptr[i + 1];
+                double ax = 0.0;
+                for (std::int32_t k = row_begin; k < row_end; ++k) {
+                    ax += static_cast<double>(data[k]) * static_cast<double>(src[indices[k]]);
+                }
+                dst[i] = static_cast<float>(
+                    static_cast<double>(src[i])
+                    + static_cast<double>(omega_inv_diag[i]) * (static_cast<double>(rhs[i]) - ax)
+                );
+            }
+            float* tmp = src;
+            src = dst;
+            dst = tmp;
+        }
+
+        if (src != x) {
+#if defined(_OPENMP)
+            #pragma omp for schedule(static)
+#endif
+            for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n); ++i) {
+                x[i] = src[i];
+            }
+        }
+    }
+
+    return 1;
+}
+
+THERMALSIM_EXPORT int thermalsim_csr_galerkin_coarsen_f32(
+    int n_fine,
+    int n_coarse,
+    const std::int32_t* f_indptr,
+    const std::int32_t* f_indices,
+    const float* f_data,
+    const std::int32_t* agg,
+    std::int32_t* c_indptr_out,
+    std::int32_t* c_indices_out,
+    float* c_data_out,
+    int max_nnz
+) {
+    if (n_fine < 0 || n_coarse < 0 || c_indptr_out == nullptr) {
+        return -1;
+    }
+    if (n_coarse == 0) {
+        if (n_fine > 0) {
+            return -1;
+        }
+        c_indptr_out[0] = 0;
+        return 0;
+    }
+    if (n_fine == 0) {
+        for (std::ptrdiff_t c = 0; c <= static_cast<std::ptrdiff_t>(n_coarse); ++c) {
+            c_indptr_out[c] = 0;
+        }
+        return 0;
+    }
+    if (f_indptr == nullptr || agg == nullptr) {
+        return -1;
+    }
+    const std::int32_t f_nnz = f_indptr[n_fine];
+    if (f_nnz < 0 || (f_nnz > 0 && (f_indices == nullptr || f_data == nullptr))) {
+        return -1;
+    }
+
+    const bool count_only = (c_indices_out == nullptr || c_data_out == nullptr);
+    if (!count_only && max_nnz < 0) {
+        return -1;
+    }
+
+    ScopedBuffer<std::int32_t> agg_ptr_buf;
+    ScopedBuffer<std::int32_t> agg_write_buf;
+    ScopedBuffer<std::int32_t> agg_nodes_buf;
+    if (
+        !agg_ptr_buf.reserve_discard(static_cast<std::size_t>(n_coarse) + 1)
+        || !agg_write_buf.reserve_discard(static_cast<std::size_t>(n_coarse))
+        || !agg_nodes_buf.reserve_discard(static_cast<std::size_t>(n_fine))
+    ) {
+        return -1;
+    }
+    std::int32_t* agg_ptr = agg_ptr_buf.ptr;
+    std::int32_t* agg_write = agg_write_buf.ptr;
+    std::int32_t* agg_nodes = agg_nodes_buf.ptr;
+
+    for (std::ptrdiff_t c = 0; c <= static_cast<std::ptrdiff_t>(n_coarse); ++c) {
+        agg_ptr[c] = 0;
+    }
+    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n_fine); ++i) {
+        const std::int32_t c = agg[i];
+        if (c < 0 || c >= n_coarse) {
+            return -1;
+        }
+        const std::int32_t rb = f_indptr[i];
+        const std::int32_t re = f_indptr[i + 1];
+        if (rb < 0 || re < rb || re > f_nnz) {
+            return -1;
+        }
+        agg_ptr[c + 1] += 1;
+    }
+    for (std::ptrdiff_t c = 1; c <= static_cast<std::ptrdiff_t>(n_coarse); ++c) {
+        agg_ptr[c] += agg_ptr[c - 1];
+    }
+    for (std::ptrdiff_t c = 0; c < static_cast<std::ptrdiff_t>(n_coarse); ++c) {
+        agg_write[c] = agg_ptr[c];
+    }
+    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n_fine); ++i) {
+        const std::int32_t c = agg[i];
+        agg_nodes[agg_write[c]++] = static_cast<std::int32_t>(i);
+    }
+
+    std::atomic<int> error_flag{0};
+
+    if (count_only) {
+        c_indptr_out[0] = 0;
+#if defined(_OPENMP)
+        const std::ptrdiff_t work_est = std::max<std::ptrdiff_t>(n_coarse, f_nnz);
+        const int n_threads = choose_num_threads(work_est);
+        #pragma omp parallel if(n_threads > 1) num_threads(n_threads)
+#endif
+        {
+            ScopedBuffer<std::int32_t> col_buf;
+#if defined(_OPENMP)
+            #pragma omp for schedule(guided, 64)
+#endif
+            for (std::ptrdiff_t c = 0; c < static_cast<std::ptrdiff_t>(n_coarse); ++c) {
+                if (error_flag.load(std::memory_order_relaxed) != 0) {
+                    continue;
+                }
+                const std::int32_t g_begin = agg_ptr[c];
+                const std::int32_t g_end = agg_ptr[c + 1];
+                std::size_t raw_count = 0;
+                for (std::int32_t p = g_begin; p < g_end; ++p) {
+                    const std::int32_t i = agg_nodes[p];
+                    raw_count += static_cast<std::size_t>(f_indptr[i + 1] - f_indptr[i]);
+                }
+                if (raw_count == 0) {
+                    c_indptr_out[c + 1] = 0;
+                    continue;
+                }
+                if (!col_buf.reserve_discard(raw_count)) {
+                    error_flag.store(1, std::memory_order_relaxed);
+                    continue;
+                }
+                std::int32_t* cols = col_buf.ptr;
+                std::size_t pos = 0;
+                for (std::int32_t p = g_begin; p < g_end; ++p) {
+                    const std::int32_t i = agg_nodes[p];
+                    const std::int32_t rb = f_indptr[i];
+                    const std::int32_t re = f_indptr[i + 1];
+                    for (std::int32_t k = rb; k < re; ++k) {
+                        const std::int32_t j = f_indices[k];
+                        if (j < 0 || j >= n_fine) {
+                            error_flag.store(1, std::memory_order_relaxed);
+                            pos = 0;
+                            break;
+                        }
+                        cols[pos++] = agg[j];
+                    }
+                    if (error_flag.load(std::memory_order_relaxed) != 0) {
+                        break;
+                    }
+                }
+                if (error_flag.load(std::memory_order_relaxed) != 0) {
+                    continue;
+                }
+                std::sort(cols, cols + pos);
+                std::int32_t unique_count = 1;
+                for (std::size_t k = 1; k < pos; ++k) {
+                    if (cols[k] != cols[k - 1]) {
+                        ++unique_count;
+                    }
+                }
+                c_indptr_out[c + 1] = unique_count;
+            }
+        }
+        if (error_flag.load(std::memory_order_relaxed) != 0) {
+            return -1;
+        }
+        for (std::ptrdiff_t c = 1; c <= static_cast<std::ptrdiff_t>(n_coarse); ++c) {
+            c_indptr_out[c] += c_indptr_out[c - 1];
+        }
+        return static_cast<int>(c_indptr_out[n_coarse]);
+    }
+
+#if defined(_OPENMP)
+    const std::ptrdiff_t work_est = std::max<std::ptrdiff_t>(n_coarse, f_nnz);
+    const int n_threads = choose_num_threads(work_est);
+#else
+    const int n_threads = 1;
+#endif
+
+    if (n_threads <= 1) {
+        ScopedBuffer<CoarsePair> pair_buf;
+        std::int32_t write_pos = 0;
+        c_indptr_out[0] = 0;
+
+        for (std::ptrdiff_t c = 0; c < static_cast<std::ptrdiff_t>(n_coarse); ++c) {
+            const std::int32_t g_begin = agg_ptr[c];
+            const std::int32_t g_end = agg_ptr[c + 1];
+            std::size_t raw_count = 0;
+            for (std::int32_t p = g_begin; p < g_end; ++p) {
+                const std::int32_t i = agg_nodes[p];
+                raw_count += static_cast<std::size_t>(f_indptr[i + 1] - f_indptr[i]);
+            }
+            if (raw_count == 0) {
+                c_indptr_out[c + 1] = write_pos;
+                continue;
+            }
+            if (!pair_buf.reserve_discard(raw_count)) {
+                return -1;
+            }
+            CoarsePair* pairs = pair_buf.ptr;
+            std::size_t pos = 0;
+            for (std::int32_t p = g_begin; p < g_end; ++p) {
+                const std::int32_t i = agg_nodes[p];
+                const std::int32_t rb = f_indptr[i];
+                const std::int32_t re = f_indptr[i + 1];
+                for (std::int32_t k = rb; k < re; ++k) {
+                    const std::int32_t j = f_indices[k];
+                    if (j < 0 || j >= n_fine) {
+                        return -1;
+                    }
+                    pairs[pos++] = CoarsePair{agg[j], f_data[k]};
+                }
+            }
+            std::sort(
+                pairs,
+                pairs + pos,
+                [](const CoarsePair& a, const CoarsePair& b) { return a.col < b.col; }
+            );
+            std::size_t idx = 0;
+            while (idx < pos) {
+                const std::int32_t col_j = pairs[idx].col;
+                double acc = static_cast<double>(pairs[idx].val);
+                ++idx;
+                while (idx < pos && pairs[idx].col == col_j) {
+                    acc += static_cast<double>(pairs[idx].val);
+                    ++idx;
+                }
+                if (write_pos >= max_nnz) {
+                    return -1;
+                }
+                c_indices_out[write_pos] = col_j;
+                c_data_out[write_pos] = static_cast<float>(acc);
+                ++write_pos;
+            }
+            c_indptr_out[c + 1] = write_pos;
+        }
+        return static_cast<int>(write_pos);
+    }
+
+#if defined(_OPENMP)
+    ScopedBuffer<std::int32_t> thread_nnz;
+    ScopedBuffer<std::int32_t> thread_offsets;
+    if (
+        !thread_nnz.reserve_discard(static_cast<std::size_t>(n_threads))
+        || !thread_offsets.reserve_discard(static_cast<std::size_t>(n_threads))
+    ) {
+        return -1;
+    }
+    for (int t = 0; t < n_threads; ++t) {
+        thread_nnz.ptr[t] = 0;
+        thread_offsets.ptr[t] = 0;
+    }
+
+    std::int32_t total_nnz = 0;
+    int overflow_flag = 0;
+
+    #pragma omp parallel num_threads(n_threads)
+    {
+        const int tid = omp_get_thread_num();
+        const std::ptrdiff_t nc = static_cast<std::ptrdiff_t>(n_coarse);
+        const std::ptrdiff_t row_begin = (nc * tid) / n_threads;
+        const std::ptrdiff_t row_end = (nc * (tid + 1)) / n_threads;
+
+        ScopedBuffer<CoarsePair> pair_buf;
+        ScopedBuffer<std::int32_t> local_indices;
+        ScopedBuffer<float> local_data;
+        std::size_t local_used = 0;
+
+        const std::size_t initial_est =
+            static_cast<std::size_t>(f_nnz / n_threads) + 64;
+        if (
+            !local_indices.reserve_discard(initial_est)
+            || !local_data.reserve_discard(initial_est)
+        ) {
+            error_flag.store(1, std::memory_order_relaxed);
+        }
+
+        for (std::ptrdiff_t c = row_begin; c < row_end; ++c) {
+            if (error_flag.load(std::memory_order_relaxed) != 0) {
+                break;
+            }
+            const std::int32_t g_begin = agg_ptr[c];
+            const std::int32_t g_end = agg_ptr[c + 1];
+            std::size_t raw_count = 0;
+            for (std::int32_t p = g_begin; p < g_end; ++p) {
+                const std::int32_t i = agg_nodes[p];
+                raw_count += static_cast<std::size_t>(f_indptr[i + 1] - f_indptr[i]);
+            }
+            if (raw_count == 0) {
+                c_indptr_out[c + 1] = 0;
+                continue;
+            }
+            if (!pair_buf.reserve_discard(raw_count)) {
+                error_flag.store(1, std::memory_order_relaxed);
+                break;
+            }
+            CoarsePair* pairs = pair_buf.ptr;
+            std::size_t pos = 0;
+            for (std::int32_t p = g_begin; p < g_end; ++p) {
+                const std::int32_t i = agg_nodes[p];
+                const std::int32_t rb = f_indptr[i];
+                const std::int32_t re = f_indptr[i + 1];
+                for (std::int32_t k = rb; k < re; ++k) {
+                    const std::int32_t j = f_indices[k];
+                    if (j < 0 || j >= n_fine) {
+                        error_flag.store(1, std::memory_order_relaxed);
+                        pos = 0;
+                        break;
+                    }
+                    pairs[pos++] = CoarsePair{agg[j], f_data[k]};
+                }
+                if (error_flag.load(std::memory_order_relaxed) != 0) {
+                    break;
+                }
+            }
+            if (error_flag.load(std::memory_order_relaxed) != 0) {
+                break;
+            }
+            std::sort(
+                pairs,
+                pairs + pos,
+                [](const CoarsePair& a, const CoarsePair& b) { return a.col < b.col; }
+            );
+            std::int32_t unique_count = 0;
+            std::size_t idx = 0;
+            while (idx < pos) {
+                const std::int32_t col_j = pairs[idx].col;
+                double acc = static_cast<double>(pairs[idx].val);
+                ++idx;
+                while (idx < pos && pairs[idx].col == col_j) {
+                    acc += static_cast<double>(pairs[idx].val);
+                    ++idx;
+                }
+                if (
+                    !local_indices.ensure_preserve(local_used, local_used + 1)
+                    || !local_data.ensure_preserve(local_used, local_used + 1)
+                ) {
+                    error_flag.store(1, std::memory_order_relaxed);
+                    break;
+                }
+                local_indices.ptr[local_used] = col_j;
+                local_data.ptr[local_used] = static_cast<float>(acc);
+                ++local_used;
+                ++unique_count;
+            }
+            if (error_flag.load(std::memory_order_relaxed) != 0) {
+                break;
+            }
+            c_indptr_out[c + 1] = unique_count;
+        }
+
+        thread_nnz.ptr[tid] = static_cast<std::int32_t>(local_used);
+
+        #pragma omp barrier
+        #pragma omp single
+        {
+            if (error_flag.load(std::memory_order_relaxed) == 0) {
+                std::int32_t running = 0;
+                for (int t = 0; t < n_threads; ++t) {
+                    thread_offsets.ptr[t] = running;
+                    running += thread_nnz.ptr[t];
+                }
+                total_nnz = running;
+                if (total_nnz > max_nnz) {
+                    overflow_flag = 1;
+                } else {
+                    c_indptr_out[0] = 0;
+                    for (std::ptrdiff_t c = 1; c <= nc; ++c) {
+                        c_indptr_out[c] += c_indptr_out[c - 1];
+                    }
+                }
+            }
+        }
+
+        if (
+            error_flag.load(std::memory_order_relaxed) == 0
+            && overflow_flag == 0
+            && local_used > 0
+        ) {
+            const std::int32_t dst_off = thread_offsets.ptr[tid];
+            std::memcpy(
+                c_indices_out + dst_off,
+                local_indices.ptr,
+                local_used * sizeof(std::int32_t)
+            );
+            std::memcpy(
+                c_data_out + dst_off,
+                local_data.ptr,
+                local_used * sizeof(float)
+            );
+        }
+    }
+
+    if (error_flag.load(std::memory_order_relaxed) != 0 || overflow_flag != 0) {
+        return -1;
+    }
+    return static_cast<int>(total_nnz);
+#endif
 }

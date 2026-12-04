@@ -116,9 +116,11 @@ class SimulationSettings:
                 values.get("grid_detail_level", "balanced") or "balanced"
             ),
             grid_node_budget=int(values.get("grid_node_budget", 3_000_000) or 3_000_000),
-            compute_engine=str(
-                values.get("compute_engine", "auto") or "auto"
-            ).lower(),
+            compute_engine=(
+                "fast_native"
+                if str(values.get("compute_engine", "auto") or "auto").strip().lower() == "fast_native"
+                else "auto"
+            ),
             mesh_mode="uniform",
             backend=str(values.get("solver_backend", "auto") or "auto").lower(),
             time_stepping=str(values.get("time_stepping", "auto") or "auto").lower(),

@@ -16,7 +16,7 @@ class TestDependencyInstallDialogCreation:
     def test_dialog_creates_without_error(self):
         """Test that dialog can be instantiated."""
         from ThermalSim.dependency_installer import DependencyInstallDialog
-        missing = [("numpy", "numpy"), ("scipy", "scipy")]
+        missing = [("numpy", "numpy"), ("matplotlib", "matplotlib")]
         dlg = DependencyInstallDialog(None, missing)
         assert dlg is not None
 
@@ -30,7 +30,7 @@ class TestDependencyInstallDialogCreation:
     def test_dialog_with_single_package(self):
         """Test dialog with only one missing package."""
         from ThermalSim.dependency_installer import DependencyInstallDialog
-        missing = [("scipy", "scipy")]
+        missing = [("matplotlib", "matplotlib")]
         dlg = DependencyInstallDialog(None, missing)
         assert len(dlg._missing) == 1
 
@@ -77,7 +77,7 @@ class TestDependencyInstallDialogCreation:
             "label": "Install optional accelerator",
             "enabled": False,
             "default_selected": False,
-            "status": "Unavailable on this platform; using SciPy solver fallback.",
+            "status": "Unavailable on this platform; using pure-NumPy solver fallback.",
         }]
         dlg = DependencyInstallDialog(None, [("numpy", "numpy")], optional)
         chk = dlg._optional_checkboxes[0]
@@ -289,7 +289,7 @@ class TestPipCommand:
     def test_install_includes_all_packages(self):
         """Test that all missing packages are in the pip command."""
         from ThermalSim.dependency_installer import DependencyInstallDialog
-        missing = [("numpy", "numpy"), ("scipy", "scipy"), ("matplotlib", "matplotlib")]
+        missing = [("numpy", "numpy"), ("matplotlib", "matplotlib")]
         dlg = DependencyInstallDialog(None, missing)
 
         captured_cmd = []
@@ -305,7 +305,6 @@ class TestPipCommand:
             dlg._on_install(None)
 
         assert "numpy" in captured_cmd
-        assert "scipy" in captured_cmd
         assert "matplotlib" in captured_cmd
 
     def test_unchecked_optional_package_excluded_from_install(self):

@@ -9,13 +9,13 @@ Attributes
 HAS_NUMPY : bool
     True if numpy is available.
 HAS_SCIPY : bool
-    True if scipy is available.
+    True if optional scipy is available.
 HAS_MATPLOTLIB : bool
     True if matplotlib is available.
 HAS_WX : bool
     True if wxPython is available.
 HAS_LIBS : bool
-    True if all core dependencies (numpy, scipy, matplotlib, wx) are available.
+    True if all core dependencies (numpy, matplotlib, wx) are available.
 HAS_NUMBA : bool
     True if numba (JIT compilation) is available.
 HAS_NATIVE_CORE : bool
@@ -28,6 +28,8 @@ HAS_NATIVE_PCG : bool
     True if the native fused OpenMP PCG/vector kernels (v4 ABI) are available.
 HAS_NATIVE_ZLINE : bool
     True if the native symmetric Red-Black Z-line smoother kernels (v5 ABI) are available.
+HAS_NATIVE_CSR : bool
+    True if the native CSR electrical solver kernels (v6 ABI) are available.
 """
 
 import importlib.util
@@ -71,8 +73,8 @@ else:
     except ImportError:
         pass
 
-# Composite flag for backwards compatibility
-HAS_LIBS = HAS_NUMPY and HAS_SCIPY and HAS_MATPLOTLIB and HAS_WX
+# Composite flag for backwards compatibility (scipy is no longer required)
+HAS_LIBS = HAS_NUMPY and HAS_MATPLOTLIB and HAS_WX
 
 # Optional: Numba JIT compilation (not currently used, reserved for future)
 try:
@@ -85,6 +87,7 @@ try:
     from .native_core import (
         HAS_NATIVE_COMPACT,
         HAS_NATIVE_CORE,
+        HAS_NATIVE_CSR,
         HAS_NATIVE_MG,
         HAS_NATIVE_PCG,
         HAS_NATIVE_ZLINE,
@@ -95,6 +98,7 @@ except (ImportError, OSError):
     HAS_NATIVE_COMPACT = False
     HAS_NATIVE_PCG = False
     HAS_NATIVE_ZLINE = False
+    HAS_NATIVE_CSR = False
 
 
 def get_missing_packages():
@@ -116,8 +120,6 @@ def get_missing_packages():
     missing = []
     if not HAS_NUMPY:
         missing.append(("numpy", "numpy"))
-    if not HAS_SCIPY:
-        missing.append(("scipy", "scipy"))
     if not HAS_MATPLOTLIB:
         missing.append(("matplotlib", "matplotlib"))
     return missing
@@ -160,4 +162,5 @@ def get_capabilities_summary():
     lines.append(f"  Compact low-RAM multigrid core: {_avail(HAS_NATIVE_COMPACT)}")
     lines.append(f"  Native fused PCG kernels: {_avail(HAS_NATIVE_PCG)}")
     lines.append(f"  Native Red-Black Z-line smoother: {_avail(HAS_NATIVE_ZLINE)}")
+    lines.append(f"  Native CSR electrical kernels: {_avail(HAS_NATIVE_CSR)}")
     return "\n".join(lines)
