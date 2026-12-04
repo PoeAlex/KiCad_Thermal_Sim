@@ -3537,4 +3537,68 @@ class TestPhysicsFixesV049:
         assert key2[0]() is arr2
         _ = arr1_id
 
+    def test_compact_mg_evicts_before_alloc_and_consume_q_matches_standard(self):
+        """Compact MG clears stale preconditioner before building new one and consume_q matches non-consuming steady state."""
+        layers, rows, cols = 2, 16, 16
+        dx = dy = 0.5e-3
+        copper_mask = np.ones((layers, rows, cols), dtype=bool)
+        t_cu = np.full(layers, 35e-6)
+        t_fr4_eff = np.full(layers, 0.75e-3)
+        V_map = np.ones((rows, cols), dtype=np.float32)
+        gap_m = [1.5e-3]
+        H_map = np.zeros((rows, cols), dtype=np.float64)
+        H_map[rows // 3 : 2 * rows // 3, cols // 3 : 2 * cols // 3] = 1.0
+        amb = 25.0
+
+        for use_hs in (False, True):
+            settings = {
+                "h_conv": 10.0,
+                "pad_th": 1.0,
+                "pad_k": 3.0,
+                "use_heatsink": use_hs,
+                "pad_sink_mode": "heatsink" if use_hs else "fixed",
+                "heatsink_rth_kw": 3.0,
+                "heatsink_mass_g": 20.0,
+            }
+            compact_op = build_compact_structured_operator(
+                layers, rows, cols, copper_mask, t_cu, t_fr4_eff,
+                390.0, 0.3, dx, dy, V_map, gap_m, H_map, settings, amb,
+            )
+            hs_model = compact_op.build_heatsink_model(settings, amb)
+
+            # Verify pre-eviction order in implicit_linear_operator
+            seen_cache_sizes = []
+            orig_mg_cls = thermal_solver._CompactGeometricMultigrid
+
+            class SpyMG(orig_mg_cls):
+                def __init__(self, op_arg, *args, **kwargs):
+                    seen_cache_sizes.append(len(op_arg._preconditioner_cache))
+                    super().__init__(op_arg, *args, **kwargs)
+
+            orig_attr = thermal_solver._CompactGeometricMultigrid
+            thermal_solver._CompactGeometricMultigrid = SpyMG
+            try:
+                compact_op.implicit_linear_operator(None, 0.0)
+                compact_op.implicit_linear_operator(None, 1.0)
+            finally:
+                thermal_solver._CompactGeometricMultigrid = orig_attr
+            assert seen_cache_sizes == [0, 0]
+            compact_op.clear_caches()
+
+            Q_ref = np.zeros(layers * rows * cols, dtype=np.float64)
+            Q_ref[(rows // 2) * cols + (cols // 2)] = 3.0
+            Q_consume = Q_ref.copy()
+            cfg = SolverConfig(sim_time=10.0, amb=amb, dt_base=1.0, steps_target=10, steady_state=True)
+
+            res_std = run_steady_state_matrix_free(
+                cfg, compact_op, None, Q_ref, None, None, heatsink_model=hs_model, consume_q=False
+            )
+            res_con = run_steady_state_matrix_free(
+                cfg, compact_op, None, Q_consume, None, None, heatsink_model=hs_model, consume_q=True
+            )
+            np.testing.assert_allclose(res_con.T, res_std.T, rtol=1e-10, atol=1e-10)
+            assert res_con.k_norm_info["pout_final_w"] == pytest.approx(
+                res_std.k_norm_info["pout_final_w"], rel=1e-8
+            )
+
 

@@ -5,6 +5,7 @@ This is the main controller module that orchestrates the thermal simulation
 workflow using the specialized sub-modules.
 """
 
+import gc
 import os
 import re
 import time
@@ -367,6 +368,7 @@ from .simulation_core import (
     estimate_simulation_area as _estimate_simulation_area,
     estimate_solver_cost,
     estimate_solver_grid,
+    format_memory_error_message,
     pad_target_layer_index as _pad_target_layer_index,
     resolve_convection_settings,
     resolve_grid_limits as _resolve_grid_limits,
@@ -2138,6 +2140,12 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             geometry_cache_hit = geometry_state is not None
             try:
                 if geometry_state is None:
+                    if grid.nodes >= 5_000_000:
+                        self.operator_cache.clear()
+                        self.factorization_cache.clear()
+                        self.electrical_cache.clear()
+                        self.geometry_cache.clear()
+                        gc.collect()
                     if not reporter.update(5, "Mapping exact PCB geometry...", force=True):
                         raise GeometryCancelledError("Simulation cancelled.")
                     geometry_state = _call_with_optional_progress_kwargs(
@@ -2175,6 +2183,21 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         raise GeometryCancelledError("Simulation cancelled.")
             except GeometryCancelledError:
                 raise
+            except MemoryError as e:
+                reporter.close()
+                mem_msg = format_memory_error_message(
+                    grid.nodes,
+                    rows,
+                    cols,
+                    layer_count,
+                    exc=e,
+                    current_enabled=bool(settings.get("current_enabled")),
+                    memory_mb_high=grid.memory_mb_high,
+                )
+                _write_run_manifest(run_dir, "error", traceback=traceback.format_exc())
+                wx.MessageBox(mem_msg, "Out of Memory")
+                set_dialog_state("failed", "Out of memory: reduce grid resolution or crop area.")
+                return
             except Exception as e:
                 reporter.close()
                 _write_run_manifest(run_dir, "error", traceback=traceback.format_exc())
@@ -2364,14 +2387,34 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             electrical_result = None
             electrical_config = None
             q_joule = None
+            q_joule_vis = None
+            has_joule_heating = False
             q_base = Q
             base_q_func = Q_func
             electro_thermal_passes = 0
             initial_loss_w = 0.0
             coupled_loss_w = 0.0
 
-            def _apply_joule_heating(q_j):
-                nonlocal Q, Q_func, q_base, base_q_func
+            def _apply_joule_heating(q_j, *, can_consume_qj: bool = False):
+                nonlocal Q, Q_func, Q_sparse, q_base, base_q_func, q_joule_vis, has_joule_heating
+                has_joule_heating = bool(q_j is not None and np.any(q_j))
+                if not has_joule_heating:
+                    q_joule_vis = None
+                    return
+                if not has_pwl_sources and base_q_func is None:
+                    q_joule_vis = q_j.astype(np.float32, copy=True) if N >= 2_000_000 else q_j
+                    sparse_pad_q = Q_sparse if Q_sparse is not None else _build_sparse_power_vector(
+                        pad_sources, pad_contributions, N
+                    )
+                    if can_consume_qj and isinstance(q_j, np.ndarray) and q_j.dtype == np.float64:
+                        Q = q_j
+                    else:
+                        Q = np.array(q_j, dtype=np.float64, copy=True)
+                    if sparse_pad_q is not None:
+                        sparse_pad_q.add_to(Q)
+                    Q_sparse = None
+                    return
+                q_joule_vis = q_j.astype(np.float32, copy=True) if N >= 2_000_000 else q_j
                 if q_base is None:
                     q_base, base_q_func = _build_power_vector(pad_sources, pad_contributions, N)
                 Q = q_base + q_j
@@ -2462,22 +2505,44 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         raise GeometryCancelledError("Simulation cancelled.")
                     electrical_cache_hit = electrical_result is not None
                     if electrical_result is None:
+                        if N >= 5_000_000:
+                            self.electrical_cache.clear()
+                            gc.collect()
                         if not reporter.update(38, "Solving active electrical paths...", force=True):
                             raise GeometryCancelledError("Simulation cancelled.")
-                        electrical_result = _call_with_optional_progress_kwargs(
-                            solve_electrical_heating,
-                            board,
-                            terminals,
-                            electrical_config,
-                            progress_callback=reporter.make_stage_callback(
-                                38, 46, "Solving active electrical paths..."
-                            ),
-                            cancel_check=reporter.make_cancel_check(),
-                            optional_kwargs={"equipotential_buses": buses or None},
-                        )
+                        try:
+                            electrical_result = _call_with_optional_progress_kwargs(
+                                solve_electrical_heating,
+                                board,
+                                terminals,
+                                electrical_config,
+                                progress_callback=reporter.make_stage_callback(
+                                    38, 46, "Solving active electrical paths..."
+                                ),
+                                cancel_check=reporter.make_cancel_check(),
+                                optional_kwargs={
+                                    "equipotential_buses": buses or None,
+                                    "keep_bundle": N < 10_000_000,
+                                },
+                            )
+                        except MemoryError as e:
+                            reporter.close()
+                            mem_msg = format_memory_error_message(
+                                N,
+                                rows,
+                                cols,
+                                layer_count,
+                                exc=e,
+                                current_enabled=True,
+                                memory_mb_high=grid.memory_mb_high,
+                            )
+                            _write_run_manifest(run_dir, "error", traceback=traceback.format_exc())
+                            wx.MessageBox(mem_msg, "Out of Memory")
+                            set_dialog_state("failed", "Out of memory: reduce grid resolution or crop area.")
+                            return
                         if reporter.cancelled:
                             raise GeometryCancelledError("Simulation cancelled.")
-                        if electrical_result.valid:
+                        if electrical_result.valid and N < 5_000_000:
                             self.electrical_cache.put(electrical_key, electrical_result)
                     if not electrical_result.valid:
                         reporter.close()
@@ -2488,14 +2553,21 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         )
                         set_dialog_state("failed", "Current-path validation failed.")
                         return
+                    if N >= 10_000_000:
+                        electrical_result.prepared_bundle = None
+                        electrical_result.potentials_by_net = None
                     q_joule = electrical_result.q_joule
                     electro_thermal_passes = 1
                     initial_loss_w = float(electrical_result.total_loss_w)
                     coupled_loss_w = initial_loss_w
-                    if np.any(q_joule):
-                        _apply_joule_heating(q_joule)
+                    can_consume_qj = (N >= 5_000_000 and not electrical_cache_hit)
+                    if q_joule is not None and np.any(q_joule):
+                        _apply_joule_heating(q_joule, can_consume_qj=can_consume_qj)
+                        if can_consume_qj and not has_pwl_sources:
+                            electrical_result.q_joule = None
+                            q_joule = None
                     electrical_summary = {
-                        "total_loss_w": electrical_result.total_loss_w,
+                        "total_loss_w": initial_loss_w,
                         "electro_thermal_passes": electro_thermal_passes,
                         "initial_loss_w": initial_loss_w,
                         "coupled_loss_w": coupled_loss_w,
@@ -2533,40 +2605,60 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             # Build the thermal operator (46-54 %)
             set_dialog_state("running", "Building the thermal operator...")
             stiffness_start = time.perf_counter()
-            if use_compact_uniform:
-                if not operator_cache_hit:
-                    K_matrix = reporter.run_in_background(
-                        lambda: build_compact_structured_operator(
-                            layer_count, rows, cols, copper_mask, t_cu, t_fr4_eff,
-                            k_cu, k_fr4, dx, dy, V_map, gap_m, H_map, settings, amb,
-                            rho_cu=rho_cu, cp_cu=cp_cu, rho_fr4=rho_fr4, cp_fr4=cp_fr4,
-                            pad_cap_areal=pad_cap_areal,
-                        ),
-                        46,
-                        54,
-                        "Building thermal operator...",
-                    )
-                    if reporter.cancelled:
-                        raise GeometryCancelledError("Simulation cancelled.")
-                    self.operator_cache.put(operator_cache_lookup_key, (None, K_matrix, None, None))
-                init_timings["stiffness_matrix_s"] = time.perf_counter() - stiffness_start
-            else:
-                if not operator_cache_hit:
-                    H_map_float = H_map.astype(np.float64, copy=False)
-                    builder = build_structured_operator if use_fast_engine else build_stiffness_matrix
-                    K_matrix, b, hA, _ = reporter.run_in_background(
-                        lambda: builder(
-                            layer_count, rows, cols, copper_mask, t_cu, t_fr4_eff,
-                            k_cu, k_fr4, dx, dy, V_map, gap_m, H_map_float, settings, amb
-                        ),
-                        46,
-                        54,
-                        "Building thermal operator...",
-                    )
-                    if reporter.cancelled:
-                        raise GeometryCancelledError("Simulation cancelled.")
-                    self.operator_cache.put(operator_cache_lookup_key, (C, K_matrix, b, hA))
-                init_timings["stiffness_matrix_s"] = time.perf_counter() - stiffness_start
+            if not operator_cache_hit and N >= 5_000_000:
+                self.operator_cache.clear()
+                self.factorization_cache.clear()
+                gc.collect()
+            try:
+                if use_compact_uniform:
+                    if not operator_cache_hit:
+                        K_matrix = reporter.run_in_background(
+                            lambda: build_compact_structured_operator(
+                                layer_count, rows, cols, copper_mask, t_cu, t_fr4_eff,
+                                k_cu, k_fr4, dx, dy, V_map, gap_m, H_map, settings, amb,
+                                rho_cu=rho_cu, cp_cu=cp_cu, rho_fr4=rho_fr4, cp_fr4=cp_fr4,
+                                pad_cap_areal=pad_cap_areal,
+                            ),
+                            46,
+                            54,
+                            "Building thermal operator...",
+                        )
+                        if reporter.cancelled:
+                            raise GeometryCancelledError("Simulation cancelled.")
+                        self.operator_cache.put(operator_cache_lookup_key, (None, K_matrix, None, None))
+                    init_timings["stiffness_matrix_s"] = time.perf_counter() - stiffness_start
+                else:
+                    if not operator_cache_hit:
+                        H_map_float = H_map.astype(np.float64, copy=False)
+                        builder = build_structured_operator if use_fast_engine else build_stiffness_matrix
+                        K_matrix, b, hA, _ = reporter.run_in_background(
+                            lambda: builder(
+                                layer_count, rows, cols, copper_mask, t_cu, t_fr4_eff,
+                                k_cu, k_fr4, dx, dy, V_map, gap_m, H_map_float, settings, amb
+                            ),
+                            46,
+                            54,
+                            "Building thermal operator...",
+                        )
+                        if reporter.cancelled:
+                            raise GeometryCancelledError("Simulation cancelled.")
+                        self.operator_cache.put(operator_cache_lookup_key, (C, K_matrix, b, hA))
+                    init_timings["stiffness_matrix_s"] = time.perf_counter() - stiffness_start
+            except MemoryError as e:
+                reporter.close()
+                mem_msg = format_memory_error_message(
+                    N,
+                    rows,
+                    cols,
+                    layer_count,
+                    exc=e,
+                    current_enabled=bool(settings.get("current_enabled")),
+                    memory_mb_high=grid.memory_mb_high,
+                )
+                _write_run_manifest(run_dir, "error", traceback=traceback.format_exc())
+                wx.MessageBox(mem_msg, "Out of Memory")
+                set_dialog_state("failed", "Out of memory: reduce grid resolution or crop area.")
+                return
             init_timings["compute_engine"] = resolved_engine
 
             grid_info.update({
@@ -2653,6 +2745,16 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         mf_kwargs = {}
                         if solver_heatsink_model is not None:
                             mf_kwargs["heatsink_model"] = solver_heatsink_model
+                        if (
+                            steady_state
+                            and Q_func is None
+                            and solver_power is Q
+                            and Q is not None
+                            and not has_pwl_sources
+                            and N > 1_000_000
+                            and _supports_kwarg(run_simulation_matrix_free, "consume_q")
+                        ):
+                            mf_kwargs["consume_q"] = True
                         worker_result["result"] = run_simulation_matrix_free(
                             config, K_matrix, C, solver_power,
                             b, hA,
@@ -2675,6 +2777,17 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                             factorization_cache_key=factorization_cache_key,
                             **legacy_kwargs,
                         )
+                except MemoryError as mem_exc:
+                    worker_result["memory_error"] = format_memory_error_message(
+                        N,
+                        rows,
+                        cols,
+                        layer_count,
+                        exc=mem_exc,
+                        current_enabled=bool(settings.get("current_enabled")),
+                        memory_mb_high=grid.memory_mb_high,
+                    )
+                    worker_result["traceback"] = traceback.format_exc()
                 except Exception:
                     fast_traceback = traceback.format_exc()
                     if use_fast_engine and N <= 1_000_000 and not cancel_token.cancelled:
@@ -2811,6 +2924,14 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     progress_state=progress_state,
                     message_fn=_solver_progress_message,
                 )
+                if "memory_error" in worker_result:
+                    error_text = worker_result["traceback"]
+                    mem_msg = worker_result["memory_error"]
+                    reporter.close()
+                    _write_run_manifest(run_dir, "error", traceback=error_text)
+                    wx.MessageBox(mem_msg, "Out of Memory")
+                    set_dialog_state("failed", "Out of memory: reduce grid resolution or crop area.")
+                    return None
                 if "traceback" in worker_result:
                     error_text = worker_result["traceback"]
                     reporter.close()
@@ -2835,8 +2956,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     and electrical_result is not None
                     and electrical_result.valid
                     and initial_loss_w > 0.0
-                    and q_joule is not None
-                    and np.any(q_joule)
+                    and has_joule_heating
                     and not result.aborted
                     and not reporter.cancelled
                     and (float(np.max(result.T)) - float(amb)) > 5.0
@@ -2854,22 +2974,39 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         et_optional_kwargs = {
                             "equipotential_buses": buses or None,
                             "temperature_field": result.T,
+                            "keep_bundle": N < 10_000_000,
                         }
                         if prepared_bundle is not None:
                             et_optional_kwargs["prepared_bundle"] = prepared_bundle
                         if prev_potentials is not None:
                             et_optional_kwargs["initial_potentials"] = prev_potentials
-                        next_electrical = _call_with_optional_progress_kwargs(
-                            solve_electrical_heating,
-                            board,
-                            terminals,
-                            electrical_config,
-                            progress_callback=reporter.make_stage_callback(
-                                pass_pct, pass_pct + 1, et_msg
-                            ),
-                            cancel_check=reporter.make_cancel_check(),
-                            optional_kwargs=et_optional_kwargs,
-                        )
+                        try:
+                            next_electrical = _call_with_optional_progress_kwargs(
+                                solve_electrical_heating,
+                                board,
+                                terminals,
+                                electrical_config,
+                                progress_callback=reporter.make_stage_callback(
+                                    pass_pct, pass_pct + 1, et_msg
+                                ),
+                                cancel_check=reporter.make_cancel_check(),
+                                optional_kwargs=et_optional_kwargs,
+                            )
+                        except MemoryError as e:
+                            reporter.close()
+                            mem_msg = format_memory_error_message(
+                                N,
+                                rows,
+                                cols,
+                                layer_count,
+                                exc=e,
+                                current_enabled=True,
+                                memory_mb_high=grid.memory_mb_high,
+                            )
+                            _write_run_manifest(run_dir, "error", traceback=traceback.format_exc())
+                            wx.MessageBox(mem_msg, "Out of Memory")
+                            set_dialog_state("failed", "Out of memory: reduce grid resolution or crop area.")
+                            return
                         if reporter.cancelled:
                             raise GeometryCancelledError("Simulation cancelled.")
                         if not next_electrical.valid:
@@ -2877,14 +3014,24 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         loss_prev = coupled_loss_w
                         loss_new = float(next_electrical.total_loss_w)
                         electrical_result = next_electrical
-                        next_bundle = getattr(next_electrical, "prepared_bundle", None)
-                        if next_bundle is not None:
-                            prepared_bundle = next_bundle
-                        prev_potentials = getattr(next_electrical, "potentials_by_net", None)
+                        if N >= 10_000_000:
+                            electrical_result.prepared_bundle = None
+                            electrical_result.potentials_by_net = None
+                            prepared_bundle = None
+                            prev_potentials = None
+                        else:
+                            next_bundle = getattr(next_electrical, "prepared_bundle", None)
+                            if next_bundle is not None:
+                                prepared_bundle = next_bundle
+                            prev_potentials = getattr(next_electrical, "potentials_by_net", None)
                         coupled_loss_w = loss_new
                         electro_thermal_passes = pass_idx
                         q_joule = electrical_result.q_joule
-                        _apply_joule_heating(q_joule)
+                        can_consume_qj = N >= 5_000_000
+                        _apply_joule_heating(q_joule, can_consume_qj=can_consume_qj)
+                        if can_consume_qj and not has_pwl_sources:
+                            electrical_result.q_joule = None
+                            q_joule = None
 
                         solve_msg = f"Solving coupled thermal model (pass {pass_idx})..."
                         set_dialog_state("running", solve_msg)
@@ -2910,7 +3057,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                             "(thermal runaway risk)."
                         )
                     electrical_summary = {
-                        "total_loss_w": electrical_result.total_loss_w,
+                        "total_loss_w": float(coupled_loss_w),
                         "electro_thermal_passes": int(electro_thermal_passes),
                         "initial_loss_w": float(initial_loss_w),
                         "coupled_loss_w": float(coupled_loss_w),
@@ -2936,6 +3083,16 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 if K_matrix is not None and hasattr(K_matrix, "clear_caches"):
                     K_matrix.clear_caches()
                 clear_native_scratch()
+                Q = None
+                q_base = None
+                Q_sparse = None
+                if N >= 20_000_000:
+                    self.operator_cache.clear()
+                    K_matrix = None
+                    C = None
+                    b = None
+                    hA = None
+                    gc.collect()
 
             # Add extra info to k_norm_info
             result.k_norm_info.update({
@@ -3038,17 +3195,17 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 else None
             )
             q_joule_3d = (
-                np.asarray(q_joule, dtype=np.float64).reshape((layer_count, rows, cols))
-                if (q_joule is not None and np.any(q_joule))
+                np.asarray(q_joule_vis).reshape((layer_count, rows, cols))
+                if (q_joule_vis is not None and np.any(q_joule_vis))
                 else None
             )
 
-            if q_joule is not None and np.any(q_joule):
+            if q_joule_vis is not None and np.any(q_joule_vis):
                 if not reporter.update(90, "Rendering Joule loss map...", force=True):
                     raise GeometryCancelledError("Simulation cancelled.")
                 joule_map_path = call_with_supported_kwargs(
                     save_joule_loss_map,
-                    q_joule,
+                    q_joule_vis,
                     layer_count=layer_count,
                     rows=rows,
                     cols=cols,

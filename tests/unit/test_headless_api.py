@@ -128,7 +128,7 @@ class TestHeadlessIsolationAndJson:
 
     def test_constants(self):
         assert headless_api.SCHEMA_VERSION == "1.0"
-        assert headless_api.PLUGIN_VERSION == "0.5.4"
+        assert headless_api.PLUGIN_VERSION == "0.5.5"
 
     def test_no_wx_or_gui_imports_in_ast(self):
         for mod in (headless_api, simulation_core):
@@ -985,13 +985,14 @@ class TestPadAlignmentAndBottomLayerRegression:
         import ThermalSim.thermal_plugin as plugin_mod
 
         cases = [
-            (True, True, 6_000_000, {"compute_engine": "auto", "mesh_mode": "uniform"}, (480, 750, "Moderate")),
-            (True, True, 6_000_000, {"compute_engine": "auto", "mesh_mode": "adaptive"}, (480, 750, "Moderate")),
-            (True, True, 6_000_000, {"compute_engine": "auto", "mesh_mode": "auto"}, (480, 750, "Moderate")),
-            (True, True, 1_000_000, {"compute_engine": "auto", "mesh_mode": "auto"}, (80, 125, "Fast")),
-            (True, True, 3_000_000, {"compute_engine": "auto", "mesh_mode": "auto"}, (240, 375, "Moderate")),
-            (True, True, 10_500_000, {"compute_engine": "auto", "mesh_mode": "uniform"}, (840, 1313, "Slow")),
-            (True, True, 25_600_000, {"compute_engine": "auto", "mesh_mode": "uniform"}, (2048, 3200, "Very slow")),
+            (True, True, 6_000_000, {"compute_engine": "auto", "mesh_mode": "uniform"}, (330, 510, "Moderate")),
+            (True, True, 6_000_000, {"compute_engine": "auto", "mesh_mode": "adaptive"}, (330, 510, "Moderate")),
+            (True, True, 6_000_000, {"compute_engine": "auto", "mesh_mode": "auto"}, (330, 510, "Moderate")),
+            (True, True, 1_000_000, {"compute_engine": "auto", "mesh_mode": "auto"}, (55, 85, "Fast")),
+            (True, True, 3_000_000, {"compute_engine": "auto", "mesh_mode": "auto"}, (165, 255, "Moderate")),
+            (True, True, 10_500_000, {"compute_engine": "auto", "mesh_mode": "uniform"}, (578, 893, "Slow")),
+            (True, True, 25_600_000, {"compute_engine": "auto", "mesh_mode": "uniform"}, (1408, 2176, "Very slow")),
+            (True, True, 10_000_000, {"compute_engine": "auto", "current_enabled": True}, (850, 1300, "Slow")),
             (True, False, 6_000_000, {"compute_engine": "auto", "mesh_mode": "uniform"}, (780, 1320, "Slow")),
             (False, False, 6_000_000, {"compute_engine": "fast_native", "mesh_mode": "uniform"}, (660, 1140, "Slow")),
             (True, True, 40_000, {"compute_engine": "auto"}, (14, 48, "Fast")),
@@ -2262,3 +2263,44 @@ class TestV053CouplingBundleAndWarmStart:
 
         # Ensure JSON serialization remains intact (no non-JSON fields leaked into summary)
         json.dumps(res)
+
+    def test_0_01mm_resolution_and_actionable_memory_error_handling(
+        self, sample_2layer_board_file, tmp_path, monkeypatch
+    ):
+        """Headless validate/run accept 0.01 mm resolution and format MemoryError cleanly."""
+        board = _make_board(sample_2layer_board_file, with_eco1=False)
+        val = headless_api.validate_job(
+            board,
+            {
+                "res": 0.01,
+                "steady_state": True,
+                "power_pads": {"U1.1": 1.0},
+                "area_mode": "active",
+                "area_margin_mm": 0.5,
+            },
+        )
+        assert val["valid"] is True
+        assert val["grid"]["requested_res_mm"] == pytest.approx(0.01)
+
+        def boom(*args, **kwargs):
+            raise MemoryError("Unable to allocate 357. MiB for an array with shape (93707920,)")
+
+        monkeypatch.setattr(headless_api, "run_simulation", boom)
+        res = headless_api.run_headless_simulation(
+            board,
+            {
+                "res": 2.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "power_pads": {"U1.1": 1.0},
+            },
+            out_dir=tmp_path / "oom_out",
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res["status"] == "error"
+        assert res["valid"] is False
+        assert res["errors"][0]["code"] == "OUT_OF_MEMORY"
+        msg = res["errors"][0]["message"]
+        assert "Out of memory while simulating" in msg
+        assert "Commit Limit" in msg or "paging file" in msg

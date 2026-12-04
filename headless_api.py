@@ -9,6 +9,7 @@ No GUI or ``wx`` modules are imported here.
 
 from dataclasses import asdict, is_dataclass
 import fnmatch
+import gc
 import inspect
 import json
 import math
@@ -107,6 +108,7 @@ from .simulation_core import (
     estimate_simulation_area as _estimate_simulation_area,
     estimate_solver_cost,
     estimate_solver_grid,
+    format_memory_error_message,
     normalize_via_fill,
     pad_target_layer_index as _pad_target_layer_index,
     resolve_convection_settings,
@@ -116,7 +118,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.5.4"
+PLUGIN_VERSION = "0.5.5"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -2755,26 +2757,51 @@ def run_headless_simulation(
     ):
         geometry_state = cached_context["geometry_state"]
     if geometry_state is None:
-        geometry_state = call_with_supported_kwargs(
-            build_geometry_state,
-            board=board,
-            copper_ids=copper_ids,
-            rows=rows,
-            cols=cols,
-            x_min=x_min,
-            y_min=y_min,
-            res=res,
-            settings=settings,
-            via_factor=k_cu / k_fr4,
-            pads_list=focus_pads,
-            optional_kwargs={
-                "via_plating_um": via_plating_um,
-                "via_fill": via_fill,
-                "k_cu": k_cu,
-                "k_fr4": k_fr4,
-            },
-        )
-        if cached_context is not None:
+        if cached_context is not None and grid.nodes >= 5_000_000:
+            cached_context.pop("geometry_state", None)
+            cached_context.pop("geometry_key", None)
+            gc.collect()
+        try:
+            geometry_state = call_with_supported_kwargs(
+                build_geometry_state,
+                board=board,
+                copper_ids=copper_ids,
+                rows=rows,
+                cols=cols,
+                x_min=x_min,
+                y_min=y_min,
+                res=res,
+                settings=settings,
+                via_factor=k_cu / k_fr4,
+                pads_list=focus_pads,
+                optional_kwargs={
+                    "via_plating_um": via_plating_um,
+                    "via_fill": via_fill,
+                    "k_cu": k_cu,
+                    "k_fr4": k_fr4,
+                },
+            )
+        except MemoryError as mem_exc:
+            return _json_clean({
+                "schema_version": SCHEMA_VERSION,
+                "command": "run",
+                "status": "error",
+                "valid": False,
+                "errors": [{
+                    "code": "OUT_OF_MEMORY",
+                    "message": format_memory_error_message(
+                        int(grid.nodes),
+                        int(rows),
+                        int(cols),
+                        int(layer_count),
+                        exc=mem_exc,
+                        current_enabled=bool(settings.get("current_enabled")),
+                        memory_mb_high=grid.memory_mb_high,
+                    ),
+                }],
+                "warnings": warnings,
+            })
+        if cached_context is not None and grid.nodes < 20_000_000:
             cached_context["geometry_state"] = geometry_state
             cached_context["geometry_key"] = geom_key
 
@@ -2865,14 +2892,37 @@ def run_headless_simulation(
     electrical_result = None
     electrical_config = None
     q_joule = None
+    q_joule_vis = None
+    has_joule_heating = False
+    need_joule_vis = out_dir is not None and (generate_plots or generate_html)
     q_base = Q
     base_q_func = Q_func
     electro_thermal_passes = 0
     initial_loss_w = 0.0
     coupled_loss_w = 0.0
 
-    def _apply_joule_heating(q_j: np.ndarray) -> None:
-        nonlocal Q, Q_func, q_base, base_q_func
+    def _apply_joule_heating(q_j: np.ndarray, *, can_consume_qj: bool = False) -> None:
+        nonlocal Q, Q_func, Q_sparse, q_base, base_q_func, q_joule_vis, has_joule_heating
+        has_joule_heating = bool(q_j is not None and np.any(q_j))
+        if not has_joule_heating:
+            q_joule_vis = None
+            return
+        if need_joule_vis:
+            q_joule_vis = q_j.astype(np.float32, copy=True) if N >= 2_000_000 else q_j
+        else:
+            q_joule_vis = None
+        if not has_pwl_sources and base_q_func is None:
+            sparse_pad_q = Q_sparse if Q_sparse is not None else _build_sparse_power_vector(
+                pad_sources, pad_contributions, N
+            )
+            if can_consume_qj and isinstance(q_j, np.ndarray) and q_j.dtype == np.float64:
+                Q = q_j
+            else:
+                Q = np.array(q_j, dtype=np.float64, copy=True)
+            if sparse_pad_q is not None:
+                sparse_pad_q.add_to(Q)
+            Q_sparse = None
+            return
         if q_base is None:
             q_base, base_q_func = _build_power_vector(pad_sources, pad_contributions, N)
         Q = q_base + q_j
@@ -2881,65 +2931,96 @@ def run_headless_simulation(
                 return _base(t) + _q_joule
             Q_func = q_func_with_joule
 
-    if settings.get("current_enabled"):
-        if terminals or buses:
-            electrical_config = call_with_supported_kwargs(
-                ElectricalConfig,
-                copper_ids=list(copper_ids),
-                rows=rows,
-                cols=cols,
-                x_min=x_min,
-                y_min=y_min,
-                res=res,
-                t_cu=t_cu,
-                layer_names={lid: layer_names[idx] for idx, lid in enumerate(copper_ids) if idx < len(layer_names)},
-                optional_kwargs={
-                    "via_plating_um": via_plating_um,
-                    "via_fill": via_fill,
-                    "ambient_c": amb,
-                    "gap_m": gap_m,
-                    "equipotential_pads": True,
-                },
-            )
-            electrical_result = call_with_supported_kwargs(
-                solve_electrical_heating,
-                board,
-                terminals,
-                electrical_config,
-                optional_kwargs={"equipotential_buses": buses or None},
-            )
-            if not electrical_result.valid:
-                return _json_clean({
-                    "schema_version": SCHEMA_VERSION,
-                    "command": "run",
-                    "status": "validation_error",
-                    "valid": False,
-                    "errors": [
-                        {"code": "ELECTRICAL_VALIDATION_ERROR", "message": msg}
-                        for msg in electrical_result.errors
-                    ],
-                    "warnings": warnings,
-                })
-            q_joule = electrical_result.q_joule
-            electro_thermal_passes = 1
-            initial_loss_w = float(electrical_result.total_loss_w)
-            coupled_loss_w = initial_loss_w
-            if np.any(q_joule):
-                _apply_joule_heating(q_joule)
-            electrical_summary = {
-                "total_loss_w": float(electrical_result.total_loss_w),
-                "electro_thermal_passes": electro_thermal_passes,
-                "initial_loss_w": initial_loss_w,
-                "coupled_loss_w": coupled_loss_w,
-                "warnings": list(electrical_result.warnings),
-                "nets": [_serialize_net_summary(item) for item in electrical_result.net_summaries],
-            }
-        else:
-            electrical_summary = {
-                "total_loss_w": 0.0,
-                "warnings": ["Current simulation enabled but no non-zero pad currents were configured."],
-                "nets": [],
-            }
+    try:
+        if settings.get("current_enabled"):
+            if terminals or buses:
+                electrical_config = call_with_supported_kwargs(
+                    ElectricalConfig,
+                    copper_ids=list(copper_ids),
+                    rows=rows,
+                    cols=cols,
+                    x_min=x_min,
+                    y_min=y_min,
+                    res=res,
+                    t_cu=t_cu,
+                    layer_names={lid: layer_names[idx] for idx, lid in enumerate(copper_ids) if idx < len(layer_names)},
+                    optional_kwargs={
+                        "via_plating_um": via_plating_um,
+                        "via_fill": via_fill,
+                        "ambient_c": amb,
+                        "gap_m": gap_m,
+                        "equipotential_pads": True,
+                    },
+                )
+                electrical_result = call_with_supported_kwargs(
+                    solve_electrical_heating,
+                    board,
+                    terminals,
+                    electrical_config,
+                    optional_kwargs={
+                        "equipotential_buses": buses or None,
+                        "keep_bundle": N < 10_000_000,
+                    },
+                )
+                if not electrical_result.valid:
+                    return _json_clean({
+                        "schema_version": SCHEMA_VERSION,
+                        "command": "run",
+                        "status": "validation_error",
+                        "valid": False,
+                        "errors": [
+                            {"code": "ELECTRICAL_VALIDATION_ERROR", "message": msg}
+                            for msg in electrical_result.errors
+                        ],
+                        "warnings": warnings,
+                    })
+                if N >= 10_000_000:
+                    electrical_result.prepared_bundle = None
+                    electrical_result.potentials_by_net = None
+                q_joule = electrical_result.q_joule
+                electro_thermal_passes = 1
+                initial_loss_w = float(electrical_result.total_loss_w)
+                coupled_loss_w = initial_loss_w
+                can_consume_qj = N >= 5_000_000
+                if q_joule is not None and np.any(q_joule):
+                    _apply_joule_heating(q_joule, can_consume_qj=can_consume_qj)
+                    if can_consume_qj and not has_pwl_sources:
+                        electrical_result.q_joule = None
+                        q_joule = None
+                electrical_summary = {
+                    "total_loss_w": initial_loss_w,
+                    "electro_thermal_passes": electro_thermal_passes,
+                    "initial_loss_w": initial_loss_w,
+                    "coupled_loss_w": coupled_loss_w,
+                    "warnings": list(electrical_result.warnings),
+                    "nets": [_serialize_net_summary(item) for item in electrical_result.net_summaries],
+                }
+            else:
+                electrical_summary = {
+                    "total_loss_w": 0.0,
+                    "warnings": ["Current simulation enabled but no non-zero pad currents were configured."],
+                    "nets": [],
+                }
+    except MemoryError as mem_exc:
+        return _json_clean({
+            "schema_version": SCHEMA_VERSION,
+            "command": "run",
+            "status": "error",
+            "valid": False,
+            "errors": [{
+                "code": "OUT_OF_MEMORY",
+                "message": format_memory_error_message(
+                    int(N),
+                    int(rows),
+                    int(cols),
+                    int(layer_count),
+                    exc=mem_exc,
+                    current_enabled=True,
+                    memory_mb_high=grid.memory_mb_high,
+                ),
+            }],
+            "warnings": warnings,
+        })
 
     if Q is None and Q_func is None:
         if use_compact_path and SparsePowerVector is not None:
@@ -3053,6 +3134,16 @@ def run_headless_simulation(
                     mf_kwargs = {}
                     if solver_heatsink_model is not None:
                         mf_kwargs["heatsink_model"] = solver_heatsink_model
+                    if (
+                        steady_state
+                        and Q_func is None
+                        and solver_power is Q
+                        and Q is not None
+                        and not has_pwl_sources
+                        and N > 1_000_000
+                        and _supports_kwarg(run_simulation_matrix_free, "consume_q")
+                    ):
+                        mf_kwargs["consume_q"] = True
                     return run_simulation_matrix_free(
                         config,
                         K_matrix,
@@ -3181,8 +3272,7 @@ def run_headless_simulation(
             and electrical_result is not None
             and electrical_result.valid
             and initial_loss_w > 0.0
-            and q_joule is not None
-            and np.any(q_joule)
+            and has_joule_heating
             and not getattr(result, "aborted", False)
             and (float(np.max(result.T)) - amb) > 5.0
             and _supports_kwarg(solve_electrical_heating, "temperature_field")
@@ -3194,6 +3284,7 @@ def run_headless_simulation(
                 et_optional_kwargs = {
                     "equipotential_buses": buses or None,
                     "temperature_field": result.T,
+                    "keep_bundle": N < 10_000_000,
                 }
                 if prepared_bundle is not None:
                     et_optional_kwargs["prepared_bundle"] = prepared_bundle
@@ -3211,14 +3302,24 @@ def run_headless_simulation(
                 loss_prev = coupled_loss_w
                 loss_new = float(next_electrical.total_loss_w)
                 electrical_result = next_electrical
-                next_bundle = getattr(next_electrical, "prepared_bundle", None)
-                if next_bundle is not None:
-                    prepared_bundle = next_bundle
-                prev_potentials = getattr(next_electrical, "potentials_by_net", None)
+                if N >= 10_000_000:
+                    electrical_result.prepared_bundle = None
+                    electrical_result.potentials_by_net = None
+                    prepared_bundle = None
+                    prev_potentials = None
+                else:
+                    next_bundle = getattr(next_electrical, "prepared_bundle", None)
+                    if next_bundle is not None:
+                        prepared_bundle = next_bundle
+                    prev_potentials = getattr(next_electrical, "potentials_by_net", None)
                 coupled_loss_w = loss_new
                 electro_thermal_passes = pass_idx
                 q_joule = electrical_result.q_joule
-                _apply_joule_heating(q_joule)
+                can_consume_qj = N >= 5_000_000
+                _apply_joule_heating(q_joule, can_consume_qj=can_consume_qj)
+                if can_consume_qj and not has_pwl_sources:
+                    electrical_result.q_joule = None
+                    q_joule = None
                 result = _solve_thermal_once()
                 if getattr(result, "aborted", False):
                     break
@@ -3245,7 +3346,7 @@ def run_headless_simulation(
                 warnings.append({"code": "ELECTRO_THERMAL_NONCONVERGENCE", "message": msg})
 
             electrical_summary = {
-                "total_loss_w": float(electrical_result.total_loss_w),
+                "total_loss_w": float(coupled_loss_w),
                 "electro_thermal_passes": int(electro_thermal_passes),
                 "initial_loss_w": float(initial_loss_w),
                 "coupled_loss_w": float(coupled_loss_w),
@@ -3283,10 +3384,39 @@ def run_headless_simulation(
                     heatsink_model=solver_heatsink_model,
                     joule_loss_w=joule_loss_w,
                 )
+    except MemoryError as mem_exc:
+        return _json_clean({
+            "schema_version": SCHEMA_VERSION,
+            "command": "run",
+            "status": "error",
+            "valid": False,
+            "errors": [{
+                "code": "OUT_OF_MEMORY",
+                "message": format_memory_error_message(
+                    int(N),
+                    int(rows),
+                    int(cols),
+                    int(layer_count),
+                    exc=mem_exc,
+                    current_enabled=bool(settings.get("current_enabled")),
+                    memory_mb_high=grid.memory_mb_high,
+                ),
+            }],
+            "warnings": warnings,
+        })
     finally:
         if K_matrix is not None and hasattr(K_matrix, "clear_caches"):
             K_matrix.clear_caches()
         clear_native_scratch()
+        Q = None
+        q_base = None
+        Q_sparse = None
+        if N >= 20_000_000:
+            K_matrix = None
+            C = None
+            b = None
+            hA = None
+            gc.collect()
 
     result.k_norm_info.update({
         **grid_info,
@@ -3396,15 +3526,15 @@ def run_headless_simulation(
                 else None
             )
             q_joule_3d = (
-                np.asarray(q_joule, dtype=np.float64).reshape((layer_count, rows, cols))
-                if (q_joule is not None and np.any(q_joule))
+                np.asarray(q_joule_vis).reshape((layer_count, rows, cols))
+                if (q_joule_vis is not None and np.any(q_joule_vis))
                 else None
             )
 
-            if q_joule is not None and np.any(q_joule):
+            if q_joule_vis is not None and np.any(q_joule_vis):
                 joule_map_path = call_with_supported_kwargs(
                     save_joule_loss_map,
-                    q_joule,
+                    q_joule_vis,
                     layer_count=layer_count,
                     rows=rows,
                     cols=cols,
@@ -3460,8 +3590,8 @@ def run_headless_simulation(
                 else None
             )
             q_joule_3d = (
-                np.asarray(q_joule, dtype=np.float64).reshape((layer_count, rows, cols))
-                if (q_joule is not None and np.any(q_joule))
+                np.asarray(q_joule_vis).reshape((layer_count, rows, cols))
+                if (q_joule_vis is not None and np.any(q_joule_vis))
                 else None
             )
 

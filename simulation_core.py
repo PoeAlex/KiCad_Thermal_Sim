@@ -216,24 +216,30 @@ def estimate_solver_cost(
     def _ceil_mb(mb_per_million: int) -> int:
         return (nodes * mb_per_million + 999_999) // 1_000_000
 
+    current_enabled = bool(settings.get("current_enabled", False))
     if fast_engine:
         if compact_enabled and mg_enabled:
-            # Calibrated against real-world measurements (6M -> ~0.5-0.75 GB,
-            # 25.6M -> ~2.0 GB solver RSS on Windows/Linux).
-            memory_low = _ceil_mb(80)
-            memory_high = _ceil_mb(125)
+            # Calibrated against real-world v0.5.5 measurements:
+            # - Thermal-only 93.7M nodes -> 5.0 GiB Peak RSS (~54 MB/M)
+            # - Coupled Current Heating 21.1M nodes -> 1.79 GiB Peak RSS (~87 MB/M)
+            if current_enabled:
+                memory_low = _ceil_mb(85)
+                memory_high = _ceil_mb(130)
+            else:
+                memory_low = _ceil_mb(55)
+                memory_high = _ceil_mb(85)
             thresholds = (2_000_000, 8_000_000, 20_000_000)
         elif mg_enabled:
-            memory_low = _ceil_mb(130)
-            memory_high = _ceil_mb(220)
+            memory_low = _ceil_mb(160 if current_enabled else 130)
+            memory_high = _ceil_mb(265 if current_enabled else 220)
             thresholds = (800_000, 3_000_000, 8_000_000)
         else:
-            memory_low = _ceil_mb(110)
-            memory_high = _ceil_mb(190)
+            memory_low = _ceil_mb(140 if current_enabled else 110)
+            memory_high = _ceil_mb(235 if current_enabled else 190)
             thresholds = (500_000, 2_000_000, 7_000_000)
     else:
-        memory_low = _ceil_mb(350)
-        memory_high = _ceil_mb(1200)
+        memory_low = _ceil_mb(380 if current_enabled else 350)
+        memory_high = _ceil_mb(1250 if current_enabled else 1200)
         thresholds = (150_000, 500_000, 1_000_000)
 
     if nodes < thresholds[0]:
@@ -245,6 +251,47 @@ def estimate_solver_cost(
     else:
         runtime = "Very slow"
     return memory_low, memory_high, runtime
+
+
+def format_memory_error_message(
+    nodes: int,
+    rows: int,
+    cols: int,
+    layer_count: int,
+    exc: Optional[BaseException] = None,
+    *,
+    current_enabled: bool = False,
+    memory_mb_high: Optional[int] = None,
+) -> str:
+    """Return an actionable out-of-memory message with concrete mitigation steps."""
+    nodes_val = max(0, int(nodes))
+    est_mb = (
+        int(memory_mb_high)
+        if memory_mb_high is not None and int(memory_mb_high) > 0
+        else max(1, (nodes_val * 85 + 999_999) // 1_000_000)
+    )
+    est_gib = est_mb / 1024.0
+    lines = [
+        f"Out of memory while simulating {nodes_val:,} nodes "
+        f"({int(layer_count)} layers x {int(rows)} x {int(cols)}).",
+        f"Estimated peak memory/commit requirement: ~{est_gib:.1f} GiB ({est_mb:,} MB).",
+    ]
+    if exc is not None:
+        detail = str(exc).strip()
+        if detail:
+            lines.append(f"Allocator detail: {detail}")
+    lines.extend([
+        "",
+        "Recommended fixes:",
+        "- Increase target cell size (coarser resolution) or lower the compute budget / max solver nodes.",
+        "- Enable 'Limit simulation area' (area_mode='active') to crop to active heat sources and current paths.",
+        "- On Windows, verify 64-bit KiCad/Python and increase the Windows Virtual Memory paging file (Commit Limit).",
+    ])
+    if current_enabled:
+        lines.append(
+            "- Current Heating adds electrical solver memory; try coarser resolution or disable electro-thermal coupling."
+        )
+    return "\n".join(lines)
 
 
 def bbox_bounds_mm(bbox: Any) -> Tuple[float, float, float, float]:

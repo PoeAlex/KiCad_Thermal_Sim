@@ -26,7 +26,7 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - Optional **DC current-flow heating** with Pad-to-Pad flows (`1->1`, `1->N`, `N->M`), **Equipotential** natural copper current sharing, sub-grid narrow trace resistance correction, and **2-pass electro-thermal coupling** ($\rho_{\text{Cu}}(T)$), accelerated by Geometric-Aggregation Multigrid PCG, per-net tight 2D bounding-box cropping, parallel multi-net solving, and coupling-pass geometry bundle reuse with potential warm-start.
 - **Convection** to ambient on top and bottom outer surfaces.
 - Optional **Thermal Pad (`User.Eco1`)** geometry with **Fixed temperature** (exact energy balance against `pad_sink_temp_c`) or **Dynamic heatsink (0D)** ($R_{\text{th}}$, mass/material presets, live $C_{\text{hs}}$ & $\tau$, plus **Heatsink Temp** and **Heat Removal Split** in reports).
-- **Calibrated RAM & runtime estimates** across Compact Native C++ and Legacy solver modes (~80–125 MB per 1M nodes; 25M+ nodes in ~2 GB RAM).
+- **Calibrated RAM & runtime estimates** across Compact Native C++ and Legacy solver modes (~55–85 MB per 1M thermal nodes, ~85–130 MB/M with Current Heating; 93.7M nodes in ~5.0 GB RAM).
 - **Fast scanline zone polygon rasterization** and **continuous cancellable progress** (with elapsed time and English phase ETA) across both **Preview** and **Run**.
 - Current-path diagnostics: Euclidean ($\sqrt{I_x^2 + I_y^2}$) copper current density (`A/mm²`) with `P99` & peak metrics, per-layer loss & density breakdown, effective resistance, equivalent voltage drop, terminal current sharing (`Share %`) & potentials (`mV`), **Top Vias by Current** (with `Peak Gap` & barrel `A/mm²` overload diagnostics), **Joule loss map**, and **Current density map (`A/mm²`)**.
 - Per-pad **Thermal Resistance (`R_th` / `Z_th(t)`)** reporting in both HTML reports and `summary.json` (`R_th,eff`, `R_th,peak`, `R_th,pad->sink`, housing-cooled `R_th,Top->Bot` / `R_th,TIM` split, and exact isolated `R_th,self` + `Coupling ΔT` thermal crosstalk).
@@ -118,13 +118,13 @@ Shows detected copper layers with thicknesses and dielectric gaps parsed from th
 - **Steady-state (final temperature)** - solves $K \cdot T = Q + b$ directly in a single solve for constant heat sources (with FMG warm start and live PCG convergence progress), skipping transient time stepping and solving million-node multilayer PCBs in ~1–5 seconds. Disable this option for transient analysis or time-varying PWL profiles.
 - **Duration (sec)** - total simulated time in transient mode. Transient BDF2 uses geometric multi-phase time stepping (`Auto`, 5–8x faster on long transients), linear PCG warm-start extrapolation, and lossless early steady-state stop when temperatures have converged.
 - **Ambient Temp (C)** - reference temperature. Results are relative to ambient.
-- **Target Cell Size (mm)** - desired spatial grid size. Smaller values improve hotspot and trace localization but increase runtime.
+- **Target Cell Size (mm)** - desired spatial grid size (`0.01`–`10.0 mm` in the GUI). Smaller values improve hotspot and trace localization but increase runtime.
 - **Compute Budget** - based on total solver nodes across all copper layers, with an **85% auto-coarsening target** when a requested resolution exceeds the budget:
   - **Fast** - up to **1M** nodes
   - **Balanced** (default) - up to **3M** nodes
   - **Detailed** - up to **8M** nodes
   - **Very detailed** - up to **16M** nodes
-  - **Custom** - explicit upper limit up to **400M** nodes (~80–125 MB per 1M nodes with the Compact Native C++ core; values above 25M can use several GB of RAM)
+  - **Custom** - explicit upper limit up to **400M** nodes (~55–85 MB per 1M thermal nodes with the Compact Native C++ core, ~85–130 MB/M with Current Heating; values above 25M can use several GB of RAM)
 
 The live estimate shows requested versus actual cell size, grid dimensions, total nodes, approximate resolvable feature size, calibrated memory range, and a relative runtime class. For large boards, ThermalSim automatically coarsens the requested cell size toward 85% of the selected budget so you keep most of your chosen detail while staying within limits. The report records the requested and actual resolution, compute budget, and simulated board fraction.
 

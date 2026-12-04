@@ -1771,3 +1771,29 @@ class TestSolverV048Controls:
         )
         assert dlg_plating.get_values()["via_plating_um"] == 35.0
         assert dlg_plating.solver_pane.IsExpanded()
+
+    def test_resolution_supports_0_01_mm_and_three_digits(self, monkeypatch):
+        import wx
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        digits_seen = []
+        orig_set_digits = wx.SpinCtrlDouble.SetDigits
+
+        def spy_set_digits(ctrl, digits):
+            digits_seen.append(digits)
+            return orig_set_digits(ctrl, digits)
+
+        monkeypatch.setattr(wx.SpinCtrlDouble, "SetDigits", spy_set_digits)
+
+        dlg = SettingsDialog(
+            None, 1, 0.5, ["F.Cu", "B.Cu"],
+            defaults={"res": 0.01},
+        )
+        assert dlg.res_input._min == pytest.approx(0.01)
+        assert dlg.res_input._max == pytest.approx(10.0)
+        assert 3 in digits_seen
+        assert "0.01" in dlg.res_input.GetToolTipText()
+        assert dlg.get_values()["res"] == pytest.approx(0.01)
+
+        dlg.res_input.SetValue(0.025)
+        assert dlg.get_values()["res"] == pytest.approx(0.025)

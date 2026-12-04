@@ -8,6 +8,7 @@ losses into a thermal heat-source vector.
 
 import concurrent.futures
 from dataclasses import dataclass, field
+import gc
 import math
 import os
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -373,6 +374,8 @@ class ElectricalResult:
     @property
     def total_loss_w(self) -> float:
         """Return total Joule loss over all solved nets."""
+        if self.q_joule is None or self.q_joule.size == 0:
+            return float(sum(float(item.total_loss_w) for item in self.net_summaries))
         return float(np.sum(self.q_joule))
 
 
@@ -448,6 +451,7 @@ def solve_electrical_heating(
     prepared_bundle: Optional[ElectricalGeometryBundle] = None,
     initial_potentials: Optional[Dict[str, np.ndarray]] = None,
     max_workers: Optional[int] = None,
+    keep_bundle: Optional[bool] = None,
 ) -> ElectricalResult:
     """
     Solve electrical DC current flow and return Joule heat per thermal node.
@@ -490,7 +494,7 @@ def solve_electrical_heating(
     warnings: List[str] = []
     summaries: List[ElectricalNetSummary] = []
 
-    sigma_grid: Optional[np.ndarray] = None
+    t_arr: Optional[np.ndarray] = None
     if temperature_field is not None:
         t_arr = np.asarray(temperature_field, dtype=np.float64)
         if t_arr.ndim == 1 and t_arr.size == total_nodes:
@@ -500,11 +504,6 @@ def solve_electrical_heating(
                 f"temperature_field shape {t_arr.shape} does not match expected "
                 f"{(layer_count, config.rows, config.cols)}."
             )
-        rho_local = np.maximum(
-            float(config.rho_cu) * (1.0 + 0.00393 * (t_arr - 20.0)),
-            1e-20,
-        )
-        sigma_grid = 1.0 / rho_local
 
     active_terms = [t for t in terminals if abs(float(t.current_a)) > 0.0]
     active_buses = [b for b in (equipotential_buses or []) if abs(float(b.total_current_a)) > 0.0]
@@ -601,8 +600,11 @@ def solve_electrical_heating(
 
     ordered_nets = list(dict.fromkeys(list(terms_by_net.keys()) + list(buses_by_net.keys())))
     total_nets = max(1, len(ordered_nets))
+    retain_bundle = (total_nodes < 10_000_000) if keep_bundle is None else bool(keep_bundle)
+    full_board_per_net = total_nodes < 2_000_000
     current_density_map: Optional[np.ndarray] = None
-    potentials_by_net: Dict[str, np.ndarray] = {}
+    potentials_by_net: Optional[Dict[str, np.ndarray]] = {} if retain_bundle else None
+    grid_shape = (layer_count, config.rows, config.cols)
 
     def _solve_net_for_key(net_key: str) -> ElectricalResult:
         return _solve_one_net(
@@ -618,7 +620,8 @@ def solve_electrical_heating(
             buses=buses_by_net.get(net_key, []),
             width_scale=bundle.width_scales.get(net_key),
             via_records=bundle.via_records.get(net_key, []),
-            sigma_grid=sigma_grid,
+            sigma_grid=None,
+            temperature_field=t_arr,
             planar_mask=bundle.planar_masks.get(net_key),
             via_owner=bundle.via_owner_maps.get(net_key),
             initial_potentials=(
@@ -626,7 +629,57 @@ def solve_electrical_heating(
                 if initial_potentials is not None
                 else None
             ),
+            full_board_outputs=full_board_per_net,
         )
+
+    def _release_net_bundle_arrays(net_key: str) -> None:
+        if retain_bundle or bundle is prepared_bundle:
+            return
+        bundle.net_masks.pop(net_key, None)
+        bundle.via_masks.pop(net_key, None)
+        bundle.via_g_maps.pop(net_key, None)
+        bundle.width_scales.pop(net_key, None)
+        bundle.planar_masks.pop(net_key, None)
+        bundle.via_owner_maps.pop(net_key, None)
+
+    def _merge_net_result(net_key: str, res_obj: ElectricalResult) -> None:
+        nonlocal current_density_map
+        q_sparse = getattr(res_obj, "_q_sparse", None)
+        if q_sparse is not None:
+            g_idx, q_vals = q_sparse
+            if g_idx.size:
+                q_total[g_idx] += q_vals
+            res_obj._q_sparse = None
+        elif res_obj.q_joule is not None and res_obj.q_joule.size == total_nodes:
+            np.add(q_total, res_obj.q_joule, out=q_total)
+            res_obj.q_joule = np.empty(0, dtype=np.float64)
+
+        j_crop = getattr(res_obj, "_j_crop", None)
+        if j_crop is not None:
+            r0_j, r1_j, c0_j, c1_j, j_sub = j_crop
+            if j_sub.size and np.any(j_sub):
+                if current_density_map is None:
+                    current_density_map = np.zeros(grid_shape, dtype=np.float32)
+                np.maximum(
+                    current_density_map[:, r0_j:r1_j, c0_j:c1_j],
+                    j_sub,
+                    out=current_density_map[:, r0_j:r1_j, c0_j:c1_j],
+                )
+            res_obj._j_crop = None
+        elif res_obj.current_density_map is not None:
+            if current_density_map is None:
+                current_density_map = res_obj.current_density_map.copy()
+            else:
+                np.maximum(
+                    current_density_map,
+                    res_obj.current_density_map,
+                    out=current_density_map,
+                )
+            res_obj.current_density_map = None
+
+        if potentials_by_net is not None and res_obj.potentials_by_net:
+            potentials_by_net.update(res_obj.potentials_by_net)
+        res_obj.potentials_by_net = None
 
     if max_workers is None:
         workers = min(len(ordered_nets), os.cpu_count() or 1, 8)
@@ -658,8 +711,12 @@ def solve_electrical_heating(
             )
             copper_mask = bundle.net_masks.get(key)
             if copper_mask is None or not np.any(copper_mask):
+                _release_net_bundle_arrays(key)
                 continue
-            results_by_key[key] = _solve_net_for_key(key)
+            net_res = _solve_net_for_key(key)
+            _release_net_bundle_arrays(key)
+            _merge_net_result(key, net_res)
+            results_by_key[key] = net_res
     else:
         tracker.emit(
             50,
@@ -675,13 +732,16 @@ def solve_electrical_heating(
                 copper_mask = bundle.net_masks.get(key)
                 if copper_mask is None or not np.any(copper_mask):
                     completed_count += 1
+                    _release_net_bundle_arrays(key)
                     continue
                 fut = executor.submit(_solve_net_for_key, key)
                 future_to_info[fut] = (key, net_label)
             try:
                 for fut in concurrent.futures.as_completed(future_to_info):
                     key, net_label = future_to_info[fut]
-                    results_by_key[key] = fut.result()
+                    net_res = fut.result()
+                    _release_net_bundle_arrays(key)
+                    results_by_key[key] = net_res
                     completed_count += 1
                     tracker.emit(
                         50 + int(50 * completed_count / total_nets),
@@ -693,6 +753,10 @@ def solve_electrical_heating(
                 for pending in future_to_info:
                     pending.cancel()
                 raise
+        for key in ordered_nets:
+            net_res = results_by_key.get(key)
+            if net_res is not None:
+                _merge_net_result(key, net_res)
 
     for key in ordered_nets:
         result = results_by_key.get(key)
@@ -700,17 +764,12 @@ def solve_electrical_heating(
             net_label = net_display.get(key, key)
             errors.append(f"Net {net_label} has no mapped copper.")
             continue
-        q_total += result.q_joule
         summaries.extend(result.net_summaries)
         warnings.extend(result.warnings)
         errors.extend(result.errors)
-        if result.current_density_map is not None:
-            if current_density_map is None:
-                current_density_map = result.current_density_map.copy()
-            else:
-                np.maximum(current_density_map, result.current_density_map, out=current_density_map)
-        if result.potentials_by_net:
-            potentials_by_net.update(result.potentials_by_net)
+
+    if not retain_bundle and total_nodes >= 10_000_000:
+        gc.collect()
 
     tracker.emit(100, 100, "Electrical solve complete.", force=True)
     return ElectricalResult(
@@ -719,7 +778,7 @@ def solve_electrical_heating(
         warnings,
         errors,
         current_density_map=current_density_map,
-        prepared_bundle=bundle,
+        prepared_bundle=bundle if retain_bundle else None,
         potentials_by_net=potentials_by_net,
     )
 
@@ -761,12 +820,14 @@ def _solve_one_net(
     planar_mask: Optional[np.ndarray] = None,
     via_owner: Optional[np.ndarray] = None,
     initial_potentials: Optional[np.ndarray] = None,
+    full_board_outputs: bool = True,
+    temperature_field: Optional[np.ndarray] = None,
 ) -> ElectricalResult:
-    """Solve one isolated net and return a full-size heat vector."""
+    """Solve one isolated net and return a full-size (or cropped) heat vector."""
     layer_count = len(config.copper_ids)
     rc = config.rows * config.cols
     total_nodes = layer_count * rc
-    q_full = np.zeros(total_nodes, dtype=np.float64)
+    q_full = np.zeros(total_nodes, dtype=np.float64) if full_board_outputs else np.empty(0, dtype=np.float64)
     errors: List[str] = []
     warnings: List[str] = []
 
@@ -788,7 +849,16 @@ def _solve_one_net(
     width_sub = width_scale[:, r0:r1, c0:c1] if width_scale is not None else None
     planar_sub = planar_mask[:, r0:r1, c0:c1] if planar_mask is not None else None
     via_owner_sub = via_owner[:, r0:r1, c0:c1] if via_owner is not None else None
-    sigma_sub = sigma_grid[:, r0:r1, c0:c1] if sigma_grid is not None else None
+    if sigma_grid is not None:
+        sigma_sub = sigma_grid[:, r0:r1, c0:c1]
+    elif temperature_field is not None:
+        t_sub = temperature_field[:, r0:r1, c0:c1]
+        sigma_sub = 1.0 / np.maximum(
+            float(config.rho_cu) * (1.0 + 0.00393 * (t_sub - 20.0)),
+            1e-20,
+        )
+    else:
+        sigma_sub = None
 
     sub_rows = r1 - r0
     sub_cols = c1 - c0
@@ -1037,7 +1107,8 @@ def _solve_one_net(
         np.add.at(q_nodes, edge_i, 0.5 * p_edge)
         np.add.at(q_nodes, edge_j, 0.5 * p_edge)
 
-    q_full[global_indices] = q_nodes
+    if full_board_outputs:
+        q_full[global_indices] = q_nodes
     total_loss = float(np.sum(q_nodes))
 
     # Euclidean current density (A/mm^2) from separate in-plane X and Y edge components
@@ -1067,8 +1138,11 @@ def _solve_one_net(
     j_nodes = (i_mag / area_mm2).astype(np.float32)
     current_density_sub = np.zeros(copper_sub.shape, dtype=np.float32)
     current_density_sub.reshape(-1)[local_indices] = j_nodes
-    current_density_a_mm2 = np.zeros(copper_mask.shape, dtype=np.float32)
-    current_density_a_mm2[:, r0:r1, c0:c1] = current_density_sub
+    if full_board_outputs:
+        current_density_a_mm2 = np.zeros(copper_mask.shape, dtype=np.float32)
+        current_density_a_mm2[:, r0:r1, c0:c1] = current_density_sub
+    else:
+        current_density_a_mm2 = None
     max_current_density_a_mm2 = float(np.max(j_nodes)) if j_nodes.size else 0.0
     j_nonzero = j_nodes[j_nodes > 0.0]
     p99_current_density_a_mm2 = (
@@ -1350,7 +1424,7 @@ def _solve_one_net(
             f"Net {net_name} has {comp_count} mapped copper islands; "
             "only islands with current terminals affect Joule heating."
         )
-    return ElectricalResult(
+    res_obj = ElectricalResult(
         q_full,
         [summary],
         warnings,
@@ -1358,6 +1432,10 @@ def _solve_one_net(
         current_density_map=current_density_a_mm2,
         potentials_by_net={net_key: potentials_super},
     )
+    if not full_board_outputs:
+        res_obj._q_sparse = (global_indices, q_nodes)
+        res_obj._j_crop = (r0, r1, c0, c1, current_density_sub)
+    return res_obj
 
 
 def _relative_residual(

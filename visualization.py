@@ -24,10 +24,27 @@ import pcbnew
 
 def _downsample_layer_block_max(layer, stride):
     """Downsample a 2D temperature array via hotspot-preserving block-max pooling."""
-    arr = np.asarray(layer, dtype=np.float64)
+    arr = np.asarray(layer)
+    if arr.dtype == np.bool_:
+        rows, cols = arr.shape
+        if stride <= 1 or rows == 0 or cols == 0:
+            return arr.astype(np.float64)
+        out_rows = (rows + stride - 1) // stride
+        out_cols = (cols + stride - 1) // stride
+        pad_rows = out_rows * stride - rows
+        pad_cols = out_cols * stride - cols
+        if pad_rows == 0 and pad_cols == 0:
+            return arr.reshape(out_rows, stride, out_cols, stride).any(axis=(1, 3)).astype(np.float64)
+        padded = np.zeros((out_rows * stride, out_cols * stride), dtype=bool)
+        padded[:rows, :cols] = arr
+        return padded.reshape(out_rows, stride, out_cols, stride).any(axis=(1, 3)).astype(np.float64)
+
+    if arr.dtype != np.float32 and arr.dtype != np.float64:
+        arr = np.asarray(arr, dtype=np.float64)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
     rows, cols = arr.shape
     if stride <= 1 or rows == 0 or cols == 0:
-        return arr
+        return np.asarray(arr, dtype=np.float64)
 
     out_rows = (rows + stride - 1) // stride
     out_cols = (cols + stride - 1) // stride
@@ -37,18 +54,19 @@ def _downsample_layer_block_max(layer, stride):
     finite = np.isfinite(arr)
     all_finite = bool(np.all(finite))
     if all_finite and pad_rows == 0 and pad_cols == 0:
-        return arr.reshape(out_rows, stride, out_cols, stride).max(axis=(1, 3))
+        pooled = arr.reshape(out_rows, stride, out_cols, stride).max(axis=(1, 3))
+        return np.asarray(pooled, dtype=np.float64)
 
-    padded = np.full((out_rows * stride, out_cols * stride), -np.inf, dtype=np.float64)
+    padded = np.full((out_rows * stride, out_cols * stride), -np.inf, dtype=work_dtype)
     if all_finite:
         padded[:rows, :cols] = arr
     else:
-        padded[:rows, :cols] = np.where(finite, arr, -np.inf)
+        padded[:rows, :cols] = np.where(finite, arr, work_dtype(-np.inf))
 
     pooled = padded.reshape(out_rows, stride, out_cols, stride).max(axis=(1, 3))
     if not all_finite:
         pooled = np.where(np.isfinite(pooled), pooled, np.nan)
-    return pooled
+    return np.asarray(pooled, dtype=np.float64)
 
 
 def _downsample_for_plot(layer, max_plot_dim=800):
@@ -316,7 +334,9 @@ def build_interactive_heatmap_payload(
     }
 
     if current_density_map is not None:
-        j_arr = np.asarray(current_density_map, dtype=np.float64)
+        j_arr = np.asarray(current_density_map)
+        if not np.issubdtype(j_arr.dtype, np.floating):
+            j_arr = np.asarray(j_arr, dtype=np.float64)
         if j_arr.ndim == 2:
             j_arr = j_arr[np.newaxis, :, :]
         if j_arr.shape == (layer_count, rows, cols):
@@ -335,24 +355,26 @@ def build_interactive_heatmap_payload(
             payload["current_density_max"] = round(j_max, 4)
 
     if joule_loss_map is not None:
-        q_arr = np.asarray(joule_loss_map, dtype=np.float64)
+        q_arr = np.asarray(joule_loss_map)
+        if not np.issubdtype(q_arr.dtype, np.floating):
+            q_arr = np.asarray(q_arr, dtype=np.float64)
         if q_arr.ndim == 1 and q_arr.size == layer_count * rows * cols:
             q_arr = q_arr.reshape((layer_count, rows, cols))
         elif q_arr.ndim == 2:
             q_arr = q_arr[np.newaxis, :, :]
         if q_arr.shape == (layer_count, rows, cols):
             cell_area_mm2 = max(orig_res_mm * orig_res_mm, 1e-9)
-            q_mw_mm2 = q_arr * 1000.0 / cell_area_mm2
-            q_nz = q_mw_mm2[np.isfinite(q_mw_mm2) & (q_mw_mm2 > 0.0)]
-            q_max = float(np.max(q_nz)) if q_nz.size > 0 else 0.0
-            q_p99 = float(np.percentile(q_nz, 99.0)) if q_nz.size > 0 else 0.0
+            scale_mw_mm2 = 1000.0 / cell_area_mm2
+            q_nz = q_arr[np.isfinite(q_arr) & (q_arr > 0.0)]
+            q_max = float(np.max(q_nz)) * scale_mw_mm2 if q_nz.size > 0 else 0.0
+            q_p99 = float(np.percentile(q_nz, 99.0)) * scale_mw_mm2 if q_nz.size > 0 else 0.0
             if q_p99 <= 0.0:
                 q_p99 = q_max
             q_layers = []
             for index in visible_indices:
-                q_layer = q_mw_mm2[index]
-                disp_q = _downsample_layer_block_max(q_layer, stride) if downsampled else q_layer
-                q_layers.append(_layer_to_json_2d(disp_q, decimals=4))
+                q_layer = q_arr[index]
+                disp_q = _downsample_layer_block_max(q_layer, stride) if downsampled else np.asarray(q_layer, dtype=np.float64)
+                q_layers.append(_layer_to_json_2d(disp_q * scale_mw_mm2, decimals=4))
             payload["joule_loss_layers"] = q_layers
             payload["joule_loss_p99"] = round(q_p99, 4)
             payload["joule_loss_max"] = round(q_max, 4)
@@ -518,7 +540,9 @@ def save_joule_loss_map(
     """
     if q_joule is None:
         return None
-    q_arr = np.asarray(q_joule, dtype=np.float64)
+    q_arr = np.asarray(q_joule)
+    if not np.issubdtype(q_arr.dtype, np.floating):
+        q_arr = np.asarray(q_arr, dtype=np.float64)
     if layer_names is None and isinstance(layer_count, (list, tuple)):
         layer_names = list(layer_count)
         layer_count = None
@@ -655,7 +679,9 @@ def save_current_density_map(current_density_map, layer_names, out_dir=None, cop
     """
     if current_density_map is None:
         return None
-    j_arr = np.asarray(current_density_map, dtype=np.float64)
+    j_arr = np.asarray(current_density_map)
+    if not np.issubdtype(j_arr.dtype, np.floating):
+        j_arr = np.asarray(j_arr, dtype=np.float64)
     if j_arr.ndim == 2:
         j_arr = j_arr[np.newaxis, :, :]
     if j_arr.ndim != 3 or j_arr.size <= 0:
@@ -978,18 +1004,17 @@ def save_preview_image(
                 **extra_kwargs
             )
         else:
-            K = np.empty((layer_count, rows, cols), dtype=np.float64)
-            for idx, k_cu_layer in enumerate(k_cu_layers):
-                K[idx] = np.where(geometry_state.copper_mask[idx], k_cu_layer, k_fr4_rel)
+            K = None
+            copper_masks = geometry_state.copper_mask
             via_map_3d = getattr(geometry_state, "via_map_3d", None)
             V_map = via_map_3d if via_map_3d is not None else geometry_state.via_map
-            H_map = geometry_state.heatsink_mask.astype(np.float64, copy=False)
+            H_map = geometry_state.heatsink_mask
 
         out_dir = out_dir or settings.get('output_dir') or os.path.dirname(__file__)
         if not os.path.isdir(out_dir):
             out_dir = os.path.dirname(__file__)
         output_file = os.path.join(out_dir, "thermal_preview.png")
-        count = len(K)
+        count = len(K) if K is not None else len(copper_masks)
         cols_grid = 2
         rows_grid = math.ceil(count / 2)
 
@@ -1072,7 +1097,7 @@ def save_preview_image(
             ax.set_title(f"Preview: {name}")
 
             # Show copper as a mask overlay
-            copper_mask = K[i] > k_fr4_rel
+            copper_mask = (K[i] > k_fr4_rel) if K is not None else copper_masks[i].astype(bool, copy=False)
             copper_disp = (_downsample_layer_block_max(copper_mask, stride) > 0) if stride > 1 else copper_mask
             ax.imshow(copper_disp, cmap='Greens', origin='upper', interpolation='none', alpha=0.35, extent=extent)
 

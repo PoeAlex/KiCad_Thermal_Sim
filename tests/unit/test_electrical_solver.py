@@ -2787,3 +2787,85 @@ def test_solve_electrical_system_continuation_and_jacobi_warm_start(monkeypatch)
     np.testing.assert_allclose(x0_history[2], expected * 0.99)
     np.testing.assert_allclose(sol, expected)
     assert spsolve_calls == []
+
+
+def test_keep_bundle_false_and_cropped_outputs_release_per_net_arrays():
+    """keep_bundle=False drops prepared_bundle/potentials_by_net and frees per-net masks; full_board_outputs=False skips full-board per-net copies."""
+    pad_a = _pad(0.25, 1.25, "1", layer=F_Cu)
+    pad_b = _pad(9.25, 1.25, "2", layer=B_Cu)
+    track_f = MockTrack(
+        layer=F_Cu,
+        bbox=EDA_RECT(250000, 1000000, 5000000, 600000),
+        start=VECTOR2I(500000, 1500000),
+        end=VECTOR2I(5000000, 1500000),
+        width=600000,
+        net_code=1,
+        net_name="PWR",
+    )
+    via = MockVia(
+        bbox=EDA_RECT(4600000, 1100000, 800000, 800000),
+        layers=[F_Cu, B_Cu],
+        net_code=1,
+        net_name="PWR",
+    )
+    track_b = MockTrack(
+        layer=B_Cu,
+        bbox=EDA_RECT(5000000, 1000000, 4500000, 600000),
+        start=VECTOR2I(5000000, 1500000),
+        end=VECTOR2I(9500000, 1500000),
+        width=600000,
+        net_code=1,
+        net_name="PWR",
+    )
+    board = MockBoard(
+        footprints=[MockFootprint(pads=[pad_a, pad_b])],
+        tracks=[track_f, via, track_b],
+    )
+    terms = [
+        CurrentTerminal(pad_a, "J1-1", "PWR", 1, 2.5),
+        CurrentTerminal(pad_b, "J2-1", "PWR", 1, -2.5),
+    ]
+    config = _config(layers=[F_Cu, B_Cu], rows=6, cols=12, res=1.0)
+
+    res_keep = solve_electrical_heating(board, terms, config, keep_bundle=True)
+    res_drop = solve_electrical_heating(board, terms, config, keep_bundle=False)
+
+    assert res_keep.prepared_bundle is not None
+    assert res_keep.potentials_by_net is not None
+    assert res_drop.prepared_bundle is None
+    assert res_drop.potentials_by_net is None
+    np.testing.assert_allclose(res_drop.q_joule, res_keep.q_joule)
+    np.testing.assert_allclose(res_drop.current_density_map, res_keep.current_density_map)
+    assert res_drop.total_loss_w == pytest.approx(res_keep.total_loss_w)
+
+    # Also test _solve_one_net with full_board_outputs=False
+    bundle = res_keep.prepared_bundle
+    net_key = next(iter(bundle.net_masks))
+    one_full = electrical_solver._solve_one_net(
+        net_key, "VCC", bundle.net_masks[net_key], bundle.via_masks.get(net_key),
+        terms, config, bundle.primitive_summaries.get(net_key, []),
+        via_g_map=bundle.via_g_maps.get(net_key),
+        width_scale=bundle.width_scales.get(net_key),
+        via_records=bundle.via_records.get(net_key, []),
+        planar_mask=bundle.planar_masks.get(net_key),
+        via_owner=bundle.via_owner_maps.get(net_key),
+        full_board_outputs=True,
+    )
+    one_crop = electrical_solver._solve_one_net(
+        net_key, "VCC", bundle.net_masks[net_key], bundle.via_masks.get(net_key),
+        terms, config, bundle.primitive_summaries.get(net_key, []),
+        via_g_map=bundle.via_g_maps.get(net_key),
+        width_scale=bundle.width_scales.get(net_key),
+        via_records=bundle.via_records.get(net_key, []),
+        planar_mask=bundle.planar_masks.get(net_key),
+        via_owner=bundle.via_owner_maps.get(net_key),
+        full_board_outputs=False,
+    )
+    assert one_full.net_summaries[0].current_density_a_mm2 is not None
+    assert one_crop.net_summaries[0].current_density_a_mm2 is None
+    assert one_crop.q_joule.size == 0
+    assert one_crop.total_loss_w == pytest.approx(one_full.total_loss_w)
+    g_idx, q_vals = one_crop._q_sparse
+    reconstructed = np.zeros_like(one_full.q_joule)
+    reconstructed[g_idx] = q_vals
+    np.testing.assert_allclose(reconstructed, one_full.q_joule)

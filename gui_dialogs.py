@@ -36,7 +36,7 @@ TOOLTIP_TEXTS = {
     'duration': "Total simulation time in seconds. Longer durations approach steady-state.",
     'steady_state': "Solve directly for the final steady-state temperature (much faster than transient stepping for constant heat sources).",
     'ambient': "Surrounding air temperature in \u00b0C. Typical lab conditions: 25 \u00b0C.",
-    'resolution': "Desired grid cell size in mm. The compute budget may use a coarser actual size.",
+    'resolution': "Desired grid cell size in mm (0.01 to 10.0). The compute budget may use a coarser actual size.",
     'show_all': "Show every copper layer in the heatmap (vs. only top and bottom).",
     'snapshots': "Save intermediate temperature snapshots during the simulation.",
     'snap_count': "Number of snapshots between t=0 and the final time.",
@@ -1320,7 +1320,7 @@ class SettingsDialog(wx.Dialog):
         # Desired physical resolution and layer-aware compute budget.
         self.res_input = self._add_spin_field(
             box_params, params_parent, "Target cell size (mm)", suggested_res,
-            min_val=0.05, max_val=10.0, inc=0.05, digits=2,
+            min_val=0.01, max_val=10.0, inc=0.01, digits=3,
             tooltip_key='resolution'
         )
 

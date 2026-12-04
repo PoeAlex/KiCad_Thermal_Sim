@@ -78,7 +78,7 @@
       "type": "number",
       "exclusiveMinimum": 0,
       "default": 0.5,
-      "description": "Desired spatial grid cell size in mm. Defaults to the board's recommended_res_mm from inspect_board."
+      "description": "Desired spatial grid cell size in mm (0.01 mm minimum in GUI; > 0 in headless mode). Defaults to the board's recommended_res_mm from inspect_board."
     },
     "thick": {
       "type": "number",

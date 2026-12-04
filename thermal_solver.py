@@ -7,6 +7,7 @@ simulation, including sparse matrix assembly and time-stepping.
 
 import contextlib
 import ctypes
+import gc
 import inspect
 import math
 import sys
@@ -807,8 +808,67 @@ def _build_coarse_solver(
 class _BaseGeometricMultigrid:
     """Shared float64 <-> float32 V-cycle entrypoints for multigrid preconditioners."""
 
-    def _prepare_rhs(self, rhs: np.ndarray) -> np.ndarray:
+    def _init_level0_workspace_state(self, level0_size: int) -> None:
+        self._level0_size = int(level0_size)
+        self._bound_ap = None
+        self._bound_z = None
+        self._bound_views = None
+        self._owned_level0_bufs = None
+
+    def _bind_level0_workspaces(self, buf_ap: np.ndarray, buf_z: np.ndarray) -> None:
+        """Share caller float64 PCG workspaces ``(ap, z)`` as Level-0 float32 buffers."""
+        n = self._level0_size
+        ap_f32 = np.asarray(buf_ap).view(np.float32).reshape(-1)
+        z_f32 = np.asarray(buf_z).view(np.float32).reshape(-1)
+        if ap_f32.size >= 2 * n and z_f32.size >= n:
+            self._bound_ap = buf_ap
+            self._bound_z = buf_z
+            self._bound_views = (ap_f32[:n], ap_f32[n : 2 * n], z_f32[:n])
+            self._owned_level0_bufs = None
+        else:
+            self._unbind_level0_workspaces()
+
+    def _unbind_level0_workspaces(self) -> None:
+        """Detach borrowed Level-0 workspace views so caller buffers can be freed."""
+        self._bound_ap = None
+        self._bound_z = None
+        self._bound_views = None
+        if self._owned_level0_bufs is not None:
+            self._rhs_bufs[0], self._x_bufs[0], owned_scratch = self._owned_level0_bufs
+            if self._scratch_bufs:
+                self._scratch_bufs[0] = owned_scratch
+        else:
+            self._rhs_bufs[0] = None
+            self._x_bufs[0] = None
+            if self._scratch_bufs:
+                self._scratch_bufs[0] = None
+
+    def _ensure_level0_bufs(self, rhs=None, out=None) -> None:
+        if (
+            self._bound_views is not None
+            and (rhs is None or not np.shares_memory(rhs, self._bound_ap))
+            and (out is None or not np.shares_memory(out, self._bound_ap))
+        ):
+            rhs0, x0, scratch0 = self._bound_views
+            self._rhs_bufs[0] = rhs0
+            self._x_bufs[0] = x0
+            if self._scratch_bufs:
+                self._scratch_bufs[0] = scratch0
+            return
+        if self._owned_level0_bufs is None:
+            n = self._level0_size
+            self._owned_level0_bufs = (
+                np.empty(n, dtype=np.float32),
+                np.empty(n, dtype=np.float32),
+                np.empty(n, dtype=np.float32) if self._scratch_bufs else None,
+            )
+        self._rhs_bufs[0], self._x_bufs[0], owned_scratch = self._owned_level0_bufs
+        if self._scratch_bufs:
+            self._scratch_bufs[0] = owned_scratch
+
+    def _prepare_rhs(self, rhs: np.ndarray, out: Optional[np.ndarray] = None) -> np.ndarray:
         rhs_arr = _as_1d_contiguous_f64(rhs)
+        self._ensure_level0_bufs(rhs=rhs_arr, out=out)
         if not (
             HAS_NATIVE_PCG
             and f64_to_f32_native is not None
@@ -819,14 +879,14 @@ class _BaseGeometricMultigrid:
 
     def solve_into(self, rhs: np.ndarray, out: np.ndarray) -> np.ndarray:
         """Apply one symmetric V-cycle into preallocated float64 buffer ``out``."""
-        self._prepare_rhs(rhs)
+        self._prepare_rhs(rhs, out=out)
         self._cycle(0)
         np.copyto(out, self._x_bufs[0])
         return out
 
     def solve_into_and_dot(self, rhs_f64: np.ndarray, out_f64: np.ndarray) -> float:
         """Apply one V-cycle into ``out_f64`` and return ``dot(rhs_f64, out_f64)``."""
-        rhs_arr = self._prepare_rhs(rhs_f64)
+        rhs_arr = self._prepare_rhs(rhs_f64, out=out_f64)
         self._cycle(0)
         x0_f32 = self._x_bufs[0]
         if HAS_NATIVE_PCG and f32_to_f64_dot_native is not None:
@@ -838,13 +898,13 @@ class _BaseGeometricMultigrid:
 
     def solve(self, rhs: np.ndarray) -> np.ndarray:
         """Apply one symmetric V-cycle and return a fresh float64 array."""
-        out = np.empty(self._rhs_bufs[0].size, dtype=np.float64)
+        out = np.empty(self._level0_size, dtype=np.float64)
         return self.solve_into(rhs, out)
 
     def fmg_initial_guess(self, rhs_f64: np.ndarray, out_f64: np.ndarray) -> np.ndarray:
         """Compute a Full-Multigrid initial guess into preallocated ``out_f64``."""
         num_levels = len(self._rhs_bufs)
-        self._prepare_rhs(rhs_f64)
+        self._prepare_rhs(rhs_f64, out=out_f64)
         if num_levels < 2:
             self._cycle(0)
             np.copyto(out_f64.reshape(-1), self._x_bufs[0])
@@ -946,15 +1006,18 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
         coarsest_cap = scaled_cap_f64 if len(self.operators) == 1 else scaled_cap_f32
         self.coarse_solver = _build_coarse_solver(self.operators[-1], coarsest_cap)
 
-        self._rhs_bufs = [
-            np.empty(op.shape[0], dtype=np.float32) for op in self.operators
+        self._init_level0_workspace_state(self.operators[0].shape[0])
+        self._rhs_bufs = [None] + [
+            np.empty(op.shape[0], dtype=np.float32) for op in self.operators[1:]
         ]
-        self._x_bufs = [
-            np.empty(op.shape[0], dtype=np.float32) for op in self.operators
+        self._x_bufs = [None] + [
+            np.empty(op.shape[0], dtype=np.float32) for op in self.operators[1:]
         ]
-        self._scratch_bufs = [
-            np.empty(op.shape[0], dtype=np.float32) for op in self.operators[:-1]
-        ]
+        self._scratch_bufs = (
+            [None] + [np.empty(op.shape[0], dtype=np.float32) for op in self.operators[1:-1]]
+            if len(self.operators) > 1
+            else []
+        )
 
     def _level_shape(self, level: int):
         op = self.operators[level]
@@ -1200,12 +1263,13 @@ class StructuredThermalOperator:
         if cached is not None and cached[0] == cap_key:
             multigrid = cached[1]
         else:
+            self._preconditioner_cache.clear()
+            gc.collect()
             multigrid = _StructuredGeometricMultigrid(
                 self._get_multigrid_operators(),
                 cap_arr,
                 scale,
             )
-            self._preconditioner_cache.clear()
             self._preconditioner_cache[scale] = (cap_key, multigrid)
 
         preconditioner = spla.LinearOperator(
@@ -1216,6 +1280,8 @@ class StructuredThermalOperator:
         preconditioner._solve_into = multigrid.solve_into
         preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
         preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
+        preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
+        preconditioner._unbind_level0_workspaces = multigrid._unbind_level0_workspaces
         return operator, preconditioner
 
 
@@ -1519,16 +1585,17 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
             self.coarse_operators[-1], scaled_cap_f32
         )
 
-        # Level 0 + coarse levels (1..num_coarse)
-        self._rhs_bufs = [
-            np.empty(compact_op.shape[0], dtype=np.float32)
-        ] + [np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators]
-        self._x_bufs = [
-            np.empty(compact_op.shape[0], dtype=np.float32)
-        ] + [np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators]
-        self._scratch_bufs = [
-            np.empty(compact_op.shape[0], dtype=np.float32)
-        ] + [np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators[:-1]]
+        # Level 0 is lazily allocated or borrowed from PCG workspaces; allocate coarse levels (1..num_coarse)
+        self._init_level0_workspace_state(compact_op.shape[0])
+        self._rhs_bufs = [None] + [
+            np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators
+        ]
+        self._x_bufs = [None] + [
+            np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators
+        ]
+        self._scratch_bufs = [None] + [
+            np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators[:-1]
+        ]
 
     def _smooth_level0(self, zero_init: bool) -> None:
         op = self.compact_op
@@ -2126,6 +2193,9 @@ class CompactStructuredThermalOperator:
         if cached is not None and cached[0] == cap_key:
             multigrid = cached[1]
         else:
+            # Evict stale preconditioner BEFORE allocating 1+ GiB of new MG buffers
+            self._preconditioner_cache.clear()
+            gc.collect()
             coarse_levels, level1_cap_f32 = self._get_coarse_operators()
             if capacity is not None:
                 cap_arr = np.asarray(capacity, dtype=np.float64).reshape(
@@ -2142,7 +2212,6 @@ class CompactStructuredThermalOperator:
                 level1_cap_used,
                 scale,
             )
-            self._preconditioner_cache.clear()
             self._preconditioner_cache[scale] = (cap_key, multigrid)
 
         preconditioner = spla.LinearOperator(
@@ -2153,6 +2222,8 @@ class CompactStructuredThermalOperator:
         preconditioner._solve_into = multigrid.solve_into
         preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
         preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
+        preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
+        preconditioner._unbind_level0_workspaces = multigrid._unbind_level0_workspaces
         return operator, preconditioner
 
 
@@ -2824,6 +2895,7 @@ def _solve_pcg(
     if rnorm <= tol:
         return x, 0, False, rnorm / bnorm
 
+    in_place_rhs = r is rhs_arr
     iterations = 0
     retried = False
     converged = False
@@ -2831,9 +2903,10 @@ def _solve_pcg(
     for attempt, limit in ((False, int(maxiter)), (True, int(retry_maxiter))):
         if attempt:
             retried = True
-            apply_a(x, ap)
-            np.subtract(rhs_arr, ap, out=r)
-            rnorm = _norm_f64(r)
+            if not in_place_rhs:
+                apply_a(x, ap)
+                np.subtract(rhs_arr, ap, out=r)
+                rnorm = _norm_f64(r)
             if rnorm <= tol:
                 converged = True
                 break
@@ -2905,9 +2978,12 @@ def _solve_pcg(
             f"(relative tolerance {relative_tolerance:g})."
         )
 
-    apply_a(x, ap)
-    np.subtract(rhs_arr, ap, out=r)
-    relative_residual = _norm_f64(r) / max(bnorm, 1e-30)
+    if in_place_rhs:
+        relative_residual = rnorm / max(bnorm, 1e-30)
+    else:
+        apply_a(x, ap)
+        np.subtract(rhs_arr, ap, out=r)
+        relative_residual = _norm_f64(r) / max(bnorm, 1e-30)
     return x, iterations, retried, relative_residual
 
 
@@ -3008,7 +3084,11 @@ class _HeatsinkPhaseState:
         g = heatsink_model.pad_conductance
         node_count = operator.shape[0]
         if getattr(heatsink_model, "bottom_layer_only", False):
-            g_rhs = np.zeros(node_count, dtype=np.float64)
+            if workspaces is not None and workspaces[0].size == node_count:
+                g_rhs = workspaces[0]
+                g_rhs.fill(0.0)
+            else:
+                g_rhs = np.zeros(node_count, dtype=np.float64)
             g_rhs[-g.size :] = g
         else:
             g_rhs = g
@@ -3060,13 +3140,20 @@ class _HeatsinkPhaseState:
         return self.add_scaled_g(dst, r_hs / self.alpha_hs)
 
     def warm_start_x1(
-        self, t_guess: np.ndarray, out: Optional[np.ndarray] = None
+        self,
+        t_guess: np.ndarray,
+        out: Optional[np.ndarray] = None,
+        scratch: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         coeff = self.dot_g(t_guess) / self.alpha_hs
         if out is None:
             return t_guess - coeff * self.u
         if out is t_guess:
-            out -= coeff * self.u
+            if scratch is not None:
+                np.multiply(self.u, -coeff, out=scratch)
+                out += scratch
+            else:
+                out -= coeff * self.u
             return out
         np.multiply(self.u, -coeff, out=out)
         np.add(t_guess, out, out=out)
@@ -3425,6 +3512,7 @@ def run_steady_state_matrix_free(
     progress_callback: Optional[Callable[..., bool]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
+    consume_q: bool = False,
 ) -> SolverResult:
     """Solve ``K * T = Q + b`` directly using a matrix-free operator."""
     layer_count = operator.layer_count
@@ -3502,24 +3590,41 @@ def run_steady_state_matrix_free(
             else np.asarray(C, dtype=np.float64)
         )
     )
-    rhs = np.zeros(node_count, dtype=np.float64)
-    if isinstance(Q, SparsePowerVector):
-        Q.add_to(rhs)
-    elif Q is not None:
-        rhs += np.asarray(Q, dtype=np.float64)
-    if b is not None:
-        rhs += np.asarray(b, dtype=np.float64)
-    elif is_compact:
-        operator.add_boundary_rhs(rhs)
-
-    initial = np.full(node_count, amb, dtype=np.float64)
-    sol_buf = np.empty(node_count, dtype=np.float64)
-    pcg_workspaces = (
-        np.empty(node_count, dtype=np.float64),
-        np.empty(node_count, dtype=np.float64),
-        np.empty(node_count, dtype=np.float64),
-        np.empty(node_count, dtype=np.float64),
+    can_reuse_q_as_rhs = (
+        bool(consume_q)
+        and isinstance(Q, np.ndarray)
+        and Q.dtype == np.float64
+        and Q.ndim == 1
+        and Q.flags.c_contiguous
+        and Q.size == node_count
     )
+
+    def _populate_rhs(dst: np.ndarray) -> None:
+        if not can_reuse_q_as_rhs:
+            dst.fill(0.0)
+            if isinstance(Q, SparsePowerVector):
+                Q.add_to(dst)
+            elif Q is not None:
+                dst += np.asarray(Q, dtype=np.float64)
+        if b is not None:
+            dst += np.asarray(b, dtype=np.float64)
+        elif is_compact:
+            operator.add_boundary_rhs(dst)
+
+    if can_reuse_q_as_rhs:
+        rhs = Q
+        if hs_active:
+            rhs_for_hs_prepare = np.empty(node_count, dtype=np.float64)
+        else:
+            rhs_for_hs_prepare = None
+    else:
+        rhs = np.empty(node_count, dtype=np.float64)
+        rhs_for_hs_prepare = rhs
+
+    sol_buf = np.empty(node_count, dtype=np.float64)
+    z_buf = np.empty(node_count, dtype=np.float64)
+    p_buf = np.empty(node_count, dtype=np.float64)
+    ap_buf = np.empty(node_count, dtype=np.float64)
 
     setup_start = time.perf_counter()
     aborted = False
@@ -3529,7 +3634,7 @@ def run_steady_state_matrix_free(
     relative_residual = 0.0
     solve_time = 0.0
     setup_time = 0.0
-    temperature = initial
+    temperature = sol_buf
     use_blas_limit = (
         HAS_NATIVE_CORE
         and not bool(getattr(operator, "prefer_derivative_start", False))
@@ -3589,10 +3694,15 @@ def run_steady_state_matrix_free(
         steady_operator, steady_preconditioner = operator.implicit_linear_operator(
             capacity, 0.0
         )
+        bind_fn = getattr(steady_preconditioner, "_bind_level0_workspaces", None)
+        unbind_fn = getattr(steady_preconditioner, "_unbind_level0_workspaces", None)
+        if bind_fn is not None:
+            bind_fn(ap_buf, z_buf)
         phase_hs = None
         u_rel_res = 0.0
         try:
             if hs_active:
+                hs_r_buf = sol_buf if rhs_for_hs_prepare is None else rhs_for_hs_prepare
                 hs_iter_cb = _make_pcg_callback(
                     0, 45, "Solving steady-state heatsink coupling"
                 )
@@ -3603,31 +3713,31 @@ def run_steady_state_matrix_free(
                     steady_preconditioner,
                     cancel_check=cancel_check,
                     rtol=1e-8,
-                    workspaces=pcg_workspaces,
+                    workspaces=(hs_r_buf, z_buf, p_buf, ap_buf),
                     iteration_callback=hs_iter_cb,
                 )
+            rhs_for_hs_prepare = None
+            _populate_rhs(rhs)
             setup_time = time.perf_counter() - setup_start
 
             solve_start = time.perf_counter()
+            sol_buf.fill(amb)
             if phase_hs is not None:
                 r_hs = phase_hs.scalar_rhs(amb)
                 phase_hs.modified_rhs(rhs, r_hs, out=rhs)
-                phase_hs.warm_start_x1(initial, out=sol_buf)
-                solve_init = sol_buf
+                phase_hs.warm_start_x1(sol_buf, out=sol_buf, scratch=z_buf)
             else:
                 r_hs = 0.0
-                solve_init = initial
             fmg_fn = getattr(steady_preconditioner, "_fmg_initial_guess", None)
             if fmg_fn is not None:
                 matvec_into = getattr(steady_operator, "_matvec_into", None)
                 if matvec_into is not None:
-                    matvec_into(solve_init, pcg_workspaces[0])
+                    matvec_into(sol_buf, z_buf)
                 else:
-                    np.copyto(pcg_workspaces[0], steady_operator.matvec(solve_init))
-                np.subtract(rhs, pcg_workspaces[0], out=pcg_workspaces[0])
-                fmg_fn(pcg_workspaces[0], pcg_workspaces[1])
-                np.add(solve_init, pcg_workspaces[1], out=sol_buf)
-                solve_init = sol_buf
+                    np.copyto(z_buf, steady_operator.matvec(sol_buf))
+                np.subtract(rhs, z_buf, out=z_buf)
+                fmg_fn(z_buf, z_buf)
+                np.add(sol_buf, z_buf, out=sol_buf)
             main_iter_cb = _make_pcg_callback(
                 45 if hs_active else 0, 99, "Solving steady-state"
             )
@@ -3635,19 +3745,20 @@ def run_steady_state_matrix_free(
                 steady_operator,
                 steady_preconditioner,
                 rhs,
-                solve_init,
+                sol_buf,
                 cancel_check=cancel_check,
                 relative_tolerance=1e-7,
                 maxiter=250,
                 retry_maxiter=500,
                 out=sol_buf,
-                workspaces=pcg_workspaces,
+                workspaces=(rhs, z_buf, p_buf, ap_buf),
                 iteration_callback=main_iter_cb,
             )
             if phase_hs is not None:
                 temperature, t_hs = phase_hs.recover(
-                    solution, r_hs, out=sol_buf, scratch=pcg_workspaces[1]
+                    solution, r_hs, out=sol_buf, scratch=z_buf
                 )
+                phase_hs = None
                 relative_residual = max(relative_residual, u_rel_res)
             else:
                 temperature = solution
@@ -3656,6 +3767,15 @@ def run_steady_state_matrix_free(
         except _CancelledIterativeSolve:
             solve_time = time.perf_counter() - setup_start
             aborted = True
+        finally:
+            if unbind_fn is not None:
+                unbind_fn()
+            phase_hs = None
+            rhs_for_hs_prepare = None
+            rhs = None
+            z_buf = None
+            p_buf = None
+            ap_buf = None
 
     if not aborted and progress_callback is not None:
         if not _emit_progress(100, 100, "Steady-state solved."):
@@ -3736,6 +3856,7 @@ def run_simulation_matrix_free(
     Q_func: Optional[Callable[[float], np.ndarray]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
+    consume_q: bool = False,
 ) -> SolverResult:
     """Run BDF2 using a matrix-free structured operator and iterative solves."""
     if config.steady_state and Q_func is None:
@@ -3749,6 +3870,7 @@ def run_simulation_matrix_free(
             progress_callback=progress_callback,
             cancel_check=cancel_check,
             heatsink_model=heatsink_model,
+            consume_q=consume_q,
         )
 
     layer_count = operator.layer_count
@@ -4019,10 +4141,15 @@ def run_simulation_matrix_free(
                 add_b(rhs_workspace)
                 return rhs_workspace
 
+            active_preconditioner = None
             try:
                 be_operator, be_preconditioner = operator.implicit_linear_operator(
                     C, 1.0 / phase_dt
                 )
+                active_preconditioner = be_preconditioner
+                bind_be = getattr(be_preconditioner, "_bind_level0_workspaces", None)
+                if bind_be is not None:
+                    bind_be(pcg_workspaces[3], pcg_workspaces[1])
                 phase_hs_be = None
                 if hs_active:
                     phase_hs_be, u_rel = _HeatsinkPhaseState.prepare_pcg(
@@ -4035,24 +4162,6 @@ def run_simulation_matrix_free(
                         workspaces=pcg_workspaces,
                     )
                     max_relative_residual = max(max_relative_residual, u_rel)
-                bdf_operator = None
-                bdf_preconditioner = None
-                phase_hs_bdf = None
-                if phase_steps > 1:
-                    bdf_operator, bdf_preconditioner = operator.implicit_linear_operator(
-                        C, 1.5 / phase_dt
-                    )
-                    if hs_active:
-                        phase_hs_bdf, u_rel = _HeatsinkPhaseState.prepare_pcg(
-                            heatsink_model,
-                            1.5 / phase_dt,
-                            bdf_operator,
-                            bdf_preconditioner,
-                            cancel_check=cancel_check,
-                            rtol=1e-8,
-                            workspaces=pcg_workspaces,
-                        )
-                        max_relative_residual = max(max_relative_residual, u_rel)
                 if Q_func is not None:
                     source = _evaluate_step_power(
                         Q_func, Q, current_time, current_time + phase_dt
@@ -4068,6 +4177,14 @@ def run_simulation_matrix_free(
                     phase_hs=phase_hs_be,
                     bdf2_hs=False,
                 )
+                unbind_be = getattr(be_preconditioner, "_unbind_level0_workspaces", None)
+                if unbind_be is not None:
+                    unbind_be()
+                active_preconditioner = None
+                be_operator = None
+                be_preconditioner = None
+                phase_hs_be = None
+
                 phase_solve_time += elapsed
                 phase_iterations += iterations
                 phase_steps_done += 1
@@ -4083,6 +4200,29 @@ def run_simulation_matrix_free(
                         next_snapshot_idx += 1
                 if not aborted and should_early_stop():
                     early_stopped = True
+
+                bdf_operator = None
+                bdf_preconditioner = None
+                phase_hs_bdf = None
+                if phase_steps > 1 and not aborted and not early_stopped:
+                    bdf_operator, bdf_preconditioner = operator.implicit_linear_operator(
+                        C, 1.5 / phase_dt
+                    )
+                    active_preconditioner = bdf_preconditioner
+                    bind_bdf = getattr(bdf_preconditioner, "_bind_level0_workspaces", None)
+                    if bind_bdf is not None:
+                        bind_bdf(pcg_workspaces[3], pcg_workspaces[1])
+                    if hs_active:
+                        phase_hs_bdf, u_rel = _HeatsinkPhaseState.prepare_pcg(
+                            heatsink_model,
+                            1.5 / phase_dt,
+                            bdf_operator,
+                            bdf_preconditioner,
+                            cancel_check=cancel_check,
+                            rtol=1e-8,
+                            workspaces=pcg_workspaces,
+                        )
+                        max_relative_residual = max(max_relative_residual, u_rel)
 
                 while phase_steps_done < phase_steps and not aborted and not early_stopped:
                     if cancel_check and cancel_check():
@@ -4123,6 +4263,12 @@ def run_simulation_matrix_free(
                         break
             except _CancelledIterativeSolve:
                 aborted = True
+            finally:
+                if active_preconditioner is not None:
+                    unbind_fn = getattr(active_preconditioner, "_unbind_level0_workspaces", None)
+                    if unbind_fn is not None:
+                        unbind_fn()
+                active_preconditioner = None
 
             phase_metrics.append({
                 "phase": phase_definition["name"],

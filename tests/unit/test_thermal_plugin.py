@@ -624,16 +624,19 @@ class TestGridCoarsening:
         monkeypatch.setattr(plugin_mod, "HAS_NATIVE_MG", True)
         monkeypatch.setattr(plugin_mod, "HAS_NATIVE_COMPACT", True)
 
-        # v4 Compact uniform calibrated against 6M (~0.5-0.75 GB) & 25.6M (~2.0 GB) measurements
+        # v4 Compact uniform calibrated against v0.5.5 93.7M (~5.0 GB) & 21.1M coupled (~1.79 GB) measurements
         assert plugin_mod._estimate_solver_cost(
             3_000_000, {"compute_engine": "auto", "mesh_mode": "auto"}
-        ) == (240, 375, "Moderate")
+        ) == (165, 255, "Moderate")
         assert plugin_mod._estimate_solver_cost(
             6_000_000, {"compute_engine": "auto", "mesh_mode": "uniform"}
-        ) == (480, 750, "Moderate")
+        ) == (330, 510, "Moderate")
         assert plugin_mod._estimate_solver_cost(
             25_600_000, {"compute_engine": "auto", "mesh_mode": "auto"}
-        ) == (2048, 3200, "Very slow")
+        ) == (1408, 2176, "Very slow")
+        assert plugin_mod._estimate_solver_cost(
+            10_000_000, {"compute_engine": "auto", "current_enabled": True}
+        ) == (850, 1300, "Slow")
 
         # v4 runtime thresholds (2M, 8M, 20M)
         assert plugin_mod._estimate_solver_cost(1_000_000, {"compute_engine": "auto"})[2] == "Fast"
@@ -3945,3 +3948,84 @@ class TestV053CouplingBundleAndWarmStart:
         assert recorded_calls[1]["initial_potentials"] is pot_pass1
         assert recorded_calls[2]["prepared_bundle"] is sentinel_bundle
         assert recorded_calls[2]["initial_potentials"] is pot_pass2
+
+
+class TestV055LargeGridCachesAndOomReporting:
+    """Tests for v0.5.5 pre-alloc cache eviction and actionable MemoryError handling."""
+
+    def test_plugin_evicts_stale_caches_before_large_grid_alloc_and_reports_oom(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+        import ThermalSim.thermal_plugin as plugin_mod
+        from ThermalSim.workflow import GridEstimate
+
+        suite = TestCompactLowRamPluginWiring()
+        plugin, board, pad, settings = suite._setup_plugin_env(tmp_path, monkeypatch, with_eco1=False)
+        settings["compute_engine"] = "fast_native"
+        settings["steady_state"] = True
+        settings["grid_detail_level"] = "custom"
+        settings["grid_node_budget"] = 10_000_000
+        settings["grid_expert_limits"] = True
+
+        # Populate stale caches that must be evicted before a >= 5M-node geometry miss
+        plugin.operator_cache.put("old_op", ("stale",))
+        plugin.factorization_cache.put("old_fac", object())
+        plugin.electrical_cache.put("old_elec", object())
+        plugin.geometry_cache.key = "old_geom"
+        plugin.geometry_cache.value = object()
+
+        observed_cache_state = {}
+
+        def fake_estimate_grid(*args, **kwargs):
+            return GridEstimate(
+                requested_res_mm=0.01,
+                actual_res_mm=0.01,
+                x_min_mm=0.0,
+                y_min_mm=0.0,
+                width_mm=25.0,
+                height_mm=20.0,
+                rows=2500,
+                cols=2000,
+                layer_count=2,
+                auto_coarsened=False,
+                expert_limits=True,
+                max_cells=5_000_000,
+                target_cells=5_000_000,
+                detail_level="custom",
+                node_budget=10_000_000,
+                memory_mb_low=550,
+                memory_mb_high=850,
+                runtime_class="Slow",
+            )
+
+        def spy_build_geometry(*args, **kwargs):
+            observed_cache_state["op"] = plugin.operator_cache.key
+            observed_cache_state["fac"] = plugin.factorization_cache.key
+            observed_cache_state["elec"] = plugin.electrical_cache.key
+            observed_cache_state["geom"] = plugin.geometry_cache.key
+            return SimpleNamespace(
+                copper_mask=np.ones((2, 4, 4), dtype=bool),
+                via_map=np.ones((4, 4), dtype=np.float32),
+                via_map_3d=None,
+                heatsink_mask=np.zeros((4, 4), dtype=np.float32),
+                area_mask=None,
+            )
+
+        def boom_op(*args, **kwargs):
+            raise MemoryError("Unable to allocate 357. MiB for an array with shape (93707920,)")
+
+        msg_calls = []
+        monkeypatch.setattr(plugin_mod, "_estimate_solver_grid", fake_estimate_grid)
+        monkeypatch.setattr(plugin_mod, "build_geometry_state", spy_build_geometry)
+        monkeypatch.setattr(plugin_mod, "build_compact_structured_operator", boom_op)
+        monkeypatch.setattr(plugin_mod.wx, "MessageBox", lambda msg, title="": msg_calls.append((title, msg)))
+
+        plugin._run_simulation(
+            board, [0, 31], ["F.Cu", "B.Cu"],
+            EDA_RECT(0, 0, 10_000_000, 10_000_000), [pad], settings, {}, ["U1-1"],
+        )
+
+        assert observed_cache_state == {"op": None, "fac": None, "elec": None, "geom": None}
+        assert len(msg_calls) == 1
+        assert msg_calls[0][0] == "Out of Memory"
+        assert "10,000,000 nodes" in msg_calls[0][1]
+        assert "Commit Limit" in msg_calls[0][1] or "paging file" in msg_calls[0][1]
