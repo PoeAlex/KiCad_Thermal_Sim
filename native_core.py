@@ -84,6 +84,7 @@ class NativeCore:
         self.has_mg = False
         self.has_compact = False
         self.has_pcg = False
+        self.has_zline = False
         self._damped_jacobi_fn = None
         self._residual_restrict_fn = None
         self._prolong_add_fn = None
@@ -100,6 +101,8 @@ class NativeCore:
         self._f64_to_f32_fn = None
         self._f32_to_f64_dot_fn = None
         self._dot_f64_fn = None
+        self._rbgs_zline_compact_f32_fn = None
+        self._rbgs_zline_f32_fn = None
         self._tls = threading.local()
 
         if self.version >= 2:
@@ -393,6 +396,57 @@ class NativeCore:
                 self._f32_to_f64_dot_fn = f32_to_f64_dot
                 self._dot_f64_fn = dot_f64
                 self.has_pcg = True
+
+        if self.version >= 5:
+            try:
+                rbgs_zline_compact_f32 = self.library.thermalsim_rbgs_zline_compact_f32
+                rbgs_zline_f32 = self.library.thermalsim_rbgs_zline_f32
+            except AttributeError:
+                pass
+            else:
+                rbgs_zline_compact_f32.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    _UINT8_POINTER,
+                    _FLOAT_POINTER,
+                    _UINT8_POINTER,
+                    _DOUBLE_POINTER,
+                    _DOUBLE_POINTER,
+                    _DOUBLE_POINTER,
+                    _DOUBLE_POINTER,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                rbgs_zline_compact_f32.restype = ctypes.c_int
+
+                rbgs_zline_f32.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    _FLOAT_POINTER,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                rbgs_zline_f32.restype = ctypes.c_int
+
+                self._rbgs_zline_compact_f32_fn = rbgs_zline_compact_f32
+                self._rbgs_zline_f32_fn = rbgs_zline_f32
+                self.has_zline = True
 
     @staticmethod
     def _pointer(array):
@@ -1397,6 +1451,170 @@ class NativeCore:
             raise RuntimeError(f"Native dot_f64 failed ({status}).")
         return float(dot_out.value)
 
+    def rbgs_zline_compact_f32(
+        self,
+        layer_count,
+        rows,
+        cols,
+        copper_mask,
+        via_enh,
+        hs_mask,
+        gx_lut,
+        gy_lut,
+        gz_scale,
+        cap_lut,
+        pad_cap_cell,
+        top_diag,
+        bot_air_diag,
+        bot_pad_diag,
+        scale,
+        rhs,
+        value,
+        steps=1,
+        zero_init=False,
+        reverse=False,
+    ):
+        """Run compact Level-0 float32 symmetric Red-Black Z-line Gauss-Seidel in-place."""
+        if not self.has_zline:
+            raise RuntimeError("Native v5 Z-line kernels unavailable.")
+        lc = int(layer_count)
+        r = int(rows)
+        c = int(cols)
+        n_steps = int(steps)
+        z_init = 1 if zero_init else 0
+        rev_flag = 1 if reverse else 0
+        if n_steps < 0:
+            raise ValueError("steps must be non-negative.")
+
+        cm_array = _as_contiguous_u8(copper_mask)
+        ve_array = None if via_enh is None else _as_contiguous_f32(via_enh)
+        hs_array = _as_contiguous_u8(hs_mask)
+        gx_lut_array = _as_contiguous_f64(gx_lut)
+        gy_lut_array = _as_contiguous_f64(gy_lut)
+        gz_scale_array = None if gz_scale is None else _as_contiguous_f64(gz_scale)
+        cap_lut_array = _as_contiguous_f64(cap_lut)
+        rhs_array = _as_contiguous_f32(rhs)
+
+        if value is None:
+            if not z_init:
+                raise ValueError("value cannot be None when zero_init is False.")
+            value_array = np.empty_like(rhs_array)
+        else:
+            value_array = _as_contiguous_f32(value)
+            if not value_array.flags.writeable:
+                raise ValueError("value must be writable.")
+
+        self._validate_compact_arrays(
+            lc,
+            r,
+            c,
+            cm_array,
+            ve_array,
+            hs_array,
+            gx_lut_array,
+            gy_lut_array,
+            gz_scale_array,
+            cap_lut_array,
+            rhs_array,
+            value_array,
+        )
+        status = self._rbgs_zline_compact_f32_fn(
+            lc,
+            r,
+            c,
+            self._u8_pointer(cm_array),
+            self._f32_pointer(ve_array),
+            self._u8_pointer(hs_array),
+            self._pointer(gx_lut_array),
+            self._pointer(gy_lut_array),
+            self._pointer(gz_scale_array),
+            self._pointer(cap_lut_array),
+            float(pad_cap_cell),
+            float(top_diag),
+            float(bot_air_diag),
+            float(bot_pad_diag),
+            float(scale),
+            self._f32_pointer(rhs_array),
+            self._f32_pointer(value_array),
+            n_steps,
+            z_init,
+            rev_flag,
+        )
+        if status != 0:
+            raise RuntimeError(f"Native compact Red-Black Z-line failed ({status}).")
+        return value_array
+
+    def rbgs_zline_f32(
+        self,
+        layer_count,
+        rows,
+        cols,
+        gx,
+        gy,
+        gz,
+        diag_mass,
+        rhs,
+        value,
+        steps=1,
+        zero_init=False,
+        reverse=False,
+    ):
+        """Run float32 structured symmetric Red-Black Z-line Gauss-Seidel in-place."""
+        if not self.has_zline:
+            raise RuntimeError("Native v5 Z-line kernels unavailable.")
+        lc = int(layer_count)
+        r = int(rows)
+        c = int(cols)
+        n_steps = int(steps)
+        z_init = 1 if zero_init else 0
+        rev_flag = 1 if reverse else 0
+        if n_steps < 0:
+            raise ValueError("steps must be non-negative.")
+
+        gx_array = _as_contiguous_f32(gx)
+        gy_array = _as_contiguous_f32(gy)
+        gz_array = _as_contiguous_f32(gz)
+        diag_mass_array = _as_contiguous_f32(diag_mass)
+        rhs_array = _as_contiguous_f32(rhs)
+
+        if value is None:
+            if not z_init:
+                raise ValueError("value cannot be None when zero_init is False.")
+            value_array = np.empty_like(rhs_array)
+        else:
+            value_array = _as_contiguous_f32(value)
+            if not value_array.flags.writeable:
+                raise ValueError("value must be writable.")
+
+        self._validate_grid_arrays(
+            lc,
+            r,
+            c,
+            gx_array,
+            gy_array,
+            gz_array,
+            diag_mass_array,
+            rhs_array,
+            value_array,
+        )
+        status = self._rbgs_zline_f32_fn(
+            lc,
+            r,
+            c,
+            self._f32_pointer(gx_array),
+            self._f32_pointer(gy_array),
+            self._f32_pointer(gz_array),
+            self._f32_pointer(diag_mass_array),
+            self._f32_pointer(rhs_array),
+            self._f32_pointer(value_array),
+            n_steps,
+            z_init,
+            rev_flag,
+        )
+        if status != 0:
+            raise RuntimeError(f"Native float32 Red-Black Z-line failed ({status}).")
+        return value_array
+
 
 def _candidate_paths():
     override = os.environ.get("THERMALSIM_NATIVE_CORE")
@@ -1426,6 +1644,7 @@ HAS_NATIVE_CORE = NATIVE_CORE is not None
 HAS_NATIVE_MG = bool(NATIVE_CORE is not None and NATIVE_CORE.has_mg)
 HAS_NATIVE_COMPACT = bool(NATIVE_CORE is not None and NATIVE_CORE.has_compact)
 HAS_NATIVE_PCG = bool(NATIVE_CORE is not None and NATIVE_CORE.has_pcg)
+HAS_NATIVE_ZLINE = bool(NATIVE_CORE is not None and NATIVE_CORE.has_zline)
 
 
 def clear_native_scratch() -> None:
@@ -1899,5 +2118,93 @@ def dot_f64_native(a, b) -> Optional[float]:
         return None
     try:
         return NATIVE_CORE.dot_f64(a, b)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def rbgs_zline_compact_f32_native(
+    layer_count,
+    rows,
+    cols,
+    copper_mask,
+    via_enh,
+    hs_mask,
+    gx_lut,
+    gy_lut,
+    gz_scale,
+    cap_lut,
+    pad_cap_cell,
+    top_diag,
+    bot_air_diag,
+    bot_pad_diag,
+    scale,
+    rhs,
+    value,
+    steps=1,
+    zero_init=False,
+    reverse=False,
+) -> Optional[np.ndarray]:
+    """Run compact Level-0 float32 symmetric Red-Black Z-line smoother or return ``None``."""
+    if NATIVE_CORE is None or not NATIVE_CORE.has_zline:
+        return None
+    try:
+        return NATIVE_CORE.rbgs_zline_compact_f32(
+            layer_count,
+            rows,
+            cols,
+            copper_mask,
+            via_enh,
+            hs_mask,
+            gx_lut,
+            gy_lut,
+            gz_scale,
+            cap_lut,
+            pad_cap_cell,
+            top_diag,
+            bot_air_diag,
+            bot_pad_diag,
+            scale,
+            rhs,
+            value,
+            steps=steps,
+            zero_init=zero_init,
+            reverse=reverse,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def rbgs_zline_f32_native(
+    layer_count,
+    rows,
+    cols,
+    gx,
+    gy,
+    gz,
+    diag_mass,
+    rhs,
+    value,
+    steps=1,
+    zero_init=False,
+    reverse=False,
+) -> Optional[np.ndarray]:
+    """Run float32 symmetric Red-Black Z-line smoother or return ``None``."""
+    if NATIVE_CORE is None or not NATIVE_CORE.has_zline:
+        return None
+    try:
+        return NATIVE_CORE.rbgs_zline_f32(
+            layer_count,
+            rows,
+            cols,
+            gx,
+            gy,
+            gz,
+            diag_mass,
+            rhs,
+            value,
+            steps=steps,
+            zero_init=zero_init,
+            reverse=reverse,
+        )
     except (OSError, RuntimeError, ValueError):
         return None

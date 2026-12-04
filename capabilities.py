@@ -26,6 +26,8 @@ HAS_NATIVE_COMPACT : bool
     True if the native compact low-RAM multigrid kernels (v3 ABI) are available.
 HAS_NATIVE_PCG : bool
     True if the native fused OpenMP PCG/vector kernels (v4 ABI) are available.
+HAS_NATIVE_ZLINE : bool
+    True if the native symmetric Red-Black Z-line smoother kernels (v5 ABI) are available.
 """
 
 import importlib.util
@@ -85,12 +87,14 @@ try:
         HAS_NATIVE_CORE,
         HAS_NATIVE_MG,
         HAS_NATIVE_PCG,
+        HAS_NATIVE_ZLINE,
     )
 except (ImportError, OSError):
     HAS_NATIVE_CORE = False
     HAS_NATIVE_MG = False
     HAS_NATIVE_COMPACT = False
     HAS_NATIVE_PCG = False
+    HAS_NATIVE_ZLINE = False
 
 
 def get_missing_packages():
@@ -155,4 +159,5 @@ def get_capabilities_summary():
     lines.append(f"  Native multigrid V-cycle: {_avail(HAS_NATIVE_MG)}")
     lines.append(f"  Compact low-RAM multigrid core: {_avail(HAS_NATIVE_COMPACT)}")
     lines.append(f"  Native fused PCG kernels: {_avail(HAS_NATIVE_PCG)}")
+    lines.append(f"  Native Red-Black Z-line smoother: {_avail(HAS_NATIVE_ZLINE)}")
     return "\n".join(lines)

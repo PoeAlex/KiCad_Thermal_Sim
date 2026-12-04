@@ -61,7 +61,7 @@ static inline int choose_num_threads(std::ptrdiff_t node_count) {
     const int override_threads = get_omp_thread_override();
     const int max_cap = (override_threads > 0)
         ? override_threads
-        : std::min(omp_get_max_threads(), 12);
+        : std::min(omp_get_max_threads(), 64);
     const int cap = (work_threads >= static_cast<std::ptrdiff_t>(max_cap))
         ? max_cap
         : static_cast<int>(work_threads);
@@ -76,7 +76,7 @@ static inline int choose_vec_num_threads(std::ptrdiff_t n) {
     const int override_threads = get_omp_thread_override();
     const int max_cap = (override_threads > 0)
         ? override_threads
-        : std::min(omp_get_max_threads(), 12);
+        : std::min(omp_get_max_threads(), 64);
     const int cap = (work_threads >= static_cast<std::ptrdiff_t>(max_cap))
         ? max_cap
         : static_cast<int>(work_threads);
@@ -134,6 +134,73 @@ static inline bool has_valid_compact_inputs(
     return true;
 }
 
+template <typename InT, typename OutT, bool HasUp, bool HasDown, bool HasPrev, bool HasNext>
+static inline void apply_structured_row_fused(
+    std::ptrdiff_t n_cols,
+    const InT* THERMALSIM_RESTRICT gx_row,
+    const InT* THERMALSIM_RESTRICT gy_up,
+    const InT* THERMALSIM_RESTRICT gy_dn,
+    const InT* THERMALSIM_RESTRICT gz_prev,
+    const InT* THERMALSIM_RESTRICT gz_next,
+    const InT* THERMALSIM_RESTRICT b,
+    const InT* THERMALSIM_RESTRICT u,
+    const InT* THERMALSIM_RESTRICT u_up,
+    const InT* THERMALSIM_RESTRICT u_dn,
+    const InT* THERMALSIM_RESTRICT u_prev,
+    const InT* THERMALSIM_RESTRICT u_next,
+    OutT* THERMALSIM_RESTRICT out
+) {
+    auto add_yz = [&](std::ptrdiff_t col, OutT centre, OutT acc) -> OutT {
+        if constexpr (HasUp && HasDown) {
+            acc += static_cast<OutT>(gy_up[col]) * (centre - static_cast<OutT>(u_up[col]))
+                + static_cast<OutT>(gy_dn[col]) * (centre - static_cast<OutT>(u_dn[col]));
+        } else if constexpr (HasUp) {
+            acc += static_cast<OutT>(gy_up[col]) * (centre - static_cast<OutT>(u_up[col]));
+        } else if constexpr (HasDown) {
+            acc += static_cast<OutT>(gy_dn[col]) * (centre - static_cast<OutT>(u_dn[col]));
+        }
+        if constexpr (HasPrev && HasNext) {
+            acc += static_cast<OutT>(gz_prev[col]) * (centre - static_cast<OutT>(u_prev[col]))
+                + static_cast<OutT>(gz_next[col]) * (centre - static_cast<OutT>(u_next[col]));
+        } else if constexpr (HasPrev) {
+            acc += static_cast<OutT>(gz_prev[col]) * (centre - static_cast<OutT>(u_prev[col]));
+        } else if constexpr (HasNext) {
+            acc += static_cast<OutT>(gz_next[col]) * (centre - static_cast<OutT>(u_next[col]));
+        }
+        return acc;
+    };
+
+    if (n_cols == 1) {
+        const OutT centre = static_cast<OutT>(u[0]);
+        out[0] = add_yz(0, centre, static_cast<OutT>(b[0]) * centre);
+        return;
+    }
+
+    {
+        const OutT u0 = static_cast<OutT>(u[0]);
+        const OutT acc = static_cast<OutT>(b[0]) * u0
+            + static_cast<OutT>(gx_row[0]) * (u0 - static_cast<OutT>(u[1]));
+        out[0] = add_yz(0, u0, acc);
+    }
+
+    for (std::ptrdiff_t col = 1; col < n_cols - 1; ++col) {
+        const OutT centre = static_cast<OutT>(u[col]);
+        const OutT acc = static_cast<OutT>(b[col]) * centre
+            + static_cast<OutT>(gx_row[col - 1]) * (centre - static_cast<OutT>(u[col - 1]))
+            + static_cast<OutT>(gx_row[col]) * (centre - static_cast<OutT>(u[col + 1]));
+        out[col] = add_yz(col, centre, acc);
+    }
+
+    {
+        const std::ptrdiff_t last = n_cols - 1;
+        const OutT u_last = static_cast<OutT>(u[last]);
+        const OutT acc = static_cast<OutT>(b[last]) * u_last
+            + static_cast<OutT>(gx_row[last - 1])
+                * (u_last - static_cast<OutT>(u[last - 1]));
+        out[last] = add_yz(last, u_last, acc);
+    }
+}
+
 template <typename InT, typename OutT>
 static inline void apply_structured_row(
     std::ptrdiff_t n_layers,
@@ -155,86 +222,58 @@ static inline void apply_structured_row(
     const std::ptrdiff_t row_offset = lr * n_cols;
     const InT* THERMALSIM_RESTRICT u = input + row_offset;
     const InT* THERMALSIM_RESTRICT b = boundary_diag + row_offset;
+    const InT* THERMALSIM_RESTRICT gx_row = (n_cols > 1) ? (gx + lr * gx_stride) : nullptr;
 
-    // Boundary diagonal + X-direction coupling (branch-free interior)
-    if (n_cols == 1) {
-        out[0] = static_cast<OutT>(b[0]) * static_cast<OutT>(u[0]);
-    } else {
-        const InT* THERMALSIM_RESTRICT gx_row = gx + lr * gx_stride;
-        out[0] = static_cast<OutT>(b[0]) * static_cast<OutT>(u[0])
-            + static_cast<OutT>(gx_row[0]) * (static_cast<OutT>(u[0]) - static_cast<OutT>(u[1]));
-        for (std::ptrdiff_t col = 1; col < n_cols - 1; ++col) {
-            const OutT centre = static_cast<OutT>(u[col]);
-            out[col] = static_cast<OutT>(b[col]) * centre
-                + static_cast<OutT>(gx_row[col - 1]) * (centre - static_cast<OutT>(u[col - 1]))
-                + static_cast<OutT>(gx_row[col]) * (centre - static_cast<OutT>(u[col + 1]));
-        }
-        const std::ptrdiff_t last = n_cols - 1;
-        out[last] = static_cast<OutT>(b[last]) * static_cast<OutT>(u[last])
-            + static_cast<OutT>(gx_row[last - 1])
-                * (static_cast<OutT>(u[last]) - static_cast<OutT>(u[last - 1]));
-    }
+    const bool has_up = (n_rows > 1) && (row > 0);
+    const bool has_down = (n_rows > 1) && (row + 1 < n_rows);
+    const bool has_prev = (n_layers > 1) && (layer > 0);
+    const bool has_next = (n_layers > 1) && (layer + 1 < n_layers);
 
-    // Y-direction coupling (branch-free over columns)
-    if (n_rows > 1) {
-        const bool has_up = row > 0;
-        const bool has_down = row + 1 < n_rows;
-        if (has_up && has_down) {
-            const InT* THERMALSIM_RESTRICT gy_up = gy + layer * gy_layer_stride + (row - 1) * n_cols;
-            const InT* THERMALSIM_RESTRICT gy_dn = gy_up + n_cols;
-            const InT* THERMALSIM_RESTRICT u_up = u - n_cols;
-            const InT* THERMALSIM_RESTRICT u_dn = u + n_cols;
-            for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
-                const OutT centre = static_cast<OutT>(u[col]);
-                out[col] += static_cast<OutT>(gy_up[col]) * (centre - static_cast<OutT>(u_up[col]))
-                    + static_cast<OutT>(gy_dn[col]) * (centre - static_cast<OutT>(u_dn[col]));
-            }
-        } else if (has_up) {
-            const InT* THERMALSIM_RESTRICT gy_up = gy + layer * gy_layer_stride + (row - 1) * n_cols;
-            const InT* THERMALSIM_RESTRICT u_up = u - n_cols;
-            for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
-                out[col] += static_cast<OutT>(gy_up[col])
-                    * (static_cast<OutT>(u[col]) - static_cast<OutT>(u_up[col]));
-            }
-        } else if (has_down) {
-            const InT* THERMALSIM_RESTRICT gy_dn = gy + layer * gy_layer_stride + row * n_cols;
-            const InT* THERMALSIM_RESTRICT u_dn = u + n_cols;
-            for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
-                out[col] += static_cast<OutT>(gy_dn[col])
-                    * (static_cast<OutT>(u[col]) - static_cast<OutT>(u_dn[col]));
-            }
-        }
-    }
+    const InT* THERMALSIM_RESTRICT gy_up = has_up
+        ? (gy + layer * gy_layer_stride + (row - 1) * n_cols)
+        : nullptr;
+    const InT* THERMALSIM_RESTRICT gy_dn = has_down
+        ? (gy + layer * gy_layer_stride + row * n_cols)
+        : nullptr;
+    const InT* THERMALSIM_RESTRICT u_up = has_up ? (u - n_cols) : nullptr;
+    const InT* THERMALSIM_RESTRICT u_dn = has_down ? (u + n_cols) : nullptr;
 
-    // Z-direction coupling (branch-free over columns)
-    if (n_layers > 1) {
-        const bool has_prev = layer > 0;
-        const bool has_next = layer + 1 < n_layers;
-        if (has_prev && has_next) {
-            const InT* THERMALSIM_RESTRICT gz_prev = gz + ((layer - 1) * n_rows + row) * n_cols;
-            const InT* THERMALSIM_RESTRICT gz_next = gz_prev + plane;
-            const InT* THERMALSIM_RESTRICT u_prev = u - plane;
-            const InT* THERMALSIM_RESTRICT u_next = u + plane;
-            for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
-                const OutT centre = static_cast<OutT>(u[col]);
-                out[col] += static_cast<OutT>(gz_prev[col]) * (centre - static_cast<OutT>(u_prev[col]))
-                    + static_cast<OutT>(gz_next[col]) * (centre - static_cast<OutT>(u_next[col]));
-            }
-        } else if (has_prev) {
-            const InT* THERMALSIM_RESTRICT gz_prev = gz + ((layer - 1) * n_rows + row) * n_cols;
-            const InT* THERMALSIM_RESTRICT u_prev = u - plane;
-            for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
-                out[col] += static_cast<OutT>(gz_prev[col])
-                    * (static_cast<OutT>(u[col]) - static_cast<OutT>(u_prev[col]));
-            }
-        } else if (has_next) {
-            const InT* THERMALSIM_RESTRICT gz_next = gz + (layer * n_rows + row) * n_cols;
-            const InT* THERMALSIM_RESTRICT u_next = u + plane;
-            for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
-                out[col] += static_cast<OutT>(gz_next[col])
-                    * (static_cast<OutT>(u[col]) - static_cast<OutT>(u_next[col]));
-            }
-        }
+    const InT* THERMALSIM_RESTRICT gz_prev = has_prev
+        ? (gz + ((layer - 1) * n_rows + row) * n_cols)
+        : nullptr;
+    const InT* THERMALSIM_RESTRICT gz_next = has_next
+        ? (gz + (layer * n_rows + row) * n_cols)
+        : nullptr;
+    const InT* THERMALSIM_RESTRICT u_prev = has_prev ? (u - plane) : nullptr;
+    const InT* THERMALSIM_RESTRICT u_next = has_next ? (u + plane) : nullptr;
+
+    const int mask = (has_up ? 8 : 0)
+        | (has_down ? 4 : 0)
+        | (has_prev ? 2 : 0)
+        | (has_next ? 1 : 0);
+
+    switch (mask) {
+#define THERMALSIM_DISPATCH_ROW(HU, HD, HP, HN) \
+    apply_structured_row_fused<InT, OutT, (HU), (HD), (HP), (HN)>( \
+        n_cols, gx_row, gy_up, gy_dn, gz_prev, gz_next, \
+        b, u, u_up, u_dn, u_prev, u_next, out)
+        case 0:  THERMALSIM_DISPATCH_ROW(false, false, false, false); break;
+        case 1:  THERMALSIM_DISPATCH_ROW(false, false, false, true);  break;
+        case 2:  THERMALSIM_DISPATCH_ROW(false, false, true,  false); break;
+        case 3:  THERMALSIM_DISPATCH_ROW(false, false, true,  true);  break;
+        case 4:  THERMALSIM_DISPATCH_ROW(false, true,  false, false); break;
+        case 5:  THERMALSIM_DISPATCH_ROW(false, true,  false, true);  break;
+        case 6:  THERMALSIM_DISPATCH_ROW(false, true,  true,  false); break;
+        case 7:  THERMALSIM_DISPATCH_ROW(false, true,  true,  true);  break;
+        case 8:  THERMALSIM_DISPATCH_ROW(true,  false, false, false); break;
+        case 9:  THERMALSIM_DISPATCH_ROW(true,  false, false, true);  break;
+        case 10: THERMALSIM_DISPATCH_ROW(true,  false, true,  false); break;
+        case 11: THERMALSIM_DISPATCH_ROW(true,  false, true,  true);  break;
+        case 12: THERMALSIM_DISPATCH_ROW(true,  true,  false, false); break;
+        case 13: THERMALSIM_DISPATCH_ROW(true,  true,  false, true);  break;
+        case 14: THERMALSIM_DISPATCH_ROW(true,  true,  true,  false); break;
+        default: THERMALSIM_DISPATCH_ROW(true,  true,  true,  true);  break;
+#undef THERMALSIM_DISPATCH_ROW
     }
 }
 
@@ -571,7 +610,7 @@ static inline int prolong_add_2x2_impl(
 }  // namespace
 
 THERMALSIM_EXPORT int thermalsim_core_version() {
-    return 4;
+    return 5;
 }
 
 THERMALSIM_EXPORT int thermalsim_apply_structured(
@@ -2105,4 +2144,591 @@ THERMALSIM_EXPORT int thermalsim_dot_f64(
 
     *out_dot = dot_acc;
     return 0;
+}
+
+THERMALSIM_EXPORT int thermalsim_rbgs_zline_compact_f32(
+    int layer_count,
+    int rows,
+    int cols,
+    const std::uint8_t* copper_mask,
+    const float* via_enh,
+    const std::uint8_t* hs_mask,
+    const double* gx_lut,
+    const double* gy_lut,
+    const double* gz_scale,
+    const double* cap_lut,
+    double pad_cap_cell,
+    double top_diag,
+    double bot_air_diag,
+    double bot_pad_diag,
+    double scale,
+    const float* rhs,
+    float* x,
+    int steps,
+    int zero_init,
+    int reverse
+) {
+    if (
+        !has_valid_compact_inputs(
+            layer_count, rows, cols, copper_mask, via_enh, hs_mask, gx_lut, gy_lut, gz_scale, cap_lut
+        )
+        || rhs == nullptr || x == nullptr || steps < 0
+    ) {
+        return 1;
+    }
+
+    const std::ptrdiff_t n_layers = static_cast<std::ptrdiff_t>(layer_count);
+    const std::ptrdiff_t n_rows = static_cast<std::ptrdiff_t>(rows);
+    const std::ptrdiff_t n_cols = static_cast<std::ptrdiff_t>(cols);
+    const std::ptrdiff_t plane = n_rows * n_cols;
+
+    if (steps == 0) {
+        if (zero_init != 0) {
+            const std::ptrdiff_t total_rows = n_layers * n_rows;
+#if defined(_OPENMP)
+            const int n_threads = choose_num_threads(n_layers * plane);
+            #pragma omp parallel for schedule(static) if(n_threads > 1) num_threads(n_threads)
+#endif
+            for (std::ptrdiff_t lr = 0; lr < total_rows; ++lr) {
+                float* THERMALSIM_RESTRICT x_row = x + lr * n_cols;
+                for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
+                    x_row[col] = 0.0f;
+                }
+            }
+        }
+        return 0;
+    }
+
+    std::atomic<int> alloc_failed{0};
+
+#if defined(_OPENMP)
+    const int n_threads = choose_num_threads(n_layers * plane);
+    #pragma omp parallel if(n_threads > 1) num_threads(n_threads)
+#endif
+    {
+        constexpr std::ptrdiff_t kStackLayers = 32;
+        double stack_c[kStackLayers];
+        double stack_d[kStackLayers];
+        double* heap_buf = nullptr;
+        double* c_prime = stack_c;
+        double* d_prime = stack_d;
+        bool buf_ok = true;
+
+        if (n_layers > kStackLayers) {
+            heap_buf = new (std::nothrow) double[static_cast<std::size_t>(2 * n_layers)];
+            if (heap_buf != nullptr) {
+                c_prime = heap_buf;
+                d_prime = heap_buf + n_layers;
+            } else {
+                buf_ok = false;
+                alloc_failed.store(1, std::memory_order_relaxed);
+            }
+        }
+
+        for (int step = 0; step < steps; ++step) {
+            for (int pass = 0; pass < 2; ++pass) {
+                const int color = (reverse != 0) ? (1 - pass) : pass;
+                const bool skip_neighbors = (zero_init != 0 && step == 0 && pass == 0);
+
+#if defined(_OPENMP)
+                #pragma omp for schedule(static)
+#endif
+                for (std::ptrdiff_t row = 0; row < n_rows; ++row) {
+                    if (!buf_ok) {
+                        continue;
+                    }
+                    const bool has_up = (n_rows > 1) && (row > 0);
+                    const bool has_dn = (n_rows > 1) && (row + 1 < n_rows);
+                    const std::ptrdiff_t start_col = (row + color) & 1;
+                    const std::ptrdiff_t row_base = row * n_cols;
+
+                    if (n_layers == 1) {
+                        const double* THERMALSIM_RESTRICT gx_l = gx_lut;
+                        const double* THERMALSIM_RESTRICT gy_l = gy_lut;
+                        const double* THERMALSIM_RESTRICT cap_l = cap_lut;
+                        for (std::ptrdiff_t col = start_col; col < n_cols; col += 2) {
+                            const std::ptrdiff_t rc = row_base + col;
+                            const int m_c = (copper_mask[rc] != 0) ? 1 : 0;
+                            const bool is_hs = (hs_mask[rc] != 0);
+                            const bool has_left = (col > 0);
+                            const bool has_right = (col + 1 < n_cols);
+                            const double diag_mass = top_diag
+                                + (is_hs ? bot_pad_diag : bot_air_diag)
+                                + scale * (cap_l[m_c] + (is_hs ? pad_cap_cell : 0.0));
+                            const double g_left = has_left
+                                ? gx_l[m_c + (copper_mask[rc - 1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_right = has_right
+                                ? gx_l[m_c + (copper_mask[rc + 1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_up = has_up
+                                ? gy_l[m_c + (copper_mask[rc - n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_dn = has_dn
+                                ? gy_l[m_c + (copper_mask[rc + n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double diag0 = diag_mass + g_left + g_right + g_up + g_dn;
+                            double b0 = static_cast<double>(rhs[rc]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b0 += g_left * static_cast<double>(x[rc - 1]);
+                                }
+                                if (has_right) {
+                                    b0 += g_right * static_cast<double>(x[rc + 1]);
+                                }
+                                if (has_up) {
+                                    b0 += g_up * static_cast<double>(x[rc - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b0 += g_dn * static_cast<double>(x[rc + n_cols]);
+                                }
+                            }
+                            x[rc] = (std::fabs(diag0) > 1e-30)
+                                ? static_cast<float>(b0 / diag0)
+                                : 0.0f;
+                        }
+                        continue;
+                    }
+
+                    for (std::ptrdiff_t col = start_col; col < n_cols; col += 2) {
+                        const std::ptrdiff_t rc = row_base + col;
+                        const double ve = static_cast<double>(via_enh[rc]);
+                        const bool is_hs = (hs_mask[rc] != 0);
+                        const bool has_left = (col > 0);
+                        const bool has_right = (col + 1 < n_cols);
+
+                        // Layer 0 (top)
+                        double off_prev = 0.0;
+                        {
+                            const std::uint8_t* cm_cell = copper_mask + rc;
+                            const int m_c = (cm_cell[0] != 0) ? 1 : 0;
+                            const double diag_mass = top_diag + scale * cap_lut[m_c];
+                            const double g_left = has_left
+                                ? gx_lut[m_c + (cm_cell[-1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_right = has_right
+                                ? gx_lut[m_c + (cm_cell[1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_up = has_up
+                                ? gy_lut[m_c + (cm_cell[-n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_dn = has_dn
+                                ? gy_lut[m_c + (cm_cell[n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_next = gz_scale[0] * ve;
+                            const double diag0 = diag_mass + g_left + g_right + g_up + g_dn + g_next;
+                            const double off0 = -g_next;
+                            double b0 = static_cast<double>(rhs[rc]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b0 += g_left * static_cast<double>(x[rc - 1]);
+                                }
+                                if (has_right) {
+                                    b0 += g_right * static_cast<double>(x[rc + 1]);
+                                }
+                                if (has_up) {
+                                    b0 += g_up * static_cast<double>(x[rc - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b0 += g_dn * static_cast<double>(x[rc + n_cols]);
+                                }
+                            }
+                            const double inv_d = (std::fabs(diag0) > 1e-30) ? (1.0 / diag0) : 0.0;
+                            c_prime[0] = off0 * inv_d;
+                            d_prime[0] = b0 * inv_d;
+                            off_prev = off0;
+                        }
+
+                        // Interior layers 1 .. n_layers - 2
+                        for (std::ptrdiff_t layer = 1; layer < n_layers - 1; ++layer) {
+                            const std::ptrdiff_t idx = layer * plane + rc;
+                            const std::uint8_t* cm_cell = copper_mask + idx;
+                            const int m_c = (cm_cell[0] != 0) ? 1 : 0;
+                            const double* THERMALSIM_RESTRICT gx_l = gx_lut + layer * 3;
+                            const double* THERMALSIM_RESTRICT gy_l = gy_lut + layer * 3;
+                            const double diag_mass = scale * cap_lut[layer * 2 + m_c];
+                            const double g_left = has_left
+                                ? gx_l[m_c + (cm_cell[-1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_right = has_right
+                                ? gx_l[m_c + (cm_cell[1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_up = has_up
+                                ? gy_l[m_c + (cm_cell[-n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_dn = has_dn
+                                ? gy_l[m_c + (cm_cell[n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_prev = gz_scale[layer - 1] * ve;
+                            const double g_next = gz_scale[layer] * ve;
+                            const double diag_l = diag_mass + g_left + g_right + g_up + g_dn + g_prev + g_next;
+                            const double off_next = -g_next;
+
+                            double b_l = static_cast<double>(rhs[idx]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b_l += g_left * static_cast<double>(x[idx - 1]);
+                                }
+                                if (has_right) {
+                                    b_l += g_right * static_cast<double>(x[idx + 1]);
+                                }
+                                if (has_up) {
+                                    b_l += g_up * static_cast<double>(x[idx - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b_l += g_dn * static_cast<double>(x[idx + n_cols]);
+                                }
+                            }
+
+                            const double denom = diag_l - off_prev * c_prime[layer - 1];
+                            const double inv_d = (std::fabs(denom) > 1e-30) ? (1.0 / denom) : 0.0;
+                            c_prime[layer] = off_next * inv_d;
+                            d_prime[layer] = (b_l - off_prev * d_prime[layer - 1]) * inv_d;
+                            off_prev = off_next;
+                        }
+
+                        // Last layer n_layers - 1 (bottom)
+                        double x_val = 0.0;
+                        {
+                            const std::ptrdiff_t last = n_layers - 1;
+                            const std::ptrdiff_t idx = last * plane + rc;
+                            const std::uint8_t* cm_cell = copper_mask + idx;
+                            const int m_c = (cm_cell[0] != 0) ? 1 : 0;
+                            const double* THERMALSIM_RESTRICT gx_l = gx_lut + last * 3;
+                            const double* THERMALSIM_RESTRICT gy_l = gy_lut + last * 3;
+                            const double b_diag = is_hs ? bot_pad_diag : bot_air_diag;
+                            const double cell_cap = cap_lut[last * 2 + m_c]
+                                + (is_hs ? pad_cap_cell : 0.0);
+                            const double diag_mass = b_diag + scale * cell_cap;
+                            const double g_left = has_left
+                                ? gx_l[m_c + (cm_cell[-1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_right = has_right
+                                ? gx_l[m_c + (cm_cell[1] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_up = has_up
+                                ? gy_l[m_c + (cm_cell[-n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_dn = has_dn
+                                ? gy_l[m_c + (cm_cell[n_cols] != 0 ? 1 : 0)]
+                                : 0.0;
+                            const double g_prev = gz_scale[last - 1] * ve;
+                            const double diag_l = diag_mass + g_left + g_right + g_up + g_dn + g_prev;
+
+                            double b_l = static_cast<double>(rhs[idx]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b_l += g_left * static_cast<double>(x[idx - 1]);
+                                }
+                                if (has_right) {
+                                    b_l += g_right * static_cast<double>(x[idx + 1]);
+                                }
+                                if (has_up) {
+                                    b_l += g_up * static_cast<double>(x[idx - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b_l += g_dn * static_cast<double>(x[idx + n_cols]);
+                                }
+                            }
+
+                            const double denom = diag_l - off_prev * c_prime[last - 1];
+                            x_val = (std::fabs(denom) > 1e-30)
+                                ? ((b_l - off_prev * d_prime[last - 1]) / denom)
+                                : 0.0;
+                            x[idx] = static_cast<float>(x_val);
+                        }
+
+                        for (std::ptrdiff_t layer = n_layers - 2; layer >= 0; --layer) {
+                            x_val = d_prime[layer] - c_prime[layer] * x_val;
+                            x[layer * plane + rc] = static_cast<float>(x_val);
+                        }
+                    }
+                }
+            }
+        }
+
+        delete[] heap_buf;
+    }
+
+    return alloc_failed.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+}
+
+THERMALSIM_EXPORT int thermalsim_rbgs_zline_f32(
+    int layer_count,
+    int rows,
+    int cols,
+    const float* gx,
+    const float* gy,
+    const float* gz,
+    const float* diag_mass,
+    const float* rhs,
+    float* x,
+    int steps,
+    int zero_init,
+    int reverse
+) {
+    if (
+        !has_valid_grid_and_conductances(layer_count, rows, cols, gx, gy, gz)
+        || diag_mass == nullptr || rhs == nullptr || x == nullptr || steps < 0
+    ) {
+        return 1;
+    }
+
+    const std::ptrdiff_t n_layers = static_cast<std::ptrdiff_t>(layer_count);
+    const std::ptrdiff_t n_rows = static_cast<std::ptrdiff_t>(rows);
+    const std::ptrdiff_t n_cols = static_cast<std::ptrdiff_t>(cols);
+    const std::ptrdiff_t plane = n_rows * n_cols;
+    const std::ptrdiff_t gx_stride = n_cols - 1;
+    const std::ptrdiff_t gy_layer_stride = (n_rows - 1) * n_cols;
+
+    if (steps == 0) {
+        if (zero_init != 0) {
+            const std::ptrdiff_t total_rows = n_layers * n_rows;
+#if defined(_OPENMP)
+            const int n_threads = choose_num_threads(n_layers * plane);
+            #pragma omp parallel for schedule(static) if(n_threads > 1) num_threads(n_threads)
+#endif
+            for (std::ptrdiff_t lr = 0; lr < total_rows; ++lr) {
+                float* THERMALSIM_RESTRICT x_row = x + lr * n_cols;
+                for (std::ptrdiff_t col = 0; col < n_cols; ++col) {
+                    x_row[col] = 0.0f;
+                }
+            }
+        }
+        return 0;
+    }
+
+    std::atomic<int> alloc_failed{0};
+
+#if defined(_OPENMP)
+    const int n_threads = choose_num_threads(n_layers * plane);
+    #pragma omp parallel if(n_threads > 1) num_threads(n_threads)
+#endif
+    {
+        constexpr std::ptrdiff_t kStackLayers = 32;
+        double stack_c[kStackLayers];
+        double stack_d[kStackLayers];
+        double* heap_buf = nullptr;
+        double* c_prime = stack_c;
+        double* d_prime = stack_d;
+        bool buf_ok = true;
+
+        if (n_layers > kStackLayers) {
+            heap_buf = new (std::nothrow) double[static_cast<std::size_t>(2 * n_layers)];
+            if (heap_buf != nullptr) {
+                c_prime = heap_buf;
+                d_prime = heap_buf + n_layers;
+            } else {
+                buf_ok = false;
+                alloc_failed.store(1, std::memory_order_relaxed);
+            }
+        }
+
+        for (int step = 0; step < steps; ++step) {
+            for (int pass = 0; pass < 2; ++pass) {
+                const int color = (reverse != 0) ? (1 - pass) : pass;
+                const bool skip_neighbors = (zero_init != 0 && step == 0 && pass == 0);
+
+#if defined(_OPENMP)
+                #pragma omp for schedule(static)
+#endif
+                for (std::ptrdiff_t row = 0; row < n_rows; ++row) {
+                    if (!buf_ok) {
+                        continue;
+                    }
+                    const bool has_up = (n_rows > 1) && (row > 0);
+                    const bool has_dn = (n_rows > 1) && (row + 1 < n_rows);
+                    const std::ptrdiff_t start_col = (row + color) & 1;
+                    const std::ptrdiff_t row_base = row * n_cols;
+
+                    if (n_layers == 1) {
+                        const float* THERMALSIM_RESTRICT gx_row = (n_cols > 1)
+                            ? (gx + row * gx_stride)
+                            : nullptr;
+                        const float* THERMALSIM_RESTRICT gy_up = has_up
+                            ? (gy + (row - 1) * n_cols)
+                            : nullptr;
+                        const float* THERMALSIM_RESTRICT gy_dn = has_dn
+                            ? (gy + row * n_cols)
+                            : nullptr;
+                        for (std::ptrdiff_t col = start_col; col < n_cols; col += 2) {
+                            const std::ptrdiff_t rc = row_base + col;
+                            const bool has_left = (col > 0);
+                            const bool has_right = (col + 1 < n_cols);
+                            const double g_left = has_left ? static_cast<double>(gx_row[col - 1]) : 0.0;
+                            const double g_right = has_right ? static_cast<double>(gx_row[col]) : 0.0;
+                            const double g_up = has_up ? static_cast<double>(gy_up[col]) : 0.0;
+                            const double g_dn = has_dn ? static_cast<double>(gy_dn[col]) : 0.0;
+                            const double diag0 = static_cast<double>(diag_mass[rc])
+                                + g_left + g_right + g_up + g_dn;
+                            double b0 = static_cast<double>(rhs[rc]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b0 += g_left * static_cast<double>(x[rc - 1]);
+                                }
+                                if (has_right) {
+                                    b0 += g_right * static_cast<double>(x[rc + 1]);
+                                }
+                                if (has_up) {
+                                    b0 += g_up * static_cast<double>(x[rc - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b0 += g_dn * static_cast<double>(x[rc + n_cols]);
+                                }
+                            }
+                            x[rc] = (std::fabs(diag0) > 1e-30)
+                                ? static_cast<float>(b0 / diag0)
+                                : 0.0f;
+                        }
+                        continue;
+                    }
+
+                    for (std::ptrdiff_t col = start_col; col < n_cols; col += 2) {
+                        const std::ptrdiff_t rc = row_base + col;
+                        const bool has_left = (col > 0);
+                        const bool has_right = (col + 1 < n_cols);
+
+                        double off_prev = 0.0;
+                        // Layer 0
+                        {
+                            const double g_left = has_left
+                                ? static_cast<double>(gx[row * gx_stride + (col - 1)])
+                                : 0.0;
+                            const double g_right = has_right
+                                ? static_cast<double>(gx[row * gx_stride + col])
+                                : 0.0;
+                            const double g_up = has_up
+                                ? static_cast<double>(gy[(row - 1) * n_cols + col])
+                                : 0.0;
+                            const double g_dn = has_dn
+                                ? static_cast<double>(gy[row * n_cols + col])
+                                : 0.0;
+                            const double g_next = static_cast<double>(gz[rc]);
+                            const double diag0 = static_cast<double>(diag_mass[rc])
+                                + g_left + g_right + g_up + g_dn + g_next;
+                            const double off0 = -g_next;
+                            double b0 = static_cast<double>(rhs[rc]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b0 += g_left * static_cast<double>(x[rc - 1]);
+                                }
+                                if (has_right) {
+                                    b0 += g_right * static_cast<double>(x[rc + 1]);
+                                }
+                                if (has_up) {
+                                    b0 += g_up * static_cast<double>(x[rc - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b0 += g_dn * static_cast<double>(x[rc + n_cols]);
+                                }
+                            }
+                            const double inv_d = (std::fabs(diag0) > 1e-30) ? (1.0 / diag0) : 0.0;
+                            c_prime[0] = off0 * inv_d;
+                            d_prime[0] = b0 * inv_d;
+                            off_prev = off0;
+                        }
+
+                        // Interior layers 1 .. n_layers - 2
+                        for (std::ptrdiff_t layer = 1; layer < n_layers - 1; ++layer) {
+                            const std::ptrdiff_t lr = layer * n_rows + row;
+                            const std::ptrdiff_t idx = layer * plane + rc;
+                            const double g_left = has_left
+                                ? static_cast<double>(gx[lr * gx_stride + (col - 1)])
+                                : 0.0;
+                            const double g_right = has_right
+                                ? static_cast<double>(gx[lr * gx_stride + col])
+                                : 0.0;
+                            const double g_up = has_up
+                                ? static_cast<double>(gy[layer * gy_layer_stride + (row - 1) * n_cols + col])
+                                : 0.0;
+                            const double g_dn = has_dn
+                                ? static_cast<double>(gy[layer * gy_layer_stride + row * n_cols + col])
+                                : 0.0;
+                            const double g_prev = static_cast<double>(gz[((layer - 1) * n_rows + row) * n_cols + col]);
+                            const double g_next = static_cast<double>(gz[idx]);
+                            const double diag_l = static_cast<double>(diag_mass[idx])
+                                + g_left + g_right + g_up + g_dn + g_prev + g_next;
+                            const double off_next = -g_next;
+
+                            double b_l = static_cast<double>(rhs[idx]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b_l += g_left * static_cast<double>(x[idx - 1]);
+                                }
+                                if (has_right) {
+                                    b_l += g_right * static_cast<double>(x[idx + 1]);
+                                }
+                                if (has_up) {
+                                    b_l += g_up * static_cast<double>(x[idx - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b_l += g_dn * static_cast<double>(x[idx + n_cols]);
+                                }
+                            }
+
+                            const double denom = diag_l - off_prev * c_prime[layer - 1];
+                            const double inv_d = (std::fabs(denom) > 1e-30) ? (1.0 / denom) : 0.0;
+                            c_prime[layer] = off_next * inv_d;
+                            d_prime[layer] = (b_l - off_prev * d_prime[layer - 1]) * inv_d;
+                            off_prev = off_next;
+                        }
+
+                        // Last layer n_layers - 1
+                        double x_val = 0.0;
+                        {
+                            const std::ptrdiff_t last = n_layers - 1;
+                            const std::ptrdiff_t lr = last * n_rows + row;
+                            const std::ptrdiff_t idx = last * plane + rc;
+                            const double g_left = has_left
+                                ? static_cast<double>(gx[lr * gx_stride + (col - 1)])
+                                : 0.0;
+                            const double g_right = has_right
+                                ? static_cast<double>(gx[lr * gx_stride + col])
+                                : 0.0;
+                            const double g_up = has_up
+                                ? static_cast<double>(gy[last * gy_layer_stride + (row - 1) * n_cols + col])
+                                : 0.0;
+                            const double g_dn = has_dn
+                                ? static_cast<double>(gy[last * gy_layer_stride + row * n_cols + col])
+                                : 0.0;
+                            const double g_prev = static_cast<double>(gz[((last - 1) * n_rows + row) * n_cols + col]);
+                            const double diag_l = static_cast<double>(diag_mass[idx])
+                                + g_left + g_right + g_up + g_dn + g_prev;
+
+                            double b_l = static_cast<double>(rhs[idx]);
+                            if (!skip_neighbors) {
+                                if (has_left) {
+                                    b_l += g_left * static_cast<double>(x[idx - 1]);
+                                }
+                                if (has_right) {
+                                    b_l += g_right * static_cast<double>(x[idx + 1]);
+                                }
+                                if (has_up) {
+                                    b_l += g_up * static_cast<double>(x[idx - n_cols]);
+                                }
+                                if (has_dn) {
+                                    b_l += g_dn * static_cast<double>(x[idx + n_cols]);
+                                }
+                            }
+
+                            const double denom = diag_l - off_prev * c_prime[last - 1];
+                            x_val = (std::fabs(denom) > 1e-30)
+                                ? ((b_l - off_prev * d_prime[last - 1]) / denom)
+                                : 0.0;
+                            x[idx] = static_cast<float>(x_val);
+                        }
+
+                        for (std::ptrdiff_t layer = n_layers - 2; layer >= 0; --layer) {
+                            x_val = d_prime[layer] - c_prime[layer] * x_val;
+                            x[layer * plane + rc] = static_cast<float>(x_val);
+                        }
+                    }
+                }
+            }
+        }
+
+        delete[] heap_buf;
+    }
+
+    return alloc_failed.load(std::memory_order_relaxed) != 0 ? 1 : 0;
 }

@@ -178,7 +178,7 @@ def benchmark(args):
         dx,
         dy,
         via_map,
-        gap_m,
+        gaps,
         heatsink,
         settings,
         25.0,

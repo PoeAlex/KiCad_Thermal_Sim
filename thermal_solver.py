@@ -71,6 +71,29 @@ except ImportError:
     f32_to_f64_dot_native = None
     dot_f64_native = None
 
+try:
+    from .native_core import (
+        HAS_NATIVE_ZLINE,
+        rbgs_zline_compact_f32_native,
+        rbgs_zline_f32_native,
+    )
+except ImportError:
+    HAS_NATIVE_ZLINE = False
+    rbgs_zline_compact_f32_native = None
+    rbgs_zline_f32_native = None
+
+
+def _can_use_zline_structured() -> bool:
+    return bool(HAS_NATIVE_ZLINE and rbgs_zline_f32_native is not None)
+
+
+def _can_use_zline_compact() -> bool:
+    return bool(
+        HAS_NATIVE_ZLINE
+        and rbgs_zline_compact_f32_native is not None
+        and rbgs_zline_f32_native is not None
+    )
+
 
 def _as_1d_contiguous_f64(arr) -> np.ndarray:
     """Return ``arr`` as a 1D C-contiguous float64 array without copying when possible."""
@@ -671,14 +694,35 @@ def _smooth_f32(
     gy: np.ndarray,
     gz: np.ndarray,
     diag_mass: np.ndarray,
-    omega_inv: np.ndarray,
+    omega_inv: Optional[np.ndarray],
     rhs: np.ndarray,
     x: np.ndarray,
-    scratch: np.ndarray,
+    scratch: Optional[np.ndarray],
     iterations: int,
     zero_init: bool,
+    reverse: bool = False,
 ) -> np.ndarray:
-    """Run float32 damped Jacobi smoothing in-place on ``x``."""
+    """Run float32 smoothing (v5 Red-Black Z-line or v3 damped Jacobi) in-place on ``x``."""
+    if _can_use_zline_structured():
+        native_out = rbgs_zline_f32_native(
+            layer_count,
+            rows,
+            cols,
+            gx,
+            gy,
+            gz,
+            diag_mass,
+            rhs,
+            x,
+            steps=iterations,
+            zero_init=zero_init,
+            reverse=reverse,
+        )
+        if native_out is not None:
+            if native_out is not x:
+                np.copyto(x, native_out)
+            return x
+
     if damped_jacobi_f32_native is not None:
         native_out = damped_jacobi_f32_native(
             layer_count,
@@ -725,7 +769,7 @@ def _residual_restrict_2x2_f32(
     diag_mass: np.ndarray,
     rhs: np.ndarray,
     x: np.ndarray,
-    scratch: np.ndarray,
+    scratch: Optional[np.ndarray],
     coarse_rhs: np.ndarray,
 ) -> np.ndarray:
     """Compute float32 residual ``rhs - A*x`` and 2x2-restrict into ``coarse_rhs``."""
@@ -747,6 +791,8 @@ def _residual_restrict_2x2_f32(
                 np.copyto(coarse_rhs, native_out)
             return coarse_rhs
 
+    if scratch is None:
+        scratch = np.empty_like(x)
     _apply_with_diagonal_f32_into(
         layer_count, rows, cols, gx, gy, gz, diag_mass, x, scratch
     )
@@ -843,6 +889,23 @@ class _BaseGeometricMultigrid:
             if self._scratch_bufs:
                 self._scratch_bufs[0] = None
 
+    def _needs_level0_scratch(self) -> bool:
+        return True
+
+    def _ensure_scratch(self, level: int) -> np.ndarray:
+        buf = self._scratch_bufs[level]
+        if buf is None:
+            size = self._level0_size if level == 0 else self._rhs_bufs[level].size
+            buf = np.empty(size, dtype=np.float32)
+            self._scratch_bufs[level] = buf
+            if level == 0 and self._owned_level0_bufs is not None:
+                self._owned_level0_bufs = (
+                    self._owned_level0_bufs[0],
+                    self._owned_level0_bufs[1],
+                    buf,
+                )
+        return buf
+
     def _ensure_level0_bufs(self, rhs=None, out=None) -> None:
         if (
             self._bound_views is not None
@@ -857,10 +920,11 @@ class _BaseGeometricMultigrid:
             return
         if self._owned_level0_bufs is None:
             n = self._level0_size
+            need_l0_scratch = bool(self._scratch_bufs) and self._needs_level0_scratch()
             self._owned_level0_bufs = (
                 np.empty(n, dtype=np.float32),
                 np.empty(n, dtype=np.float32),
-                np.empty(n, dtype=np.float32) if self._scratch_bufs else None,
+                np.empty(n, dtype=np.float32) if need_l0_scratch else None,
             )
         self._rhs_bufs[0], self._x_bufs[0], owned_scratch = self._owned_level0_bufs
         if self._scratch_bufs:
@@ -936,16 +1000,21 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
         capacity: np.ndarray,
         derivative_scale: float,
         omega: float = 0.72,
-        smooth_steps: int = 2,
+        smooth_steps: Optional[int] = None,
     ):
         self.operators = operators
         self.omega = float(omega)
-        self.smooth_steps = int(smooth_steps)
+        use_zline = _can_use_zline_structured()
+        self.smooth_steps = (
+            int(smooth_steps)
+            if smooth_steps is not None
+            else (1 if use_zline else 2)
+        )
         self.gxs: List[np.ndarray] = []
         self.gys: List[np.ndarray] = []
         self.gzs: List[np.ndarray] = []
         self.diag_masses: List[np.ndarray] = []
-        self.omega_inv_diags: List[np.ndarray] = []
+        self.omega_inv_diags: List[Optional[np.ndarray]] = []
 
         scaled_cap_f64 = np.ascontiguousarray(
             float(derivative_scale) * capacity, dtype=np.float64
@@ -955,17 +1024,20 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
         for level_idx, level_op in enumerate(self.operators):
             if level_idx == 0:
                 diag_mass_f64 = level_op.boundary_diag + scaled_cap_f64
-                diagonal_f64 = level_op.stiffness_diag + scaled_cap_f64
-                inv_diag = np.divide(
-                    1.0,
-                    diagonal_f64,
-                    out=np.zeros_like(diagonal_f64),
-                    where=np.abs(diagonal_f64) > 1e-30,
-                )
                 diag_mass = np.ascontiguousarray(diag_mass_f64, dtype=np.float32)
-                omega_inv = np.ascontiguousarray(
-                    self.omega * inv_diag, dtype=np.float32
-                )
+                if use_zline:
+                    omega_inv = None
+                else:
+                    diagonal_f64 = level_op.stiffness_diag + scaled_cap_f64
+                    inv_diag = np.divide(
+                        1.0,
+                        diagonal_f64,
+                        out=np.zeros_like(diagonal_f64),
+                        where=np.abs(diagonal_f64) > 1e-30,
+                    )
+                    omega_inv = np.ascontiguousarray(
+                        self.omega * inv_diag, dtype=np.float32
+                    )
                 scaled_cap_f32 = scaled_cap_f64.astype(np.float32)
             else:
                 prev_op = self.operators[level_idx - 1]
@@ -983,19 +1055,22 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
                     + scaled_cap_f32,
                     dtype=np.float32,
                 )
-                diagonal = (
-                    level_op.stiffness_diag.astype(np.float32, copy=False)
-                    + scaled_cap_f32
-                )
-                inv_diag = np.divide(
-                    np.float32(1.0),
-                    diagonal,
-                    out=np.zeros_like(diagonal),
-                    where=np.abs(diagonal) > np.float32(1e-30),
-                )
-                omega_inv = np.ascontiguousarray(
-                    np.float32(self.omega) * inv_diag, dtype=np.float32
-                )
+                if use_zline:
+                    omega_inv = None
+                else:
+                    diagonal = (
+                        level_op.stiffness_diag.astype(np.float32, copy=False)
+                        + scaled_cap_f32
+                    )
+                    inv_diag = np.divide(
+                        np.float32(1.0),
+                        diagonal,
+                        out=np.zeros_like(diagonal),
+                        where=np.abs(diagonal) > np.float32(1e-30),
+                    )
+                    omega_inv = np.ascontiguousarray(
+                        np.float32(self.omega) * inv_diag, dtype=np.float32
+                    )
 
             self.gxs.append(np.ascontiguousarray(level_op.gx, dtype=np.float32))
             self.gys.append(np.ascontiguousarray(level_op.gy, dtype=np.float32))
@@ -1013,11 +1088,37 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
         self._x_bufs = [None] + [
             np.empty(op.shape[0], dtype=np.float32) for op in self.operators[1:]
         ]
-        self._scratch_bufs = (
-            [None] + [np.empty(op.shape[0], dtype=np.float32) for op in self.operators[1:-1]]
-            if len(self.operators) > 1
-            else []
-        )
+        if len(self.operators) > 1:
+            if use_zline and residual_restrict_2x2_f32_native is not None:
+                self._scratch_bufs = [None] * (len(self.operators) - 1)
+            else:
+                self._scratch_bufs = [None] + [
+                    np.empty(op.shape[0], dtype=np.float32) for op in self.operators[1:-1]
+                ]
+        else:
+            self._scratch_bufs = []
+
+    def _needs_level0_scratch(self) -> bool:
+        return not (_can_use_zline_structured() and residual_restrict_2x2_f32_native is not None)
+
+    def _get_omega_inv_diag(self, level: int) -> np.ndarray:
+        omega_inv = self.omega_inv_diags[level]
+        if omega_inv is None:
+            op = self.operators[level]
+            b_f32 = op.boundary_diag.astype(np.float32, copy=False)
+            s_f32 = op.stiffness_diag.astype(np.float32, copy=False)
+            diagonal = s_f32 + (self.diag_masses[level] - b_f32)
+            inv_diag = np.divide(
+                np.float32(1.0),
+                diagonal,
+                out=np.zeros_like(diagonal),
+                where=np.abs(diagonal) > np.float32(1e-30),
+            )
+            omega_inv = np.ascontiguousarray(
+                np.float32(self.omega) * inv_diag, dtype=np.float32
+            )
+            self.omega_inv_diags[level] = omega_inv
+        return omega_inv
 
     def _level_shape(self, level: int):
         op = self.operators[level]
@@ -1036,10 +1137,11 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
         gy = self.gys[level]
         gz = self.gzs[level]
         diag_mass = self.diag_masses[level]
-        omega_inv = self.omega_inv_diags[level]
         rhs = self._rhs_bufs[level]
         x = self._x_bufs[level]
-        scratch = self._scratch_bufs[level]
+        use_zline = _can_use_zline_structured()
+        omega_inv = None if use_zline else self._get_omega_inv_diag(level)
+        scratch = None if use_zline else self._ensure_scratch(level)
 
         _smooth_f32(
             op.layer_count,
@@ -1055,6 +1157,12 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
             scratch,
             self.smooth_steps,
             zero_init=zero_init,
+            reverse=False,
+        )
+        restrict_scratch = (
+            None
+            if residual_restrict_2x2_f32_native is not None
+            else self._ensure_scratch(level)
         )
         _residual_restrict_2x2_f32(
             op.layer_count,
@@ -1066,7 +1174,7 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
             diag_mass,
             rhs,
             x,
-            scratch,
+            restrict_scratch,
             self._rhs_bufs[level + 1],
         )
         self._cycle(level + 1)
@@ -1077,6 +1185,7 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
             self._x_bufs[level + 1],
             x,
         )
+        use_zline_post = _can_use_zline_structured()
         _smooth_f32(
             op.layer_count,
             op.rows,
@@ -1085,12 +1194,13 @@ class _StructuredGeometricMultigrid(_BaseGeometricMultigrid):
             gy,
             gz,
             diag_mass,
-            omega_inv,
+            None if use_zline_post else self._get_omega_inv_diag(level),
             rhs,
             x,
-            scratch,
+            None if use_zline_post else self._ensure_scratch(level),
             self.smooth_steps,
             zero_init=False,
+            reverse=True,
         )
 
 
@@ -1530,19 +1640,24 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         level1_cap_f32: np.ndarray,
         derivative_scale: float,
         omega: float = 0.72,
-        smooth_steps: int = 2,
+        smooth_steps: Optional[int] = None,
     ):
         self.compact_op = compact_op
         self.coarse_operators = coarse_operators
         self.omega = float(omega)
-        self.smooth_steps = int(smooth_steps)
+        use_zline = _can_use_zline_compact()
+        self.smooth_steps = (
+            int(smooth_steps)
+            if smooth_steps is not None
+            else (1 if use_zline else 2)
+        )
         self.scale = float(derivative_scale)
 
         self.gxs: List[np.ndarray] = []
         self.gys: List[np.ndarray] = []
         self.gzs: List[np.ndarray] = []
         self.diag_masses: List[np.ndarray] = []
-        self.omega_inv_diags: List[np.ndarray] = []
+        self.omega_inv_diags: List[Optional[np.ndarray]] = []
 
         scaled_cap_f32 = np.ascontiguousarray(
             np.float32(self.scale) * level1_cap_f32, dtype=np.float32
@@ -1564,22 +1679,27 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
                 level_op.boundary_diag.astype(np.float32, copy=False) + scaled_cap_f32,
                 dtype=np.float32,
             )
-            diagonal = (
-                level_op.stiffness_diag.astype(np.float32, copy=False) + scaled_cap_f32
-            )
-            inv_diag = np.divide(
-                np.float32(1.0),
-                diagonal,
-                out=np.zeros_like(diagonal),
-                where=np.abs(diagonal) > np.float32(1e-30),
-            )
+            if use_zline:
+                omega_inv = None
+            else:
+                diagonal = (
+                    level_op.stiffness_diag.astype(np.float32, copy=False)
+                    + scaled_cap_f32
+                )
+                inv_diag = np.divide(
+                    np.float32(1.0),
+                    diagonal,
+                    out=np.zeros_like(diagonal),
+                    where=np.abs(diagonal) > np.float32(1e-30),
+                )
+                omega_inv = np.ascontiguousarray(
+                    np.float32(self.omega) * inv_diag, dtype=np.float32
+                )
             self.gxs.append(np.ascontiguousarray(level_op.gx, dtype=np.float32))
             self.gys.append(np.ascontiguousarray(level_op.gy, dtype=np.float32))
             self.gzs.append(np.ascontiguousarray(level_op.gz, dtype=np.float32))
             self.diag_masses.append(diag_mass)
-            self.omega_inv_diags.append(
-                np.ascontiguousarray(np.float32(self.omega) * inv_diag, dtype=np.float32)
-            )
+            self.omega_inv_diags.append(omega_inv)
 
         self.coarse_solver = _build_coarse_solver(
             self.coarse_operators[-1], scaled_cap_f32
@@ -1593,15 +1713,76 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         self._x_bufs = [None] + [
             np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators
         ]
-        self._scratch_bufs = [None] + [
-            np.empty(op.shape[0], dtype=np.float32) for op in self.coarse_operators[:-1]
-        ]
+        if (
+            use_zline
+            and residual_restrict_2x2_compact_f32_native is not None
+            and residual_restrict_2x2_f32_native is not None
+        ):
+            self._scratch_bufs = [None] * len(self.coarse_operators)
+        else:
+            self._scratch_bufs = [None] + [
+                np.empty(op.shape[0], dtype=np.float32)
+                for op in self.coarse_operators[:-1]
+            ]
 
-    def _smooth_level0(self, zero_init: bool) -> None:
+    def _needs_level0_scratch(self) -> bool:
+        return not (
+            _can_use_zline_compact()
+            and residual_restrict_2x2_compact_f32_native is not None
+        )
+
+    def _get_omega_inv_diag(self, c_idx: int) -> np.ndarray:
+        omega_inv = self.omega_inv_diags[c_idx]
+        if omega_inv is None:
+            op = self.coarse_operators[c_idx]
+            b_f32 = op.boundary_diag.astype(np.float32, copy=False)
+            s_f32 = op.stiffness_diag.astype(np.float32, copy=False)
+            diagonal = s_f32 + (self.diag_masses[c_idx] - b_f32)
+            inv_diag = np.divide(
+                np.float32(1.0),
+                diagonal,
+                out=np.zeros_like(diagonal),
+                where=np.abs(diagonal) > np.float32(1e-30),
+            )
+            omega_inv = np.ascontiguousarray(
+                np.float32(self.omega) * inv_diag, dtype=np.float32
+            )
+            self.omega_inv_diags[c_idx] = omega_inv
+        return omega_inv
+
+    def _smooth_level0(self, zero_init: bool, reverse: bool = False) -> None:
         op = self.compact_op
         rhs = self._rhs_bufs[0]
         x = self._x_bufs[0]
-        scratch = self._scratch_bufs[0]
+        if _can_use_zline_compact():
+            native_out = rbgs_zline_compact_f32_native(
+                op.layer_count,
+                op.rows,
+                op.cols,
+                op.copper_mask,
+                op.via_enh,
+                op.heatsink_mask,
+                op.gx_lut,
+                op.gy_lut,
+                op.gz_scale,
+                op.cap_lut,
+                op.pad_cap_cell,
+                op.top_diag,
+                op.bot_air_diag,
+                op.bot_pad_diag,
+                self.scale,
+                rhs,
+                x,
+                steps=self.smooth_steps,
+                zero_init=zero_init,
+                reverse=reverse,
+            )
+            if native_out is not None:
+                if native_out is not x:
+                    np.copyto(x, native_out)
+                return
+
+        scratch = self._ensure_scratch(0)
         if damped_jacobi_compact_f32_native is not None:
             native_out = damped_jacobi_compact_f32_native(
                 op.layer_count,
@@ -1665,7 +1846,6 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         op = self.compact_op
         rhs = self._rhs_bufs[0]
         x = self._x_bufs[0]
-        scratch = self._scratch_bufs[0]
         coarse_rhs = self._rhs_bufs[1]
         if residual_restrict_2x2_compact_f32_native is not None:
             native_out = residual_restrict_2x2_compact_f32_native(
@@ -1693,6 +1873,7 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
                     np.copyto(coarse_rhs, native_out)
                 return
 
+        scratch = self._ensure_scratch(0)
         _compact_apply_f32_into(op, self.scale, x, scratch)
         np.subtract(rhs, scratch, out=scratch)
         _restrict_2x2_into(
@@ -1721,7 +1902,7 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
 
         if level == 0:
             op = self.compact_op
-            self._smooth_level0(zero_init=zero_init)
+            self._smooth_level0(zero_init=zero_init, reverse=False)
             self._residual_restrict_level0()
             self._cycle(1)
             _prolong_add_2x2_f32(
@@ -1731,7 +1912,7 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
                 self._x_bufs[1],
                 self._x_bufs[0],
             )
-            self._smooth_level0(zero_init=False)
+            self._smooth_level0(zero_init=False, reverse=True)
             return
 
         c_idx = level - 1
@@ -1740,10 +1921,9 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         gy = self.gys[c_idx]
         gz = self.gzs[c_idx]
         diag_mass = self.diag_masses[c_idx]
-        omega_inv = self.omega_inv_diags[c_idx]
         rhs = self._rhs_bufs[level]
         x = self._x_bufs[level]
-        scratch = self._scratch_bufs[level]
+        use_zline = _can_use_zline_structured()
 
         _smooth_f32(
             op.layer_count,
@@ -1753,12 +1933,18 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
             gy,
             gz,
             diag_mass,
-            omega_inv,
+            None if use_zline else self._get_omega_inv_diag(c_idx),
             rhs,
             x,
-            scratch,
+            None if use_zline else self._ensure_scratch(level),
             self.smooth_steps,
             zero_init=zero_init,
+            reverse=False,
+        )
+        restrict_scratch = (
+            None
+            if residual_restrict_2x2_f32_native is not None
+            else self._ensure_scratch(level)
         )
         _residual_restrict_2x2_f32(
             op.layer_count,
@@ -1770,7 +1956,7 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
             diag_mass,
             rhs,
             x,
-            scratch,
+            restrict_scratch,
             self._rhs_bufs[level + 1],
         )
         self._cycle(level + 1)
@@ -1781,6 +1967,7 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
             self._x_bufs[level + 1],
             x,
         )
+        use_zline_post = _can_use_zline_structured()
         _smooth_f32(
             op.layer_count,
             op.rows,
@@ -1789,12 +1976,13 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
             gy,
             gz,
             diag_mass,
-            omega_inv,
+            None if use_zline_post else self._get_omega_inv_diag(c_idx),
             rhs,
             x,
-            scratch,
+            None if use_zline_post else self._ensure_scratch(level),
             self.smooth_steps,
             zero_init=False,
+            reverse=True,
         )
 
 

@@ -1569,6 +1569,7 @@ class TestSteadyStateAndSpeedups:
         """V-cycle with native float32 MG kernels matches pure-NumPy fallback."""
         args, capacity, power = self._build_problem(layers=2, rows=33, cols=37)
         op, fast_b, _, _ = build_structured_operator(*args)
+        monkeypatch.setattr(thermal_solver, "HAS_NATIVE_ZLINE", False)
         _, M_mg = op.implicit_linear_operator(capacity, 0.5)
         rhs = power + fast_b + 0.5 * capacity * 25.0
 
@@ -2382,6 +2383,7 @@ class TestCompactLowRamOperatorAndHeatsink2D:
         ):
             monkeypatch.setattr(thermal_solver, attr, None)
         monkeypatch.setattr(thermal_solver, "HAS_NATIVE_COMPACT", False)
+        monkeypatch.setattr(thermal_solver, "HAS_NATIVE_ZLINE", False)
 
         res_numpy = run_simulation_matrix_free(
             cfg, compact_op, None, Q_sparse, None, None, heatsink_model=hs_2d
@@ -2552,6 +2554,90 @@ class TestCompactLowRamOperatorAndHeatsink2D:
                 res_tr_v4.k_norm_info["heatsink_temp_c"]
                 - res_tr_fb.k_norm_info["heatsink_temp_c"]
             ) < 1e-10
+
+    @pytest.mark.parametrize("heatsink_mode", [False, True])
+    def test_zline_vcycle_spd_symmetry_superlu_parity_and_v4_fallback(self, monkeypatch, heatsink_mode):
+        """v5 Red-Black Z-line V-cycle is exact SPD, matches SuperLU on anisotropic 6L PCB, and falls back to v4."""
+        if not thermal_solver.HAS_NATIVE_ZLINE:
+            pytest.skip("Requires native v5 Z-line smoother")
+
+        layers, rows, cols = 6, 24, 32
+        yy, xx = np.ogrid[:rows, :cols]
+        copper = np.zeros((layers, rows, cols), dtype=bool)
+        for l in range(layers):
+            copper[l] = (
+                ((xx > 3) & (xx < cols - 3) & (yy > 3) & (yy < rows - 3))
+                if (l % 2 == 0)
+                else ((np.mod(xx + l, 5) == 0) | (np.mod(yy + l, 7) == 0))
+            )
+        via_enh = np.ones((rows, cols), dtype=np.float64)
+        via_enh[(np.mod(yy, 6) == 0) & (np.mod(xx, 6) == 0)] = 250.0
+        hs_mask = np.zeros((rows, cols), dtype=bool)
+        hs_mask[rows // 3 : 2 * rows // 3, cols // 3 : 2 * cols // 3] = True
+
+        t_cu = np.full(layers, 35e-6)
+        t_fr4 = np.full(layers, 0.1e-3)
+        gaps = [0.1e-3] * (layers - 1)
+        dx = dy = 0.05e-3
+        amb = 25.0
+        settings = {
+            "h_conv": 10.0,
+            "pad_th": 1.0,
+            "pad_k": 3.0,
+            "use_heatsink": heatsink_mode,
+            "pad_sink_mode": "heatsink" if heatsink_mode else "fixed",
+            "heatsink_rth_kw": 5.0,
+        }
+        common = (
+            layers, rows, cols, copper, t_cu, t_fr4,
+            390.0, 0.3, dx, dy, via_enh, gaps,
+            hs_mask.astype(np.float64), settings, amb,
+        )
+        K, b, hA, _ = build_stiffness_matrix(*common)
+        struct_op, sb, shA, _ = build_structured_operator(*common)
+        compact_op = build_compact_structured_operator(*common)
+
+        cap_layers = np.empty_like(copper, dtype=np.float64)
+        for l in range(layers):
+            c_cu = 8960.0 * 385.0 * dx * dy * t_cu[l]
+            c_fr4 = 1850.0 * 1100.0 * dx * dy * t_fr4[l]
+            cap_layers[l] = np.where(copper[l], c_cu + c_fr4, c_fr4)
+        capacity = cap_layers.reshape(-1)
+
+        rng = np.random.default_rng(2026)
+        x_probe = rng.standard_normal(compact_op.shape[0])
+        y_probe = rng.standard_normal(compact_op.shape[0])
+        for op, cap_arg in ((compact_op, None), (struct_op, capacity)):
+            for scale in (0.0, 0.5):
+                _, M_z = op.implicit_linear_operator(cap_arg, scale)
+                Mx = M_z.matvec(x_probe)
+                My = M_z.matvec(y_probe)
+                dot_xy = float(np.dot(x_probe, My))
+                dot_yx = float(np.dot(y_probe, Mx))
+                assert float(np.dot(x_probe, Mx)) > 0.0
+                assert abs(dot_xy - dot_yx) <= 1e-5 * max(1.0, abs(dot_xy), abs(dot_yx))
+
+        power = np.zeros(compact_op.shape[0], dtype=np.float64)
+        src = np.zeros((layers, rows, cols), dtype=bool)
+        src[0, rows // 2 - 2 : rows // 2 + 2, cols // 2 - 2 : cols // 2 + 2] = True
+        power[src.reshape(-1)] = 3.5 / np.count_nonzero(src)
+
+        hs_3d = build_heatsink_model(layers, rows, cols, dx, dy, hs_mask.astype(np.float64), settings, amb) if heatsink_mode else None
+        hs_2d = compact_op.build_heatsink_model(settings, amb)
+
+        ss_cfg = SolverConfig(sim_time=100.0, amb=amb, dt_base=1.0, steps_target=50, steady_state=True)
+        res_superlu = run_steady_state(ss_cfg, K, power, b, hA, layers, rows, cols, heatsink_model=hs_3d)
+        res_v5 = run_steady_state_matrix_free(ss_cfg, compact_op, None, power, None, None, heatsink_model=hs_2d)
+
+        np.testing.assert_allclose(res_v5.T, res_superlu.T, rtol=1e-4, atol=1e-3)
+        if heatsink_mode:
+            assert abs(res_v5.k_norm_info["heatsink_temp_c"] - res_superlu.k_norm_info["heatsink_temp_c"]) < 1e-4
+
+        # Verify graceful v4 fallback when Z-line is unavailable
+        compact_op.clear_caches()
+        monkeypatch.setattr(thermal_solver, "HAS_NATIVE_ZLINE", False)
+        res_v4 = run_steady_state_matrix_free(ss_cfg, compact_op, None, power, None, None, heatsink_model=hs_2d)
+        np.testing.assert_allclose(res_v5.T, res_v4.T, rtol=1e-5, atol=1e-5)
 
 
 class TestSteadyStatePcgProgress:

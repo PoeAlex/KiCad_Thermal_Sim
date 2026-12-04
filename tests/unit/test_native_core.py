@@ -294,15 +294,17 @@ _MG_SHAPES = [
 
 
 @pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
-def test_compiled_core_reports_v4_and_pcg_support(compiled_native_core):
-    assert compiled_native_core.version == 4
+def test_compiled_core_reports_v5_and_zline_support(compiled_native_core):
+    assert compiled_native_core.version == 5
     assert compiled_native_core.has_mg is True
     assert compiled_native_core.has_compact is True
     assert compiled_native_core.has_pcg is True
+    assert compiled_native_core.has_zline is True
     assert native_core.HAS_NATIVE_CORE is True
     assert native_core.HAS_NATIVE_MG is True
     assert native_core.HAS_NATIVE_COMPACT is True
     assert native_core.HAS_NATIVE_PCG is True
+    assert native_core.HAS_NATIVE_ZLINE is True
 
 
 @pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
@@ -522,6 +524,7 @@ def test_v1_library_loads_cleanly_with_mg_fallback(tmp_path, monkeypatch):
     assert v1_core.has_mg is False
     assert v1_core.has_compact is False
     assert v1_core.has_pcg is False
+    assert v1_core.has_zline is False
 
     empty = np.empty(0, dtype=np.float64)
     out = v1_core.apply_structured(
@@ -1305,3 +1308,210 @@ def test_omp_threads_env_override_in_subprocess(compiled_native_core, env_val):
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def _numpy_reference_rbgs_zline(
+    layer_count, rows, cols, gx, gy, gz, diag_mass, rhs, x0, steps, zero_init, reverse
+):
+    if zero_init:
+        if steps == 0:
+            return np.zeros_like(rhs, dtype=np.float64)
+        x = np.zeros((layer_count, rows, cols), dtype=np.float64)
+    else:
+        x = np.array(x0, dtype=np.float64, copy=True).reshape(layer_count, rows, cols)
+    rhs_v = np.asarray(rhs, dtype=np.float64).reshape(layer_count, rows, cols)
+    dm_v = np.asarray(diag_mass, dtype=np.float64).reshape(layer_count, rows, cols)
+
+    for _ in range(steps):
+        colors = (1, 0) if reverse else (0, 1)
+        for color in colors:
+            x_new = x.copy()
+            for r in range(rows):
+                for c in range(cols):
+                    if (r + c) & 1 != color:
+                        continue
+                    T = np.zeros((layer_count, layer_count), dtype=np.float64)
+                    b = rhs_v[:, r, c].copy()
+                    for l in range(layer_count):
+                        d = dm_v[l, r, c]
+                        if c > 0:
+                            gl = gx[l, r, c - 1]
+                            d += gl
+                            b[l] += gl * x[l, r, c - 1]
+                        if c + 1 < cols:
+                            gr = gx[l, r, c]
+                            d += gr
+                            b[l] += gr * x[l, r, c + 1]
+                        if r > 0:
+                            gu = gy[l, r - 1, c]
+                            d += gu
+                            b[l] += gu * x[l, r - 1, c]
+                        if r + 1 < rows:
+                            gd = gy[l, r, c]
+                            d += gd
+                            b[l] += gd * x[l, r + 1, c]
+                        if l > 0:
+                            gp = gz[l - 1, r, c]
+                            d += gp
+                            T[l, l - 1] = -gp
+                        if l + 1 < layer_count:
+                            gn = gz[l, r, c]
+                            d += gn
+                            T[l, l + 1] = -gn
+                        T[l, l] = d
+                    x_new[:, r, c] = np.linalg.solve(T, b)
+            x = x_new
+    return x.reshape(-1)
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+@pytest.mark.parametrize("layer_count,rows,cols", [
+    (1, 1, 1),
+    (1, 3, 21),
+    (4, 1, 20),
+    (4, 20, 1),
+    (4, 19, 25),
+    (8, 17, 37),
+    (36, 5, 22),
+])
+@pytest.mark.parametrize("zero_init,steps,reverse", [
+    (True, 0, False),
+    (True, 1, False),
+    (True, 2, False),
+    (False, 1, True),
+    (False, 2, True),
+])
+def test_compiled_rbgs_zline_f32_matches_reference(
+    compiled_native_core, monkeypatch, layer_count, rows, cols, zero_init, steps, reverse
+):
+    gx, gy, gz, diag_mass, _, rhs, x0 = _make_random_problem(
+        layer_count, rows, cols, seed=4200 + layer_count * 31 + rows * 7 + cols
+    )
+    gx_f32 = gx.astype(np.float32)
+    gy_f32 = gy.astype(np.float32)
+    gz_f32 = gz.astype(np.float32)
+    dm_f32 = diag_mass.astype(np.float32)
+    rhs_f32 = rhs.astype(np.float32)
+    x0_f32 = x0.astype(np.float32)
+
+    expected = _numpy_reference_rbgs_zline(
+        layer_count, rows, cols,
+        gx_f32.astype(np.float64),
+        gy_f32.astype(np.float64),
+        gz_f32.astype(np.float64),
+        dm_f32.astype(np.float64),
+        rhs_f32.astype(np.float64),
+        x0_f32.astype(np.float64),
+        steps, zero_init, reverse,
+    )
+
+    monkeypatch.setattr(native_core, "NATIVE_CORE", compiled_native_core)
+    x_buf = None if zero_init else x0_f32.copy()
+    actual = native_core.rbgs_zline_f32_native(
+        layer_count, rows, cols, gx_f32, gy_f32, gz_f32, dm_f32, rhs_f32, x_buf,
+        steps=steps, zero_init=zero_init, reverse=reverse,
+    )
+    assert actual is not None
+    assert actual.dtype == np.float32
+    np.testing.assert_allclose(actual.astype(np.float64), expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+@pytest.mark.parametrize("layer_count,rows,cols", [
+    (1, 5, 22),
+    (4, 9, 25),
+    (8, 12, 37),
+    (36, 4, 21),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_compiled_rbgs_zline_compact_f32_matches_reference(
+    compiled_native_core, monkeypatch, layer_count, rows, cols, reverse
+):
+    rng = np.random.default_rng(7700 + layer_count * 17 + rows * 5 + cols)
+    cm = (rng.random((layer_count, rows, cols)) > 0.4).astype(np.uint8)
+    via_enh = rng.uniform(1.0, 200.0, size=(rows, cols)).astype(np.float32)
+    hs_mask = (rng.random((rows, cols)) > 0.6).astype(np.uint8)
+    gx_lut = rng.uniform(0.05, 1.5, size=(layer_count, 3))
+    gx_lut[:, 0] *= 0.2
+    gy_lut = rng.uniform(0.05, 1.5, size=(layer_count, 3))
+    gy_lut[:, 0] *= 0.2
+    gz_scale = rng.uniform(0.1, 2.0, size=max(layer_count - 1, 0))
+    cap_lut = rng.uniform(0.001, 0.02, size=(layer_count, 2))
+    pad_cap_cell = 0.003
+    top_diag = 0.002
+    bot_air_diag = 0.002
+    bot_pad_diag = 0.015
+    scale = 1.25
+
+    n = layer_count * rows * cols
+    rhs_f32 = rng.normal(2.0, 3.0, size=n).astype(np.float32)
+    x0_f32 = rng.normal(10.0, 4.0, size=n).astype(np.float32)
+
+    # Expand compact operator to dense float64 arrays for reference solve
+    gx_dense = np.zeros((layer_count, rows, max(cols - 1, 0)), dtype=np.float64)
+    gy_dense = np.zeros((layer_count, max(rows - 1, 0), cols), dtype=np.float64)
+    gz_dense = np.zeros((max(layer_count - 1, 0), rows, cols), dtype=np.float64)
+    dm_dense = np.zeros((layer_count, rows, cols), dtype=np.float64)
+    for l in range(layer_count):
+        if cols > 1:
+            gx_dense[l] = gx_lut[l][cm[l, :, :-1] + cm[l, :, 1:]]
+        if rows > 1:
+            gy_dense[l] = gy_lut[l][cm[l, :-1, :] + cm[l, 1:, :]]
+        cap_l = np.where(cm[l] != 0, cap_lut[l, 1], cap_lut[l, 0])
+        b_l = np.full((rows, cols), top_diag if l == 0 else 0.0, dtype=np.float64)
+        if l == layer_count - 1:
+            hs_b = hs_mask != 0
+            b_l += np.where(hs_b, bot_pad_diag, bot_air_diag)
+            cap_l = np.where(hs_b, cap_l + pad_cap_cell, cap_l)
+        dm_dense[l] = b_l + scale * cap_l
+    for l in range(layer_count - 1):
+        gz_dense[l] = gz_scale[l] * via_enh.astype(np.float64)
+
+    monkeypatch.setattr(native_core, "NATIVE_CORE", compiled_native_core)
+    for zero_init, steps in ((True, 1), (False, 2)):
+        expected = _numpy_reference_rbgs_zline(
+            layer_count, rows, cols, gx_dense, gy_dense, gz_dense,
+            dm_dense.reshape(-1), rhs_f32.astype(np.float64), x0_f32.astype(np.float64),
+            steps=steps, zero_init=zero_init, reverse=reverse,
+        )
+        x_buf = None if zero_init else x0_f32.copy()
+        actual = native_core.rbgs_zline_compact_f32_native(
+            layer_count, rows, cols, cm, via_enh, hs_mask,
+            gx_lut, gy_lut, gz_scale, cap_lut,
+            pad_cap_cell, top_diag, bot_air_diag, bot_pad_diag, scale,
+            rhs_f32, x_buf, steps=steps, zero_init=zero_init, reverse=reverse,
+        )
+        assert actual is not None
+        np.testing.assert_allclose(actual.astype(np.float64), expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not _HAS_LINUX_GPP, reason="Requires Linux with g++")
+def test_v4_library_disables_zline_cleanly(tmp_path, monkeypatch):
+    v4_src = tmp_path / "v4_stub.cpp"
+    v4_so = tmp_path / "libv4_stub.so"
+    v4_src.write_text(
+        """
+        extern "C" __attribute__((visibility("default")))
+        int thermalsim_core_version() { return 4; }
+        extern "C" __attribute__((visibility("default")))
+        int thermalsim_apply_structured(
+            int, int, int, const double*, const double*, const double*,
+            const double*, const double*, double*
+        ) { return 0; }
+        """,
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["g++", "-O2", "-shared", "-fPIC", str(v4_src), "-o", str(v4_so)],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    v4_core = native_core.NativeCore(v4_so)
+    assert v4_core.version == 4
+    assert v4_core.has_zline is False
+    monkeypatch.setattr(native_core, "NATIVE_CORE", v4_core)
+    f32_one = np.ones(1, dtype=np.float32)
+    empty_f32 = np.empty(0, dtype=np.float32)
+    assert native_core.rbgs_zline_f32_native(
+        1, 1, 1, empty_f32, empty_f32, empty_f32, f32_one, f32_one, None, steps=1, zero_init=True
+    ) is None
