@@ -116,7 +116,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.5.3"
+PLUGIN_VERSION = "0.5.4"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -1541,6 +1541,15 @@ def _validate_with_context(
             "code": "INVALID_PARAMETER",
             "target": "power_scale",
             "message": f"power_scale must be >= 0 (got {norm['power_scale']}).",
+        })
+    if norm["grid_node_budget"] < 1000 or norm["grid_node_budget"] > MAX_CUSTOM_GRID_NODES:
+        errors.append({
+            "code": "INVALID_PARAMETER",
+            "target": "grid_node_budget",
+            "message": (
+                f"grid_node_budget must be between 1000 and {MAX_CUSTOM_GRID_NODES} "
+                f"(got {norm['grid_node_budget']})."
+            ),
         })
 
     _, unfilled_zones = _count_zones(board)

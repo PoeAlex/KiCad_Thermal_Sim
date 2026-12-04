@@ -124,7 +124,7 @@ Shows detected copper layers with thicknesses and dielectric gaps parsed from th
   - **Balanced** (default) - up to **3M** nodes
   - **Detailed** - up to **8M** nodes
   - **Very detailed** - up to **16M** nodes
-  - **Custom** - explicit upper limit up to **100M** nodes (~80–125 MB per 1M nodes with the Compact Native C++ core; values above 25M can use several GB of RAM)
+  - **Custom** - explicit upper limit up to **400M** nodes (~80–125 MB per 1M nodes with the Compact Native C++ core; values above 25M can use several GB of RAM)
 
 The live estimate shows requested versus actual cell size, grid dimensions, total nodes, approximate resolvable feature size, calibrated memory range, and a relative runtime class. For large boards, ThermalSim automatically coarsens the requested cell size toward 85% of the selected budget so you keep most of your chosen detail while staying within limits. The report records the requested and actual resolution, compute budget, and simulated board fraction.
 
@@ -390,7 +390,7 @@ The plugin is split into focused modules:
 | `stackup_parser.py` | Parse copper/dielectric layers from `.kicad_pcb` S-expressions |
 | `gui_dialogs.py` | wxPython dialog for simulation parameters |
 | `geometry_mapper.py` | Accurately rasterize continuous sub-grid tracks, arcs, rotated/offset SMD & THT pads (`GetLayerSet()`), vias, and fast scanline filled zones |
-| `electrical_solver.py` | Solve DC current flow (including arc-accurate `PCB_ARC` discretization, stackup `gap_m` via coupling, Geometric-Aggregation Multigrid PCG, per-net tight 2D bbox cropping, parallel multi-net solving, and bundle reuse + warm-start across coupling passes) and convert copper losses to heat sources |
+| `electrical_solver.py` | Solve DC current flow (including arc-accurate `PCB_ARC` discretization, stackup `gap_m` via coupling, 12-level `int64` Geometric-Aggregation Multigrid PCG with iterative coarse fallback and SuperLU OOM guard, per-net tight 2D bbox cropping, RAM-aware parallel multi-net solving, and bundle reuse + warm-start across coupling passes) and convert copper losses to heat sources |
 | `thermal_solver.py` | Direct steady-state, FMG-preconditioned PCG, geometric transient BDF2 (with exact harmonic Cu/FR4 sheet conductance, PWL breakpoint/step-average integration, and exact fixed-sink energy balance), and Dynamic 0D Heatsink (Sherman-Morrison) solvers |
 | `native_core.py` | Cross-platform loader (`ctypes`) for the optional Native C++/OpenMP v4 Compact Low-RAM & Fused PCG core |
 | `native/thermalsim_core.cpp` | C++/OpenMP v4 stencil, mixed-precision `float32` multigrid, and fused `float64` PCG kernels |

@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-ThermalSim (**v0.5.3**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v4** Compact Low-RAM Multigrid & Fused PCG core (with pure NumPy/SciPy fallback), and BDF2 time integration.
+ThermalSim (**v0.5.4**) is a KiCad 9.0 & 10.0 PCB Editor plugin and headless automation tool for fast 2.5D steady-state and transient thermal simulation. It simulates heat spreading across multilayer PCBs using finite volume methods, a Native C++/OpenMP **v4** Compact Low-RAM Multigrid & Fused PCG core (with pure NumPy/SciPy fallback), and BDF2 time integration.
 
 ## Dependencies
 
@@ -187,7 +187,7 @@ THERMALSIM_HEADLESS=1 python3 benchmark_real_board.py /path/to/board.kicad_pcb -
 - **Geometric Matrix-Free Transient (`_build_geometric_phase_plan`)**: 5-phase geometrically growing BDF2 time stepping for `time_stepping="auto"` / `"geometric"` in matrix-free transient runs (reusing the cached MG hierarchy per phase and stopping losslessly when steady state is reached). For PWL profiles, solver steps align with PWL breakpoints and use exact step-averaged power quadrature with integrated energy balance diagnostics. Legacy direct solver supports `auto`, `multi_phase`, `two_phase`, and `uniform` BDF2.
 - **Exact In-Plane Sheet Conductance & Energy Balance**: Copper/FR4 interface conductances use exact series harmonic mean of effective cell sheet conductances (including parallel FR4 on copper cells), and fixed-temperature thermal-pad energy balance evaluates heat flow against `pad_sink_temp_c`.
 - **Dynamic 0D Heatsink via Sherman-Morrison (`_HeatsinkPhaseState`)**: Couples the lumped 0D heatsink node ($R_{\text{th}}$, $C_{\text{hs}}$) to the PCB `User.Eco1` thermal pad via an exact rank-1 Sherman-Morrison update $(A + \alpha u v^T)^{-1}$ using one precomputed solve per phase/steady solve.
-- **Fast Electrical DC Solver (`electrical_solver.py`)**: Uses Geometric-Aggregation Galerkin Multigrid PCG (`MG-PCG`, falling back to Jacobi-CG / SuperLU) on large nets (`>= 25,000` nodes), per-net tight 2D bounding-box cropping with full-board coordinate alignment, parallel multi-net solving via `ThreadPoolExecutor`, and `ElectricalGeometryBundle` + `initial_potentials` warm-start reuse across electro-thermal coupling passes.
+- **Fast Electrical DC Solver (`electrical_solver.py`)**: Uses 12-level `int64` Geometric-Aggregation Galerkin Multigrid PCG (`MG-PCG`, with iterative coarse fallback, continuation MG-PCG, warm-started Jacobi-CG, and a 100k-node SuperLU OOM guard) on large nets (`>= 25,000` nodes), per-net tight 2D bounding-box cropping with full-board coordinate alignment, RAM-aware parallel multi-net solving via `ThreadPoolExecutor`, and `ElectricalGeometryBundle` + `initial_potentials` warm-start reuse across electro-thermal coupling passes.
 
 ## Output Files
 

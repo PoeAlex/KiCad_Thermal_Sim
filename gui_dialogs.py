@@ -65,7 +65,7 @@ TOOLTIP_TEXTS = {
     'grid_detail': "Compute budget used to preserve the desired cell size on large simulations.",
     'grid_node_budget': (
         "Maximum total solver nodes across all copper layers in Custom mode "
-        "(up to 100 million). Compact native mode uses ~80-125 MB per 1M nodes."
+        "(up to 400 million). Compact native mode uses ~80-125 MB per 1M nodes."
     ),
     'grid_estimate': (
         "Live estimate of actual grid cell size, total solver nodes across all copper "
@@ -151,7 +151,7 @@ GRID_DETAIL_PRESETS = {
 }
 DEFAULT_GRID_DETAIL = "balanced"
 DEFAULT_GRID_NODE_BUDGET = GRID_DETAIL_PRESETS[DEFAULT_GRID_DETAIL][0]
-MAX_CUSTOM_GRID_NODES = 100_000_000
+MAX_CUSTOM_GRID_NODES = 400_000_000
 
 HEATSINK_MATERIAL_OPTIONS = [
     ("Aluminium (897 J/kg\u00b7K)", "aluminium", 897.0),

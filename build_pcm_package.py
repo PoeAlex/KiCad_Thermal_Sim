@@ -17,7 +17,7 @@ import os
 import sys
 import zipfile
 
-VERSION = "0.5.3"
+VERSION = "0.5.4"
 
 IDENTIFIER = "com.github.poealex.kicad-thermal-sim"
 
@@ -87,7 +87,7 @@ def build_metadata(version):
             "- Automatic stackup detection from board file\n"
             "- Multi-layer heat spreading with via coupling\n"
             "- DC current-flow Joule heating in traces, vias, and zones\n"
-            "- High-resolution uniform meshing up to 100M nodes\n"
+            "- High-resolution uniform meshing up to 400M nodes\n"
             "- Piecewise-linear (PWL) time-varying power profiles\n"
             "- Heatsink/thermal-pad support (User.Eco1 layer) with fixed sink "
             "or dynamic 0D heatsink (R_th + thermal mass)\n"

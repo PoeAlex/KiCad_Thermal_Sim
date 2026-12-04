@@ -1143,22 +1143,22 @@ class TestSimulationDetailSettings:
         assert values['grid_node_budget'] == 3_000_000
         assert not dlg.grid_node_budget_input.IsEnabled()
 
-    def test_custom_mode_accepts_one_hundred_million_nodes(self):
-        """The Custom spinner and settings serializer should accept 100M nodes."""
+    def test_custom_mode_accepts_four_hundred_million_nodes(self):
+        """The Custom spinner and settings serializer should accept 400M nodes."""
         from ThermalSim.gui_dialogs import SettingsDialog
 
         dlg = SettingsDialog(None, 1, 0.5, ["F.Cu", "B.Cu"])
         dlg.grid_detail_choice.SetSelection(4)
         dlg._on_grid_detail_changed(None)
-        dlg.grid_node_budget_input.SetValue(100_000_000)
+        dlg.grid_node_budget_input.SetValue(400_000_000)
         values = dlg.get_values()
 
         assert values['grid_detail_level'] == 'custom'
-        assert values['grid_node_budget'] == 100_000_000
-        assert values['grid_max_cells'] == 50_000_000
-        assert values['grid_target_cells'] == 42_500_000
+        assert values['grid_node_budget'] == 400_000_000
+        assert values['grid_max_cells'] == 200_000_000
+        assert values['grid_target_cells'] == 170_000_000
 
-    def test_custom_defaults_are_clamped_to_one_hundred_million_nodes(self):
+    def test_custom_defaults_are_clamped_to_four_hundred_million_nodes(self):
         """Oversized imported settings should be clamped to the UI maximum."""
         from ThermalSim.gui_dialogs import SettingsDialog
 
@@ -1166,12 +1166,12 @@ class TestSimulationDetailSettings:
             None, 1, 0.5, ["F.Cu", "B.Cu"],
             defaults={
                 'grid_detail_level': 'custom',
-                'grid_node_budget': 250_000_000,
+                'grid_node_budget': 600_000_000,
             },
         )
 
-        assert dlg.grid_node_budget_input.GetValue() == 100_000_000
-        assert dlg.get_values()['grid_node_budget'] == 100_000_000
+        assert dlg.grid_node_budget_input.GetValue() == 400_000_000
+        assert dlg.get_values()['grid_node_budget'] == 400_000_000
 
     def test_apply_defaults_without_grid_settings_keeps_defaults(self):
         """Old JSON settings should migrate to the Balanced detail preset."""

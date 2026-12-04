@@ -119,7 +119,7 @@
     "grid_node_budget": {
       "type": "integer",
       "minimum": 1000,
-      "maximum": 100000000,
+      "maximum": 400000000,
       "description": "Explicit maximum total solver nodes across all layers (derived from grid_detail_level when omitted)."
     },
     "mesh_mode": {

@@ -2161,7 +2161,7 @@ def test_mg_pcg_multilayer_stitched_via_accuracy_and_warm_start(monkeypatch):
     assert len(cg_calls) == 1
     cold_iters, has_x0, maxiter = cg_calls[0]
     assert not has_x0
-    assert maxiter == 160
+    assert maxiter == 500
     assert cold_iters < 80
 
     # Warm-start from near-solution converges in significantly fewer CG iterations
@@ -2483,3 +2483,307 @@ def test_parallel_multi_net_solve_deterministic_order_and_parity():
             atol=1e-12,
         )
     assert any(done == 100 for done, _, _ in events)
+
+
+def test_solve_electrical_system_accepts_positive_info_when_residual_converged(monkeypatch):
+    """Iterative solutions with info > 0 and rel_res <= 1e-6 are accepted without spsolve."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=20, cols=20)
+    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+
+    spsolve_calls = []
+    monkeypatch.setattr(
+        electrical_solver.spla,
+        "cg",
+        lambda a, b, **kwargs: (expected * (1.0 + 1e-8), 500),
+    )
+    monkeypatch.setattr(
+        electrical_solver.spla,
+        "spsolve",
+        lambda *args, **kwargs: spsolve_calls.append(True),
+    )
+
+    sol = _solve_electrical_system(
+        sub_lap,
+        sub_rhs,
+        iterative_threshold=10,
+        node_coords=coords,
+    )
+    np.testing.assert_allclose(sol, expected, rtol=1e-7, atol=1e-12)
+    assert spsolve_calls == []
+
+
+def test_mg_preconditioner_coarsest_splu_oom_uses_iterative_fallback(monkeypatch):
+    """Coarsest-level SuperLU MemoryError falls back to iterative coarse solve and still converges."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=44, cols=44)
+    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+
+    spsolve_calls = []
+
+    def fail_splu(*args, **kwargs):
+        raise MemoryError("not enough memory to perform factorization")
+
+    monkeypatch.setattr(electrical_solver.spla, "splu", fail_splu)
+    monkeypatch.setattr(
+        electrical_solver.spla,
+        "spsolve",
+        lambda *args, **kwargs: spsolve_calls.append(True),
+    )
+
+    sol = _solve_electrical_system(
+        sub_lap,
+        sub_rhs,
+        iterative_threshold=100,
+        node_coords=coords,
+    )
+    rel_err = float(np.linalg.norm(sol - expected) / np.linalg.norm(expected))
+    assert rel_err < 1e-5
+    assert spsolve_calls == []
+
+
+def test_solve_electrical_system_never_calls_spsolve_above_direct_limit(monkeypatch):
+    """Huge nets above _ELECTRICAL_DIRECT_MAX_NODES never invoke spla.spsolve."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=22, cols=22)
+    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+    n_nodes = sub_lap.shape[0]
+    assert n_nodes > 500
+
+    def forbid_spsolve(*args, **kwargs):
+        raise AssertionError("spla.spsolve must never be called above _ELECTRICAL_DIRECT_MAX_NODES")
+
+    monkeypatch.setattr(electrical_solver, "_ELECTRICAL_DIRECT_MAX_NODES", 500)
+    monkeypatch.setattr(electrical_solver.spla, "spsolve", forbid_spsolve)
+
+    # 1) Converged iterative solve succeeds even if iterative_threshold > _ELECTRICAL_DIRECT_MAX_NODES
+    sol_ok = _solve_electrical_system(
+        sub_lap,
+        sub_rhs,
+        iterative_threshold=10_000,
+        node_coords=coords,
+    )
+    assert float(np.linalg.norm(sol_ok - expected) / np.linalg.norm(expected)) < 1e-5
+
+    # 2) Best finite iterate within relaxed tolerance (<= 1e-4) is accepted with a warning
+    monkeypatch.setattr(
+        electrical_solver.spla,
+        "cg",
+        lambda a, b, **kwargs: (expected * (1.0 + 2e-5), 500),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sol_relaxed = _solve_electrical_system(
+            sub_lap,
+            sub_rhs,
+            iterative_threshold=100,
+            node_coords=coords,
+        )
+    assert any(issubclass(w.category, RuntimeWarning) for w in caught)
+    np.testing.assert_allclose(sol_relaxed, expected * (1.0 + 2e-5))
+
+    # 3) Total non-convergence raises RuntimeError without invoking spsolve
+    monkeypatch.setattr(
+        electrical_solver.spla,
+        "cg",
+        lambda a, b, **kwargs: (np.zeros_like(b), 500),
+    )
+    with pytest.raises(RuntimeError, match="SuperLU"):
+        _solve_electrical_system(
+            sub_lap,
+            sub_rhs,
+            iterative_threshold=100,
+            node_coords=coords,
+        )
+
+
+def test_solve_electrical_system_small_net_spsolve_oom_falls_back_to_iterative(monkeypatch):
+    """When spla.spsolve raises MemoryError below _ELECTRICAL_DIRECT_MAX_NODES, iterative fallback solves it."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=16, cols=16)
+    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+
+    def oom_spsolve(*args, **kwargs):
+        raise MemoryError("not enough memory to perform factorization")
+
+    monkeypatch.setattr(electrical_solver.spla, "spsolve", oom_spsolve)
+    sol = _solve_electrical_system(
+        sub_lap,
+        sub_rhs,
+        iterative_threshold=10_000,
+        node_coords=coords,
+    )
+    assert float(np.linalg.norm(sol - expected) / np.linalg.norm(expected)) < 1e-5
+
+
+def test_mg_preconditioner_coarsens_beyond_6_levels_with_int64_keys(monkeypatch):
+    """_build_mg_preconditioner coarsens >6 levels (up to 12) and uses int64 aggregation keys."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=1, rows=140, cols=140)
+    # Shift coordinates past 32-bit multiplication range to verify int64 keys
+    node_l = coords[0].astype(np.int32)
+    node_r = (coords[1] + 50_000).astype(np.int32)
+    node_c = (coords[2] + 50_000).astype(np.int32)
+
+    key_dtypes = []
+    level_sizes = []
+    real_unique = np.unique
+
+    def spy_unique(arr, *args, **kwargs):
+        key_dtypes.append(arr.dtype)
+        level_sizes.append(int(arr.size))
+        return real_unique(arr, *args, **kwargs)
+
+    monkeypatch.setattr(electrical_solver, "_ELECTRICAL_MG_COARSEST_MAX_NODES", 8)
+    monkeypatch.setattr(electrical_solver.np, "unique", spy_unique)
+
+    m_mg = electrical_solver._build_mg_preconditioner(sub_lap, node_l, node_r, node_c)
+    out = m_mg.matvec(sub_rhs)
+
+    assert len(level_sizes) > 6
+    assert len(level_sizes) <= 12
+    assert all(dt == np.int64 for dt in key_dtypes)
+    assert out.shape == sub_rhs.shape
+    assert np.all(np.isfinite(out))
+
+
+def test_solve_electrical_heating_ram_aware_worker_cap(monkeypatch):
+    """solve_electrical_heating caps ThreadPoolExecutor workers based on net cell counts."""
+    import concurrent.futures
+
+    config = ElectricalConfig(
+        copper_ids=[F_Cu],
+        rows=10,
+        cols=10,
+        x_min=0.0,
+        y_min=0.0,
+        res=1.0,
+        t_cu=np.array([35e-6], dtype=np.float64),
+    )
+
+    def _make_inputs(n_nets: int, cells_per_net: list):
+        terminals = []
+        net_masks = {}
+        for idx in range(n_nets):
+            net_code = idx + 1
+            net_name = f"NET_{net_code}"
+            net_key = f"C:{net_code}"
+            p_a = _pad(1.0, 1.0, f"{idx}A", net_code=net_code, net_name=net_name)
+            p_b = _pad(5.0, 1.0, f"{idx}B", net_code=net_code, net_name=net_name)
+            terminals.extend([
+                CurrentTerminal(p_a, f"J{idx}-1", net_name, net_code, 1.0),
+                CurrentTerminal(p_b, f"J{idx}-2", net_name, net_code, -1.0),
+            ])
+            mask = np.zeros(cells_per_net[idx], dtype=bool)
+            mask[:] = True
+            net_masks[net_key] = mask
+        bundle = electrical_solver.ElectricalGeometryBundle(
+            net_masks=net_masks,
+            via_masks={},
+            via_g_maps={},
+            width_scales={},
+            planar_masks={},
+            via_owner_maps={},
+            via_records={},
+            primitive_summaries={},
+            collision_count=0,
+            relevant_nets=set(net_masks.keys()),
+        )
+        return terminals, bundle
+
+    executor_workers = []
+    real_tpe = concurrent.futures.ThreadPoolExecutor
+
+    class SpyExecutor:
+        def __init__(self, max_workers=None, **kwargs):
+            executor_workers.append(max_workers)
+            self._inner = real_tpe(max_workers=max_workers, **kwargs)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+        def submit(self, fn, *args, **kwargs):
+            return self._inner.submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", SpyExecutor)
+    monkeypatch.setattr(
+        electrical_solver,
+        "_solve_one_net",
+        lambda net_key, net_name, *args, **kwargs: electrical_solver.ElectricalResult(
+            np.zeros(100, dtype=np.float64), [], [], []
+        ),
+    )
+
+    board = MockBoard()
+
+    # 1) Small nets keep full parallelism (4 workers)
+    executor_workers.clear()
+    terms_small, bundle_small = _make_inputs(4, [10_000, 10_000, 10_000, 10_000])
+    solve_electrical_heating(
+        board, terms_small, config, prepared_bundle=bundle_small, max_workers=4
+    )
+    assert executor_workers == [4]
+
+    # 2) Medium-large nets (>= 150k single or >= 600k total) cap workers at 2
+    executor_workers.clear()
+    terms_med, bundle_med = _make_inputs(4, [160_000, 160_000, 160_000, 160_000])
+    solve_electrical_heating(
+        board, terms_med, config, prepared_bundle=bundle_med, max_workers=4
+    )
+    assert executor_workers == [2]
+
+    # 3) Giant single net (>= 500k) forces sequential execution (no ThreadPoolExecutor)
+    executor_workers.clear()
+    terms_giant_single, bundle_giant_single = _make_inputs(2, [500_000, 1_000])
+    solve_electrical_heating(
+        board, terms_giant_single, config, prepared_bundle=bundle_giant_single, max_workers=4
+    )
+    assert executor_workers == []
+
+    # 4) Giant total cells (>= 2M) forces sequential execution (no ThreadPoolExecutor)
+    executor_workers.clear()
+    terms_giant_total, bundle_giant_total = _make_inputs(5, [400_000, 400_000, 400_000, 400_000, 400_000])
+    solve_electrical_heating(
+        board, terms_giant_total, config, prepared_bundle=bundle_giant_total, max_workers=4
+    )
+    assert executor_workers == []
+
+
+def test_solve_electrical_system_continuation_and_jacobi_warm_start(monkeypatch):
+    """MG-PCG -> continuation MG-PCG -> Jacobi-CG passes preserve best finite iterate as x0."""
+    sub_lap, sub_rhs, coords = _build_multilayer_via_laplacian(layers=2, rows=16, cols=16)
+    expected = spla.spsolve(sub_lap.tocsc(), sub_rhs)
+
+    # First MG-PCG returns expected * 0.9 (rel=0.1); continuation returns expected * 0.99 (rel=0.01);
+    # Jacobi-CG receives expected * 0.99 as x0 and returns expected.
+    x0_history = []
+    call_idx = [0]
+
+    def scripted_cg(a, b, **kwargs):
+        x0_history.append(kwargs.get("x0"))
+        call_idx[0] += 1
+        if call_idx[0] == 1:
+            return expected * 0.9, 500
+        if call_idx[0] == 2:
+            return expected * 0.99, 500
+        return expected, 0
+
+    spsolve_calls = []
+    monkeypatch.setattr(electrical_solver.spla, "cg", scripted_cg)
+    monkeypatch.setattr(
+        electrical_solver.spla,
+        "spsolve",
+        lambda *args, **kwargs: spsolve_calls.append(True),
+    )
+
+    sol = _solve_electrical_system(
+        sub_lap,
+        sub_rhs,
+        iterative_threshold=10,
+        node_coords=coords,
+    )
+    assert len(x0_history) == 3
+    assert x0_history[0] is None
+    np.testing.assert_allclose(x0_history[1], expected * 0.9)
+    np.testing.assert_allclose(x0_history[2], expected * 0.99)
+    np.testing.assert_allclose(sol, expected)
+    assert spsolve_calls == []

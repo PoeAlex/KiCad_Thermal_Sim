@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import math
 import os
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+import warnings
 
 import numpy as np
 import scipy.sparse as sp
@@ -40,8 +41,14 @@ from .geometry_mapper import (
 from .stackup_parser import parse_stackup_from_board_file
 
 _ELECTRICAL_ITERATIVE_NODE_THRESHOLD = 25_000
+_ELECTRICAL_DIRECT_MAX_NODES = 100_000
 _ELECTRICAL_ITERATIVE_RTOL = 1e-6
+_ELECTRICAL_ITERATIVE_RELAXED_RTOL = 1e-4
 _ELECTRICAL_ITERATIVE_MAXITER = 4000
+_ELECTRICAL_MG_MAXITER = 500
+_ELECTRICAL_MG_MAX_LEVELS = 12
+_ELECTRICAL_MG_COARSEST_MAX_NODES = 2000
+_ELECTRICAL_MG_SPLU_MAX_NODES = 12_000
 
 
 @dataclass
@@ -625,6 +632,19 @@ def solve_electrical_heating(
         workers = min(len(ordered_nets), os.cpu_count() or 1, 8)
     else:
         workers = min(len(ordered_nets), max(1, int(max_workers)))
+
+    if workers > 1:
+        active_net_cells = [
+            int(np.count_nonzero(bundle.net_masks[key]))
+            for key in ordered_nets
+            if bundle.net_masks.get(key) is not None
+        ]
+        max_net_cells = max(active_net_cells, default=0)
+        total_net_cells = sum(active_net_cells)
+        if max_net_cells >= 500_000 or total_net_cells >= 2_000_000:
+            workers = 1
+        elif max_net_cells >= 150_000 or total_net_cells >= 600_000:
+            workers = min(workers, 2)
 
     results_by_key: Dict[str, ElectricalResult] = {}
     if len(ordered_nets) <= 1 or workers <= 1:
@@ -1363,26 +1383,26 @@ def _build_mg_preconditioner(
     """Build a symmetric Geometric-Aggregation Galerkin Multigrid V-cycle preconditioner."""
     levels: List[Tuple[sp.csr_matrix, np.ndarray, np.ndarray, int]] = []
     cur_A = a_csr
-    cur_l = node_l
-    cur_r = node_r
-    cur_c = node_c
+    cur_l = np.asarray(node_l, dtype=np.int64).reshape(-1)
+    cur_r = np.asarray(node_r, dtype=np.int64).reshape(-1)
+    cur_c = np.asarray(node_c, dtype=np.int64).reshape(-1)
     omega = 0.67
 
-    for lv in range(6):
+    for lv in range(_ELECTRICAL_MG_MAX_LEVELS):
         n = int(cur_A.shape[0])
-        if n <= 3000:
+        if n <= _ELECTRICAL_MG_COARSEST_MAX_NODES:
             break
         cr = cur_r >> 1
         cc = cur_c >> 1
         cl = (cur_l >> 1) if (lv >= 1 and int(cur_l.max()) > 0) else cur_l
 
-        max_r = int(cr.max()) + 1
-        max_c = int(cc.max()) + 1
+        max_r = np.int64(int(cr.max()) + 1)
+        max_c = np.int64(int(cc.max()) + 1)
         keys = (cl * max_r + cr) * max_c + cc
         uniq_keys, agg = np.unique(keys, return_inverse=True)
         agg32 = agg.astype(np.int32)
         nc = int(uniq_keys.size)
-        if nc >= 0.7 * n:
+        if nc >= 0.88 * n:
             break
 
         diag = np.asarray(cur_A.diagonal(), dtype=np.float64)
@@ -1392,12 +1412,14 @@ def _build_mg_preconditioner(
             out=np.zeros_like(diag),
             where=np.abs(diag) > 1e-30,
         )
+        del diag
         P = sp.csr_matrix(
             (np.ones(n, dtype=np.float64), (np.arange(n, dtype=np.int32), agg32)),
             shape=(n, nc),
         )
         R = P.T.tocsr()
         next_A = (R @ cur_A @ P).tocsr()
+        del P, R
 
         levels.append((cur_A, omega_inv_diag, agg32, nc))
         cur_A = next_A
@@ -1405,12 +1427,61 @@ def _build_mg_preconditioner(
         tmp = uniq_keys // max_c
         cur_r = tmp % max_r
         cur_l = tmp // max_r
+        del keys, agg, uniq_keys, tmp
 
-    coarsest_lu = spla.splu(cur_A.tocsc())
+    coarsest_lu = None
+    if int(cur_A.shape[0]) <= _ELECTRICAL_MG_SPLU_MAX_NODES:
+        try:
+            coarsest_lu = spla.splu(cur_A.tocsc())
+        except Exception:
+            coarsest_lu = None
+
+    coarse_inv_diag: Optional[np.ndarray] = None
+    coarse_omega_inv_diag: Optional[np.ndarray] = None
+    coarse_jacobi_op: Optional[spla.LinearOperator] = None
+    if coarsest_lu is None:
+        coarse_diag = np.asarray(cur_A.diagonal(), dtype=np.float64)
+        coarse_inv_diag = np.divide(
+            1.0,
+            coarse_diag,
+            out=np.zeros_like(coarse_diag),
+            where=np.abs(coarse_diag) > 1e-30,
+        )
+        coarse_omega_inv_diag = omega * coarse_inv_diag
+        coarse_jacobi_op = spla.LinearOperator(
+            cur_A.shape,
+            matvec=lambda vec: coarse_inv_diag * vec,
+            dtype=np.float64,
+        )
+
+    def _solve_coarsest(b_vec: np.ndarray) -> np.ndarray:
+        if coarsest_lu is not None:
+            return np.asarray(coarsest_lu.solve(b_vec), dtype=np.float64)
+        if not np.any(b_vec):
+            return np.zeros_like(b_vec, dtype=np.float64)
+        n_coarse = int(cur_A.shape[0])
+        coarse_maxiter = min(500, max(64, n_coarse)) if n_coarse <= 25_000 else 64
+        coarse_rtol = 1e-5 if n_coarse <= 25_000 else 1e-3
+        try:
+            sol_c, _ = _run_cg(
+                cur_A,
+                b_vec,
+                coarse_jacobi_op,
+                rtol=coarse_rtol,
+                maxiter=coarse_maxiter,
+            )
+            if sol_c.shape == b_vec.shape and np.all(np.isfinite(sol_c)):
+                return sol_c
+        except Exception:
+            pass
+        x_c = coarse_omega_inv_diag * b_vec
+        for _ in range(15):
+            x_c += coarse_omega_inv_diag * (b_vec - cur_A.dot(x_c))
+        return x_c
 
     def _v_cycle(lv_idx: int, b_vec: np.ndarray) -> np.ndarray:
         if lv_idx >= len(levels):
-            return np.asarray(coarsest_lu.solve(b_vec), dtype=np.float64)
+            return _solve_coarsest(b_vec)
         mat, w_inv_d, agg32, nc = levels[lv_idx]
         x = w_inv_d * b_vec
         x += w_inv_d * (b_vec - mat.dot(x))
@@ -1453,6 +1524,98 @@ def _run_cg(
     return np.asarray(solution, dtype=np.float64).reshape(-1), int(info)
 
 
+def _solve_electrical_iterative(
+    sub_lap_csr: sp.csr_matrix,
+    rhs: np.ndarray,
+    *,
+    rhs_norm: float,
+    node_coords: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]],
+    x0: Optional[np.ndarray],
+) -> Tuple[Optional[np.ndarray], float]:
+    """Run MG-PCG, continuation MG-PCG, and warm-started Jacobi-CG passes."""
+    n_nodes = int(sub_lap_csr.shape[0])
+    best_x: Optional[np.ndarray] = None
+    best_rel: float = float("inf")
+
+    def _record_candidate(candidate: np.ndarray) -> None:
+        nonlocal best_x, best_rel
+        if candidate.shape == (n_nodes,) and np.all(np.isfinite(candidate)):
+            cand_rel = _relative_residual(sub_lap_csr, candidate, rhs, rhs_norm)
+            if np.isfinite(cand_rel) and cand_rel < best_rel:
+                best_x = candidate
+                best_rel = cand_rel
+
+    if node_coords is not None:
+        m_mg: Optional[spla.LinearOperator] = None
+        try:
+            node_l, node_r, node_c = node_coords
+            cur_l = np.asarray(node_l, dtype=np.int64).reshape(-1)
+            cur_r = np.asarray(node_r, dtype=np.int64).reshape(-1)
+            cur_c = np.asarray(node_c, dtype=np.int64).reshape(-1)
+            if (
+                cur_l.shape == (n_nodes,)
+                and cur_r.shape == (n_nodes,)
+                and cur_c.shape == (n_nodes,)
+            ):
+                m_mg = _build_mg_preconditioner(sub_lap_csr, cur_l, cur_r, cur_c)
+                solution, _ = _run_cg(
+                    sub_lap_csr,
+                    rhs,
+                    m_mg,
+                    rtol=1e-7,
+                    maxiter=_ELECTRICAL_MG_MAXITER,
+                    x0=x0,
+                )
+                _record_candidate(solution)
+                if best_rel <= _ELECTRICAL_ITERATIVE_RTOL:
+                    return best_x, best_rel
+
+                if best_x is not None:
+                    cont_solution, _ = _run_cg(
+                        sub_lap_csr,
+                        rhs,
+                        m_mg,
+                        rtol=1e-7,
+                        maxiter=_ELECTRICAL_MG_MAXITER,
+                        x0=best_x,
+                    )
+                    _record_candidate(cont_solution)
+                    if best_rel <= _ELECTRICAL_ITERATIVE_RTOL:
+                        return best_x, best_rel
+        except Exception:
+            pass
+        finally:
+            m_mg = None
+
+    try:
+        diag = np.asarray(sub_lap_csr.diagonal(), dtype=np.float64)
+        inv_diag = np.divide(
+            1.0,
+            diag,
+            out=np.zeros_like(diag),
+            where=np.abs(diag) > 1e-30,
+        )
+        preconditioner = spla.LinearOperator(
+            sub_lap_csr.shape,
+            matvec=lambda vec: inv_diag * vec,
+            dtype=np.float64,
+        )
+        jacobi_x0 = best_x if best_x is not None else x0
+        solution, _ = _run_cg(
+            sub_lap_csr,
+            rhs,
+            preconditioner,
+            rtol=1e-7,
+            maxiter=_ELECTRICAL_ITERATIVE_MAXITER,
+            x0=jacobi_x0,
+        )
+        _record_candidate(solution)
+    except Exception:
+        pass
+
+    return best_x, best_rel
+
+
 def _solve_electrical_system(
     sub_lap: sp.spmatrix,
     sub_rhs: np.ndarray,
@@ -1467,11 +1630,13 @@ def _solve_electrical_system(
     Solver selection order:
     1. For large systems (``N >= iterative_threshold``) with ``node_coords``,
        Geometric-Aggregation Galerkin Multigrid-preconditioned Conjugate
-       Gradients (``MG-PCG``) verified against a relative residual (``<= 1e-6``).
-    2. Jacobi-preconditioned Conjugate Gradients (``spla.cg``) verified against
-       the relative residual tolerance as fallback.
-    3. Direct SciPy SuperLU (``spla.spsolve``) on a CSC matrix as default for
-       smaller systems and final safe fallback.
+       Gradients (``MG-PCG``) plus one warm-started continuation pass,
+       verified by relative residual (``<= 1e-6``) without requiring ``info == 0``.
+    2. Warm-started Jacobi-preconditioned Conjugate Gradients (``spla.cg``)
+       verified against the relative residual tolerance as fallback.
+    3. Direct SciPy SuperLU (``spla.spsolve``) on a CSC matrix ONLY when
+       ``N <= _ELECTRICAL_DIRECT_MAX_NODES`` (with OOM fallback to iterative);
+       huge nets above ``_ELECTRICAL_DIRECT_MAX_NODES`` never invoke ``spsolve``.
     """
     rhs = np.asarray(sub_rhs, dtype=np.float64).reshape(-1)
     n_nodes = int(sub_lap.shape[0])
@@ -1497,74 +1662,74 @@ def _solve_electrical_system(
         if iterative_threshold is None
         else int(iterative_threshold)
     )
-    if n_nodes >= threshold:
-        if node_coords is not None:
-            try:
-                node_l, node_r, node_c = node_coords
-                cur_l = np.asarray(node_l, dtype=np.int64).reshape(-1)
-                cur_r = np.asarray(node_r, dtype=np.int64).reshape(-1)
-                cur_c = np.asarray(node_c, dtype=np.int64).reshape(-1)
-                if (
-                    cur_l.shape == (n_nodes,)
-                    and cur_r.shape == (n_nodes,)
-                    and cur_c.shape == (n_nodes,)
-                ):
-                    m_mg = _build_mg_preconditioner(sub_lap_csr, cur_l, cur_r, cur_c)
-                    solution, info = _run_cg(
-                        sub_lap_csr,
-                        rhs,
-                        m_mg,
-                        rtol=1e-7,
-                        maxiter=160,
-                        x0=valid_x0,
-                    )
-                    if (
-                        info == 0
-                        and solution.shape == (n_nodes,)
-                        and np.all(np.isfinite(solution))
-                        and _relative_residual(sub_lap_csr, solution, rhs, rhs_norm)
-                        <= _ELECTRICAL_ITERATIVE_RTOL
-                    ):
-                        return solution
-            except Exception:
-                pass
+    best_x: Optional[np.ndarray] = None
+    best_rel: float = float("inf")
 
-        try:
-            diag = np.asarray(sub_lap_csr.diagonal(), dtype=np.float64)
-            inv_diag = np.divide(
-                1.0,
-                diag,
-                out=np.zeros_like(diag),
-                where=np.abs(diag) > 1e-30,
-            )
-            preconditioner = spla.LinearOperator(
-                sub_lap_csr.shape,
-                matvec=lambda vec: inv_diag * vec,
-                dtype=np.float64,
-            )
-            solution, info = _run_cg(
+    if n_nodes >= threshold:
+        best_x, best_rel = _solve_electrical_iterative(
+            sub_lap_csr,
+            rhs,
+            rhs_norm=rhs_norm,
+            node_coords=node_coords,
+            x0=valid_x0,
+        )
+        if best_x is not None and best_rel <= _ELECTRICAL_ITERATIVE_RTOL:
+            return best_x
+
+    if n_nodes > _ELECTRICAL_DIRECT_MAX_NODES:
+        if best_x is None:
+            best_x, best_rel = _solve_electrical_iterative(
                 sub_lap_csr,
                 rhs,
-                preconditioner,
-                rtol=1e-7,
-                maxiter=_ELECTRICAL_ITERATIVE_MAXITER,
+                rhs_norm=rhs_norm,
+                node_coords=node_coords,
                 x0=valid_x0,
             )
-            if (
-                info == 0
-                and solution.shape == (n_nodes,)
-                and np.all(np.isfinite(solution))
-                and _relative_residual(sub_lap_csr, solution, rhs, rhs_norm)
-                <= _ELECTRICAL_ITERATIVE_RTOL
-            ):
-                return solution
-        except Exception:
-            pass
+            if best_x is not None and best_rel <= _ELECTRICAL_ITERATIVE_RTOL:
+                return best_x
+        if best_x is not None and best_rel <= _ELECTRICAL_ITERATIVE_RELAXED_RTOL:
+            warnings.warn(
+                f"Electrical iterative solver reached relaxed relative residual "
+                f"{best_rel:.2e} for {n_nodes}-node system (direct SuperLU skipped "
+                f"above {_ELECTRICAL_DIRECT_MAX_NODES:,} nodes to prevent OOM).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return best_x
+        raise RuntimeError(
+            f"Electrical iterative solver did not converge for {n_nodes}-node system "
+            f"(best relative residual={best_rel:.3e}); direct SuperLU factorization is "
+            f"disabled above {_ELECTRICAL_DIRECT_MAX_NODES:,} nodes to avoid out-of-memory failure."
+        )
 
-    sub_lap_csc = (
-        sub_lap if getattr(sub_lap, "format", None) == "csc" else sub_lap_csr.tocsc()
-    )
-    return np.asarray(spla.spsolve(sub_lap_csc, rhs), dtype=np.float64).reshape(-1)
+    try:
+        sub_lap_csc = (
+            sub_lap if getattr(sub_lap, "format", None) == "csc" else sub_lap_csr.tocsc()
+        )
+        return np.asarray(spla.spsolve(sub_lap_csc, rhs), dtype=np.float64).reshape(-1)
+    except (MemoryError, RuntimeError) as exc:
+        if n_nodes < threshold:
+            best_x, best_rel = _solve_electrical_iterative(
+                sub_lap_csr,
+                rhs,
+                rhs_norm=rhs_norm,
+                node_coords=node_coords,
+                x0=valid_x0,
+            )
+            if best_x is not None and best_rel <= _ELECTRICAL_ITERATIVE_RTOL:
+                return best_x
+        if best_x is not None and best_rel <= _ELECTRICAL_ITERATIVE_RELAXED_RTOL:
+            warnings.warn(
+                f"Direct electrical SuperLU solve failed ({exc}); accepting iterative "
+                f"solution with relative residual {best_rel:.2e} for {n_nodes}-node system.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return best_x
+        raise RuntimeError(
+            f"Electrical solve failed for {n_nodes}-node system: direct solver error "
+            f"({exc}) and iterative fallback best relative residual={best_rel:.3e}."
+        ) from exc
 
 
 def _build_relevant_net_masks(

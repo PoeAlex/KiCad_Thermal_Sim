@@ -1137,7 +1137,7 @@ class StructuredThermalOperator:
         return self._apply_with_diagonal(self.boundary_diag, vector)
 
     def _get_multigrid_operators(
-        self, coarse_max_nodes: int = 1024, max_levels: int = 10
+        self, coarse_max_nodes: int = 1024, max_levels: int = 12
     ) -> List["StructuredThermalOperator"]:
         """Build and cache the float32 coarsened stiffness operator hierarchy."""
         if self._coarse_operators is not None:
@@ -2027,7 +2027,7 @@ class CompactStructuredThermalOperator:
         )
 
     def _get_coarse_operators(
-        self, coarse_max_nodes: int = 1024, max_levels: int = 10
+        self, coarse_max_nodes: int = 1024, max_levels: int = 12
     ):
         """Build and cache float32 coarse operators (Levels >= 1) and Level-1 capacity."""
         if self._coarse_operators is not None:

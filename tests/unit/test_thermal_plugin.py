@@ -554,35 +554,35 @@ class TestSettingsPersistence:
 class TestGridCoarsening:
     """Tests for automatic grid coarsening limits."""
 
-    def test_custom_node_budget_supports_one_hundred_million_nodes(self):
-        """Custom mode should preserve the documented 100 million-node limit."""
+    def test_custom_node_budget_supports_four_hundred_million_nodes(self):
+        """Custom mode should preserve the documented 400 million-node limit."""
         detail, expert, max_cells, target_cells, max_nodes = _resolve_grid_policy(
             {
                 "grid_detail_level": "custom",
-                "grid_node_budget": 100_000_000,
+                "grid_node_budget": 400_000_000,
             },
             layer_count=4,
         )
 
         assert detail == "custom"
         assert expert is True
-        assert max_nodes == 100_000_000
-        assert max_cells == 25_000_000
-        assert target_cells == 21_250_000
+        assert max_nodes == 400_000_000
+        assert max_cells == 100_000_000
+        assert target_cells == 85_000_000
 
-    def test_custom_node_budget_is_clamped_at_one_hundred_million(self):
-        """Imported settings must not bypass the 100 million-node safety cap."""
+    def test_custom_node_budget_is_clamped_at_four_hundred_million(self):
+        """Imported settings must not bypass the 400 million-node safety cap."""
         _, _, max_cells, target_cells, max_nodes = _resolve_grid_policy(
             {
                 "grid_detail_level": "custom",
-                "grid_node_budget": 250_000_000,
+                "grid_node_budget": 600_000_000,
             },
             layer_count=2,
         )
 
-        assert max_nodes == 100_000_000
-        assert max_cells == 50_000_000
-        assert target_cells == 42_500_000
+        assert max_nodes == 400_000_000
+        assert max_cells == 200_000_000
+        assert target_cells == 170_000_000
 
     def test_named_presets_resolve_to_updated_budgets_and_85pct_targets(self):
         """Fast/Balanced/Detailed/Very detailed presets use 1M/3M/8M/16M with 85% target."""

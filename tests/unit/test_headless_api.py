@@ -128,7 +128,7 @@ class TestHeadlessIsolationAndJson:
 
     def test_constants(self):
         assert headless_api.SCHEMA_VERSION == "1.0"
-        assert headless_api.PLUGIN_VERSION == "0.5.3"
+        assert headless_api.PLUGIN_VERSION == "0.5.4"
 
     def test_no_wx_or_gui_imports_in_ast(self):
         for mod in (headless_api, simulation_core):
@@ -1240,6 +1240,8 @@ class TestV049GapAndValidationFixes:
             ({"thick": 0.0}, "thick"),
             ({"power_scale": -0.1}, "power_scale"),
             ({"pad_dist_mm": -5.0}, "pad_dist_mm"),
+            ({"grid_node_budget": 999}, "grid_node_budget"),
+            ({"grid_node_budget": 400_000_001}, "grid_node_budget"),
         ]
         for overrides, expected_target in invalid_cases:
             cfg = {"power_pads": {"U1.EP": 1.0}, **overrides}
@@ -1256,6 +1258,7 @@ class TestV049GapAndValidationFixes:
             {"pad_contact_factor": 1.0},
             {"heatsink_mass_g": 0.0},
             {"pad_dist_mm": 0.0},
+            {"grid_detail_level": "custom", "grid_node_budget": 400_000_000},
         ):
             res = headless_api.validate_job(board, {"power_pads": {"U1.EP": 1.0}, **valid_overrides})
             assert res["valid"] is True, f"Expected valid for {valid_overrides}: {res['errors']}"
