@@ -4,8 +4,12 @@
   "title": "ThermalSim Job Configuration",
   "description": "Configuration schema for ThermalSim headless simulations (accepted by headless_api.py and thermalsim_cli.py).",
   "type": "object",
-  "additionalProperties": true,
+  "additionalProperties": false,
   "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI."
+    },
     "power_pads": {
       "description": "Manual heat sources. Accepts either an array of pad descriptors or an object mapping 'REF.PAD' to Watts (number) or a PWL file path (string).",
       "oneOf": [

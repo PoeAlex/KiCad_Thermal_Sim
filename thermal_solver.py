@@ -227,7 +227,7 @@ def build_heatsink_coupling_vector(
     settings: Dict,
 ) -> np.ndarray:
     """Build the 1D pad conductance vector g (W/K) on bottom-layer heatsink nodes."""
-    pad_thick_m = max(0.0001, float(settings.get("pad_th", 1.0)) * 1e-3)
+    pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
     contact_factor = max(1e-6, float(settings.get("pad_contact_factor", 0.2)))
     h_sink = (pad_k / pad_thick_m) * contact_factor
@@ -456,6 +456,7 @@ class SolverResult:
     phase_metrics: List[Dict]
     balance_history: List[Dict]
     k_norm_info: Dict
+    T_peak: Optional[np.ndarray] = None
 
 
 class _LinearOperator:
@@ -2533,7 +2534,7 @@ def build_compact_structured_operator(
     top_rhs = top_diag * float(amb)
     top_ha = top_diag
 
-    pad_thick_m = max(0.0001, float(settings.get("pad_th", 1.0)) * 1e-3)
+    pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
     contact_factor = max(1e-6, float(settings.get("pad_contact_factor", 0.2)))
     h_sink = (pad_k / pad_thick_m) * contact_factor
@@ -2600,7 +2601,7 @@ def _compute_bottom_boundary_terms(
 ):
     """Compute bottom-surface diagonal conductance, RHS contribution, and hA."""
     _, h_air_bot = _resolve_convection_coefficients(settings)
-    pad_thick_m = max(0.0001, float(settings.get("pad_th", 1.0)) * 1e-3)
+    pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
     contact_factor = max(1e-6, float(settings.get("pad_contact_factor", 0.2)))
     h_sink = (pad_k / pad_thick_m) * contact_factor
@@ -3879,6 +3880,11 @@ def run_simulation_matrix_free(
     pin = _power_sum(source)
     next_snapshot_idx = 0
     snapshot_number = 1
+    peak_board_c = float(np.max(temperature))
+    peak_board_time_s = 0.0
+    peak_heatsink_c = float(t_hs) if hs_active else None
+    peak_heatsink_time_s = 0.0 if hs_active else None
+    t_peak = temperature.copy() if node_count <= 5_000_000 else None
     backend_name = "Native-MatrixFree-PCG" if HAS_NATIVE_CORE else "MatrixFree-PCG"
 
     if (
@@ -3970,6 +3976,7 @@ def run_simulation_matrix_free(
         nonlocal total_solve_time, total_iterations, retry_count
         nonlocal max_relative_residual, pout_step, balance_integral
         nonlocal energy_in_j, energy_out_j
+        nonlocal peak_board_c, peak_board_time_s, peak_heatsink_c, peak_heatsink_time_s
         if extrapolate:
             np.multiply(2.0, temperature, out=guess_workspace)
             np.subtract(guess_workspace, previous_temperature, out=guess_workspace)
@@ -4009,6 +4016,15 @@ def run_simulation_matrix_free(
             next_temperature = old_prev
         current_time += dt_value
         step_counter += 1
+        step_max_c = float(np.max(temperature))
+        if step_max_c > peak_board_c:
+            peak_board_c = step_max_c
+            peak_board_time_s = current_time
+        if t_peak is not None:
+            np.maximum(t_peak, temperature, out=t_peak)
+        if hs_active and (peak_heatsink_c is None or t_hs > peak_heatsink_c):
+            peak_heatsink_c = float(t_hs)
+            peak_heatsink_time_s = current_time
         total_solve_time += elapsed
         total_iterations += iterations
         retry_count += int(retried)
@@ -4224,6 +4240,7 @@ def run_simulation_matrix_free(
     k_norm_info = {
         "strategy": "matrix_free_implicit_fvm_bdf2",
         "backend": backend_name,
+        "steady_state": False,
         "multi_phase": time_stepping_used != "uniform",
         "time_stepping": time_stepping_used,
         "N": node_count,
@@ -4244,8 +4261,13 @@ def run_simulation_matrix_free(
         "energy_out_j": energy_out_j,
         "steady_rel_diff": steady_rel_diff,
         "early_steady_state_stop": early_stopped,
+        "peak_board_c": peak_board_c,
+        "peak_board_time_s": peak_board_time_s,
     }
     k_norm_info.update(hs_info)
+    if hs_active:
+        k_norm_info["peak_heatsink_c"] = peak_heatsink_c
+        k_norm_info["peak_heatsink_time_s"] = peak_heatsink_time_s
     return SolverResult(
         T=final_view,
         aborted=aborted,
@@ -4258,6 +4280,7 @@ def run_simulation_matrix_free(
         phase_metrics=phase_metrics,
         balance_history=balance_history,
         k_norm_info=k_norm_info,
+        T_peak=(t_peak.reshape(layer_count, rows, cols) if t_peak is not None else None),
     )
 
 

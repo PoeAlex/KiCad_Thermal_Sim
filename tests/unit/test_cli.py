@@ -391,7 +391,7 @@ class TestEndToEndSubcommandsWithHeadlessApi:
             "--amb", "25",
             "--h-conv", "10",
             "--res", "1.0",
-            "--limit-board", "500",
+            "--limit-board", "10000",
             "--no-plots", "--no-html",
             "--out", str(run_a_dir),
         ])

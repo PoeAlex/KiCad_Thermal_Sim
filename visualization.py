@@ -959,8 +959,8 @@ def save_preview_image(
         h_mm = bbox.GetHeight() * 1e-6
         x_min = bbox.GetX() * 1e-6
         y_min = bbox.GetY() * 1e-6
-        cols = int(w_mm / res) + 4
-        rows = int(h_mm / res) + 4
+        cols = max(1, int(math.ceil(w_mm / res - 1e-9)))
+        rows = max(1, int(math.ceil(h_mm / res - 1e-9)))
     else:
         res = float(grid_spec.actual_res_mm)
         x_min = float(grid_spec.x_min_mm)

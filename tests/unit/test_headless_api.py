@@ -128,7 +128,7 @@ class TestHeadlessIsolationAndJson:
 
     def test_constants(self):
         assert headless_api.SCHEMA_VERSION == "1.0"
-        assert headless_api.PLUGIN_VERSION == "0.5.7"
+        assert headless_api.PLUGIN_VERSION == "0.5.8"
 
     def test_no_wx_or_gui_imports_in_ast(self):
         for mod in (headless_api, simulation_core):
@@ -656,7 +656,7 @@ class TestRunAndSweepAndCompare:
                 "res": 2.0,
                 "compute_engine": "legacy",
                 "heatsink_rth_kw": 5.0,
-                "limits": {"max_board_c": 45.0},
+                "limits": {"max_board_c": 164.0},
             },
             param="heatsink_rth_kw",
             values=[2.0, 5.0, 15.0],
@@ -2341,3 +2341,164 @@ class TestV053CouplingBundleAndWarmStart:
         msg = res["errors"][0]["message"]
         assert "Out of memory while simulating" in msg
         assert "Commit Limit" in msg or "paging file" in msg
+
+
+class TestWave1ReviewFixes:
+    """Regression tests for Wave 1 review fixes (#1a, #3, #4, #5, #7, #8, #9, #10)."""
+
+    def test_get_board_bbox_prefers_board_edges_over_overhanging_silkscreen(self):
+        class _EdgeBoard:
+            def GetBoardEdgesBoundingBox(self):
+                return EDA_RECT(0, 0, 20_000_000, 20_000_000)
+
+            def GetBoundingBox(self):
+                # Simulated overhanging F.SilkS extending to 30 mm
+                return EDA_RECT(0, 0, 30_000_000, 20_000_000)
+
+        bbox = headless_api._get_board_bbox(_EdgeBoard())
+        assert bbox.GetWidth() == 20_000_000
+        assert bbox.GetHeight() == 20_000_000
+
+    def test_estimate_grid_has_no_phantom_plus4_padding(self):
+        from ThermalSim.simulation_core import estimate_solver_grid
+
+        bbox = EDA_RECT(0, 0, 20_000_000, 20_000_000)
+        grid = estimate_solver_grid(
+            bbox, 0.25, {"area_mode": "full", "grid_detail_level": "balanced"}, 2
+        )
+        assert grid.rows == 80
+        assert grid.cols == 80
+        assert grid.nodes == 80 * 80 * 2
+
+    def test_transient_pulse_peak_triggers_limit_violation_even_after_cooldown(
+        self, sample_2layer_board_file, tmp_path
+    ):
+        board = _make_board(sample_2layer_board_file)
+        pwl_file = tmp_path / "pulse.pwl"
+        # Short 20W pulse for 10s, then 0W cooldown until 120s
+        pwl_file.write_text(
+            "0.0 20.0\n10.0 20.0\n10.1 0.0\n120.0 0.0\n",
+            encoding="utf-8",
+        )
+        res = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": str(pwl_file)},
+                "steady_state": False,
+                "time": 120.0,
+                "res": 2.0,
+                "amb": 25.0,
+                "h_conv": 15.0,
+                "compute_engine": "legacy",
+                "limits": {"max_board_c": 45.0, "components": {"U1": 45.0}},
+            },
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res["temperatures"]["peak_max_c"] > res["temperatures"]["max_c"] + 10.0
+        assert res["temperatures"]["max_c"] < 45.0
+        assert res["temperatures"]["peak_max_c"] > 45.0
+        assert res["status"] == "limit_violation"
+        assert res["limits_check"]["passed"] is False
+        rules = {v["rule"] for v in res["limits_check"]["violations"]}
+        assert "max_board_c" in rules
+        assert "component_max_c" in rules
+
+    def test_limits_fail_when_component_or_heatsink_target_missing(
+        self, sample_2layer_board_file
+    ):
+        board = _make_board(sample_2layer_board_file, with_eco1=False)
+        res = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": {"U1.EP": 0.5},
+                "res": 2.0,
+                "steady_state": True,
+                "compute_engine": "legacy",
+                "limits": {
+                    "max_heatsink_c": 100.0,
+                    "components": {"NONEXISTENT_U99": 100.0},
+                },
+            },
+            generate_plots=False,
+            generate_html=False,
+        )
+        assert res["status"] == "limit_violation"
+        assert res["limits_check"]["passed"] is False
+        reasons = {(v["rule"], v.get("reason")) for v in res["limits_check"]["violations"]}
+        assert ("max_heatsink_c", "heatsink_not_active") in reasons
+        assert ("component_max_c", "target_not_found") in reasons
+
+    def test_compare_runs_rejects_validate_or_missing_temperature_payloads(self):
+        valid_run = {
+            "command": "run",
+            "temperatures": {"max_c": 60.0, "min_c": 25.0, "mean_c": 35.0, "layers": []},
+        }
+        validate_payload = {"command": "validate", "valid": True, "errors": [], "warnings": []}
+        with pytest.raises(ValueError, match="not a simulation run summary"):
+            headless_api.compare_runs(valid_run, validate_payload)
+        with pytest.raises(ValueError, match="missing required 'temperatures'"):
+            headless_api.compare_runs(valid_run, {"status": "ok"})
+
+    def test_thin_tim_below_0_1mm_is_not_clamped(self):
+        from ThermalSim.thermal_solver import build_heatsink_coupling_vector
+
+        h_map = np.ones((4, 4), dtype=np.float64)
+        g_010 = build_heatsink_coupling_vector(
+            2, 4, 4, 1e-3, 1e-3, h_map, {"pad_th": 0.10, "pad_k": 3.0, "pad_contact_factor": 1.0}
+        )
+        g_002 = build_heatsink_coupling_vector(
+            2, 4, 4, 1e-3, 1e-3, h_map, {"pad_th": 0.02, "pad_k": 3.0, "pad_contact_factor": 1.0}
+        )
+        assert float(np.sum(g_002)) == pytest.approx(5.0 * float(np.sum(g_010)), rel=1e-9)
+
+    def test_steady_state_with_pwl_reports_transient_solver_and_clear_warning(
+        self, sample_2layer_board_file, tmp_path
+    ):
+        board = _make_board(sample_2layer_board_file)
+        pwl_file = tmp_path / "step.pwl"
+        pwl_file.write_text("0.0 1.0\n5.0 2.0\n10.0 2.0\n", encoding="utf-8")
+        cfg = {
+            "power_pads": {"U1.EP": str(pwl_file)},
+            "steady_state": True,
+            "time": 10.0,
+            "res": 2.0,
+            "compute_engine": "legacy",
+        }
+        val = headless_api.validate_job(board, cfg)
+        assert any(w["code"] == "STEADY_STATE_OVERRIDDEN_BY_PWL" for w in val["warnings"])
+        res = headless_api.run_headless_simulation(
+            board, cfg, generate_plots=False, generate_html=False
+        )
+        assert res["solver"]["steady_state"] is False
+        assert res["solver"]["steps_total"] > 1
+
+    def test_validate_job_warns_on_unknown_config_keys(self, sample_2layer_board_file):
+        board = _make_board(sample_2layer_board_file)
+        val = headless_api.validate_job(
+            board,
+            {"power_pads": {"U1.EP": 1.0}, "res": 2.0, "h_convv": 20.0},
+        )
+        assert val["valid"] is True
+        unknown = [w for w in val["warnings"] if w["code"] == "UNKNOWN_CONFIG_KEY"]
+        assert len(unknown) == 1
+        assert unknown[0]["target"] == "h_convv"
+
+    def test_sweep_reports_limit_violation_when_no_point_passes(self, sample_2layer_board_file):
+        board = _make_board(sample_2layer_board_file, with_eco1=True)
+        sweep = headless_api.run_parameter_sweep(
+            board,
+            {
+                "power_pads": {"U1.EP": 4.0},
+                "res": 2.0,
+                "compute_engine": "legacy",
+                "heatsink_rth_kw": 5.0,
+                "limits": {"max_board_c": 45.0},
+            },
+            param="heatsink_rth_kw",
+            values=[2.0, 5.0],
+        )
+        assert sweep["status"] == "limit_violation"
+        assert sweep["first_passing_value"] is None
+        assert sweep["any_passed"] is False
+        assert sweep["limits_enabled"] is True

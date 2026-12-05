@@ -118,7 +118,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.5.7"
+PLUGIN_VERSION = "0.5.8"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -332,7 +332,18 @@ def _resolve_layers_and_stackup(board: Any) -> Tuple[List[int], List[str], Dict[
 
 
 def _get_board_bbox(board: Any) -> Any:
-    """Return a KiCad EDA_RECT bounding box for ``board`` with mock fallback."""
+    """Return a KiCad EDA_RECT bounding box for ``board`` with mock fallback.
+
+    Prefers ``GetBoardEdgesBoundingBox()`` so overhanging silkscreen, courtyard,
+    or drawing items do not inflate the simulated PCB domain.
+    """
+    if hasattr(board, "GetBoardEdgesBoundingBox"):
+        try:
+            bbox = board.GetBoardEdgesBoundingBox()
+            if bbox is not None and bbox.GetWidth() > 0 and bbox.GetHeight() > 0:
+                return bbox
+        except Exception:
+            pass
     if hasattr(board, "GetBoundingBox"):
         try:
             bbox = board.GetBoundingBox()
@@ -1626,10 +1637,26 @@ def _validate_with_context(
             "power": raw_power,
         })
 
+    if isinstance(job_config, dict):
+        known_keys = set(norm.keys()) | {"power_str", "adaptive_max_cell_ratio", "$schema"}
+        for raw_key in sorted(job_config.keys()):
+            if raw_key not in known_keys:
+                warnings.append({
+                    "code": "UNKNOWN_CONFIG_KEY",
+                    "target": str(raw_key),
+                    "message": (
+                        f"Unknown job configuration key '{raw_key}' will be ignored; "
+                        "check for typos."
+                    ),
+                })
+
     if norm["steady_state"] and has_pwl:
         warnings.append({
-            "code": "STEADY_STATE_IGNORES_PWL",
-            "message": "Steady-state mode ignores PWL time variation; disable steady_state for transient PWL profiles.",
+            "code": "STEADY_STATE_OVERRIDDEN_BY_PWL",
+            "message": (
+                "PWL time profiles require transient simulation; "
+                "steady_state=true will be overridden to transient mode."
+            ),
         })
 
     terminals: List[CurrentTerminal] = []
@@ -2108,9 +2135,12 @@ def _evaluate_limits(
     max_hs = limits_cfg.get("max_heatsink_c")
     if max_hs is not None:
         enabled = True
+        limit_f = float(max_hs)
         if heatsink.get("enabled") and heatsink.get("temp_c") is not None:
-            limit_f = float(max_hs)
             hs_temp = float(heatsink["temp_c"])
+            peak_hs = heatsink.get("peak_temp_c")
+            if peak_hs is not None:
+                hs_temp = max(hs_temp, float(peak_hs))
             if hs_temp > limit_f:
                 violations.append({
                     "rule": "max_heatsink_c",
@@ -2119,6 +2149,15 @@ def _evaluate_limits(
                     "actual_c": hs_temp,
                     "margin_c": limit_f - hs_temp,
                 })
+        else:
+            violations.append({
+                "rule": "max_heatsink_c",
+                "target": "heatsink",
+                "limit_c": limit_f,
+                "actual_c": None,
+                "margin_c": None,
+                "reason": "heatsink_not_active",
+            })
 
     comp_limits = limits_cfg.get("components")
     if isinstance(comp_limits, dict):
@@ -2128,9 +2167,11 @@ def _evaluate_limits(
             enabled = True
             limit_f = float(limit_val)
             pat_upper = str(pattern).upper()
+            matched = 0
             for ref, comp in components.items():
                 if fnmatch.fnmatchcase(ref.upper(), pat_upper):
-                    actual_c = float(comp["max_c"])
+                    matched += 1
+                    actual_c = float(comp.get("peak_max_c", comp["max_c"]))
                     if actual_c > limit_f:
                         violations.append({
                             "rule": "component_max_c",
@@ -2140,6 +2181,16 @@ def _evaluate_limits(
                             "actual_c": actual_c,
                             "margin_c": limit_f - actual_c,
                         })
+            if matched == 0:
+                violations.append({
+                    "rule": "component_max_c",
+                    "target": str(pattern),
+                    "pattern": str(pattern),
+                    "limit_c": limit_f,
+                    "actual_c": None,
+                    "margin_c": None,
+                    "reason": "target_not_found",
+                })
 
     return {
         "enabled": enabled,
@@ -2460,6 +2511,9 @@ def build_semantic_summary(
             "heatsink_power_fraction": k_norm.get("heatsink_power_fraction"),
             "pad_flux_w": k_norm.get("heatsink_pad_flux_w"),
         }
+        if k_norm.get("peak_heatsink_c") is not None:
+            heatsink["peak_temp_c"] = float(k_norm["peak_heatsink_c"])
+            heatsink["peak_time_s"] = k_norm.get("peak_heatsink_time_s")
     elif settings.get("use_heatsink"):
         inactive_reason = k_norm.get("heatsink_inactive_reason")
         mode = str(k_norm.get("heatsink_mode", settings.get("pad_sink_mode", "fixed")))
@@ -2474,12 +2528,30 @@ def build_semantic_summary(
     components, comp_geom = _extract_components_temperatures(
         T_arr, board, layer_names, float(x_min), float(y_min), float(res)
     )
+    T_peak_raw = getattr(result, "T_peak", None)
+    if T_peak_raw is not None:
+        T_peak_arr = np.asarray(T_peak_raw, dtype=np.float64)
+        if T_peak_arr.shape == T_arr.shape:
+            peak_components, _ = _extract_components_temperatures(
+                T_peak_arr, board, layer_names, float(x_min), float(y_min), float(res)
+            )
+            for ref, comp in components.items():
+                if ref in peak_components:
+                    comp["peak_max_c"] = max(
+                        float(comp["max_c"]), float(peak_components[ref]["max_c"])
+                    )
     top_components = list(components.values())[:10]
     hotspots = _extract_hotspots(
         T_arr, amb, layer_names, float(x_min), float(y_min), float(res), comp_geom
     )
+    peak_board_raw = k_norm.get("peak_board_c")
+    peak_board_c = (
+        max(board_max_c, float(peak_board_raw))
+        if peak_board_raw is not None
+        else board_max_c
+    )
     limits_check = _evaluate_limits(
-        settings.get("limits"), board_max_c, heatsink, components
+        settings.get("limits"), peak_board_c, heatsink, components
     )
 
     if board_info is None and board is not None:
@@ -2536,20 +2608,26 @@ def build_semantic_summary(
         else "ok"
     )
 
+    temperatures_payload = {
+        "ambient_c": amb,
+        "min_c": board_min_c,
+        "max_c": board_max_c,
+        "mean_c": board_mean_c,
+        "max_rise_k": board_max_c - amb,
+        "layers": layers_summary,
+    }
+    if peak_board_raw is not None:
+        temperatures_payload["peak_max_c"] = peak_board_c
+        temperatures_payload["peak_rise_k"] = peak_board_c - amb
+        temperatures_payload["peak_time_s"] = k_norm.get("peak_board_time_s")
+
     return _json_clean({
         "schema_version": SCHEMA_VERSION,
         "plugin_version": PLUGIN_VERSION,
         "command": "run",
         "status": status,
         "board": board_info or {},
-        "temperatures": {
-            "ambient_c": amb,
-            "min_c": board_min_c,
-            "max_c": board_max_c,
-            "mean_c": board_mean_c,
-            "max_rise_k": board_max_c - amb,
-            "layers": layers_summary,
-        },
+        "temperatures": temperatures_payload,
         "heatsink": heatsink,
         "hotspots": hotspots,
         "components": components,
@@ -3656,6 +3734,7 @@ def run_parameter_sweep(
             "status": run_res["status"],
             "max_temp_c": run_res["temperatures"]["max_c"],
             "heatsink_temp_c": run_res["heatsink"].get("temp_c"),
+            "limits_enabled": bool(run_res["limits_check"]["enabled"]),
             "passed": run_res["limits_check"]["passed"],
             "violations_count": len(run_res["limits_check"]["violations"]),
             "top_component": top_comp,
@@ -3665,17 +3744,24 @@ def run_parameter_sweep(
 
     best_run = min(runs_out, key=lambda r: r["max_temp_c"])
     first_passing = next((r["value"] for r in runs_out if r["passed"]), None)
+    limits_enabled = any(r["limits_enabled"] for r in runs_out)
+    all_passed = all(r["passed"] for r in runs_out)
+    any_passed = any(r["passed"] for r in runs_out)
+    sweep_status = "limit_violation" if (limits_enabled and not any_passed) else "ok"
 
     sweep_summary = _json_clean({
         "schema_version": SCHEMA_VERSION,
         "command": "sweep",
-        "status": "ok",
+        "status": sweep_status,
         "param": param,
         "values": [float(v) for v in values],
         "runs": runs_out,
         "best_value": best_run["value"],
         "min_max_temp_c": best_run["max_temp_c"],
         "first_passing_value": first_passing,
+        "limits_enabled": limits_enabled,
+        "all_passed": all_passed,
+        "any_passed": any_passed,
         "total_s": time.perf_counter() - sweep_start,
     })
 
@@ -3700,6 +3786,27 @@ def _load_run_summary(run_ref: Union[Dict[str, Any], str, Path]) -> Dict[str, An
         return json.load(handle)
 
 
+def _validate_run_summary_for_compare(summary: Any, label: str) -> Dict[str, Any]:
+    """Ensure ``summary`` is a valid simulation run summary with temperature fields."""
+    if not isinstance(summary, dict):
+        raise ValueError(f"{label} must be a JSON object run summary.")
+    cmd = summary.get("command")
+    if cmd is not None and cmd != "run":
+        raise ValueError(
+            f"{label} is not a simulation run summary (command={cmd!r}, expected 'run')."
+        )
+    temps = summary.get("temperatures")
+    if not isinstance(temps, dict):
+        raise ValueError(f"{label} is missing required 'temperatures' object.")
+    for field in ("max_c", "min_c", "mean_c"):
+        val = temps.get(field)
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+            raise ValueError(
+                f"{label} is missing valid numeric temperatures.{field} (got {val!r})."
+            )
+    return summary
+
+
 def compare_runs(
     run_a: Union[Dict[str, Any], str, Path],
     run_b: Union[Dict[str, Any], str, Path],
@@ -3716,15 +3823,15 @@ def compare_runs(
     dict
         Strictly JSON-serializable comparison summary.
     """
-    a = _load_run_summary(run_a)
-    b = _load_run_summary(run_b)
+    a = _validate_run_summary_for_compare(_load_run_summary(run_a), "run_a")
+    b = _validate_run_summary_for_compare(_load_run_summary(run_b), "run_b")
 
-    ta = a.get("temperatures") or {}
-    tb = b.get("temperatures") or {}
+    ta = a["temperatures"]
+    tb = b["temperatures"]
 
-    delta_max = float(tb.get("max_c", 0.0)) - float(ta.get("max_c", 0.0))
-    delta_min = float(tb.get("min_c", 0.0)) - float(ta.get("min_c", 0.0))
-    delta_mean = float(tb.get("mean_c", 0.0)) - float(ta.get("mean_c", 0.0))
+    delta_max = float(tb["max_c"]) - float(ta["max_c"])
+    delta_min = float(tb["min_c"]) - float(ta["min_c"])
+    delta_mean = float(tb["mean_c"]) - float(ta["mean_c"])
 
     hs_a = (a.get("heatsink") or {}).get("temp_c")
     hs_b = (b.get("heatsink") or {}).get("temp_c")

@@ -1126,10 +1126,19 @@ class ThermalPlugin(pcbnew.ActionPlugin):
 
         # --- 2. Auto-Resolution ---
         self._show_startup_progress(50, "Measuring board dimensions...")
-        try:
-            bbox = board.GetBoundingBox()
-        except:
-            bbox = board.ComputeBoundingBox(True)
+        bbox = None
+        if hasattr(board, "GetBoardEdgesBoundingBox"):
+            try:
+                edge_bbox = board.GetBoardEdgesBoundingBox()
+                if edge_bbox is not None and edge_bbox.GetWidth() > 0 and edge_bbox.GetHeight() > 0:
+                    bbox = edge_bbox
+            except Exception:
+                bbox = None
+        if bbox is None:
+            try:
+                bbox = board.GetBoundingBox()
+            except Exception:
+                bbox = board.ComputeBoundingBox(True)
         w_mm = bbox.GetWidth() * 1e-6
         h_mm = bbox.GetHeight() * 1e-6
         suggested_res = self._calculate_suggested_resolution(w_mm, h_mm, len(copper_ids))

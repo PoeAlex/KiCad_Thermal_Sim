@@ -531,8 +531,8 @@ def estimate_solver_grid(
     res, coarsened, expert, max_cells, target_cells = coarsen_grid_resolution(
         width, height, req_res, settings, layer_count
     )
-    rows = int(height / res) + 4
-    cols = int(width / res) + 4
+    rows = max(1, int(math.ceil(height / res - 1e-9)))
+    cols = max(1, int(math.ceil(width / res - 1e-9)))
     nodes = rows * cols * int(layer_count)
     detail, _, _, _, node_budget = resolve_grid_policy(settings, layer_count)
     memory_low, memory_high, runtime = estimate_solver_cost(
@@ -708,7 +708,7 @@ def build_compact_heatsink_model(
     hs_bool = np.asarray(heatsink_mask, dtype=bool)
     if not np.any(hs_bool):
         return None
-    pad_thick_m = max(0.0001, float(settings.get("pad_th", 1.0)) * 1e-3)
+    pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
     contact_factor = max(1e-6, float(settings.get("pad_contact_factor", 0.2)))
     h_sink = (pad_k / pad_thick_m) * contact_factor
