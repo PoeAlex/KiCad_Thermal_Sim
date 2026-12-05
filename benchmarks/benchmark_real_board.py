@@ -8,7 +8,7 @@ import sys
 import time
 
 os.environ.setdefault("THERMALSIM_HEADLESS", "1")
-PLUGIN_DIR = Path(__file__).resolve().parent
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_DIR.parent))
 
 import numpy as np

@@ -223,6 +223,7 @@ nul
 
 # ThermalSim native/benchmark build artifacts
 native/build/
+native/bin/
 native/bin/*.pdb
 benchmark_fast_engine_*.json
 dist_test_*/

@@ -512,12 +512,6 @@ Any built binaries in `native/bin/` (`thermalsim_core.dll`, `libthermalsim_core.
 
 Run the test suite from the repository root:
 
-```bat
-run_tests.bat
-```
-
-Or on Linux/macOS:
-
 ```bash
 python3 run_tests.py -v
 ```
@@ -525,17 +519,17 @@ python3 run_tests.py -v
 Run the synthetic large-grid benchmark without a proprietary board file:
 
 ```bash
-python benchmark_fast_engine.py --nodes 10000000 --layers 4 --solve-steps 3
+python3 benchmarks/benchmark_fast_engine.py --nodes 10000000 --layers 4 --solve-steps 3
 ```
 
 Legacy matrix construction is automatically skipped above the configured safety limit. The benchmark reports grid node counts, operator build times, solve time, iteration counts, and process memory.
 
 Useful test variants:
 
-```bat
-run_tests.bat -k "test_thermal_solver"
-run_tests.bat -m physics
-run_tests.bat --cov=ThermalSim
+```bash
+python3 run_tests.py -k "test_thermal_solver"
+python3 run_tests.py -m physics
+python3 run_tests.py --cov=ThermalSim
 ```
 
 ### Real KiCad Benchmark
@@ -543,14 +537,14 @@ run_tests.bat --cov=ThermalSim
 Use KiCad's bundled Python (KiCad 9.0 or 10.0) to benchmark a real board without saving or modifying it:
 
 ```powershell
-& "C:\Program Files\KiCad\10.0\bin\python.exe" benchmark_real_board.py `
+& "C:\Program Files\KiCad\10.0\bin\python.exe" benchmarks\benchmark_real_board.py `
   "C:\path\to\board.kicad_pcb" --scenario thermal --time-stepping auto
 ```
 
 On Linux (using system Python with KiCad 9.0/10.0 `pcbnew`):
 
 ```bash
-THERMALSIM_HEADLESS=1 python3 benchmark_real_board.py \
+THERMALSIM_HEADLESS=1 python3 benchmarks/benchmark_real_board.py \
   /path/to/board.kicad_pcb --scenario thermal --time-stepping auto
 ```
 

@@ -15,7 +15,7 @@ from pathlib import Path
 import sys
 import time
 
-PLUGIN_DIR = Path(__file__).resolve().parent
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_DIR.parent))
 try:
     import pcbnew  # noqa: F401
