@@ -3571,7 +3571,10 @@ def run_headless_simulation(
                 electrical_summary=electrical_summary,
                 joule_map_path=joule_map_path,
                 current_density_path=current_density_path,
-                optional_kwargs={"pad_rth_metrics": pad_rth_metrics},
+                optional_kwargs={
+                    "pad_rth_metrics": pad_rth_metrics,
+                    "board_name": os.path.basename(board_path) if board_path else None,
+                },
             )
             artifacts["report_html"] = report_path
 

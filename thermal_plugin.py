@@ -3193,6 +3193,11 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 "factorization_cache_hit": result.k_norm_info.get("factorization_cache_hit"),
             }
 
+            try:
+                board_file = os.path.basename(str(board.GetFileName() or "")) or None
+            except Exception:
+                board_file = None
+
             report_path = reporter.run_in_background(
                 lambda: call_with_supported_kwargs(
                     write_html_report,
@@ -3211,7 +3216,10 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     electrical_summary=electrical_summary,
                     joule_map_path=joule_map_path,
                     current_density_path=current_density_path,
-                    optional_kwargs={"pad_rth_metrics": pad_rth_metrics},
+                    optional_kwargs={
+                        "pad_rth_metrics": pad_rth_metrics,
+                        "board_name": board_file,
+                    },
                 ),
                 97,
                 99,

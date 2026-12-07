@@ -1772,3 +1772,155 @@ class TestV052ReportEnhancements:
         with open(out_no_ld, 'r', encoding='utf-8') as f:
             no_ld_html = f.read()
         assert "Current Path Loss &amp; Density by Copper Layer" not in no_ld_html
+
+
+class TestReportOverhaulAndDocumentation:
+    """Tests for redesigned report layout, editable/self-saving notes, SVG chart, and stackup diagram."""
+
+    def _base_kwargs(self, temp_dir):
+        interactive_heatmap = build_interactive_heatmap_payload(
+            create_uniform_temperature(2, 4, 4, temperature=62.5),
+            amb=25.0,
+            layer_names=['F.Cu', 'B.Cu'],
+            res_mm=0.5,
+            show_all=True,
+        )
+        return {
+            'settings': {
+                'power_str': '2.5',
+                'time': 30.0,
+                'amb': 25.0,
+                'res': 0.5,
+                'snapshots': True,
+                'snap_count': 3,
+                'custom_debug_flag': 'raw_only_val',
+            },
+            'stack_info': {},
+            'stackup_derived': {
+                'total_thick_mm_used': 1.6,
+                'stack_board_thick_mm': 1.6,
+                'copper_thickness_mm_used': [0.035, 0.035],
+                'gap_mm_used': [1.53],
+                'gap_fallback_used': False,
+            },
+            'pad_power': [('U1:1', 2.5)],
+            'layer_names': ['F.Cu', 'B.Cu'],
+            'preview_path': None,
+            'heatmap_path': None,
+            'out_dir': temp_dir,
+            'interactive_heatmap': interactive_heatmap,
+        }
+
+    def test_prefilled_metadata_and_markdown_notes_xss_safe(self, temp_dir):
+        """Custom title, board name, version, and Markdown notes render safely with HTML escaping."""
+        base = self._base_kwargs(temp_dir)
+        out = write_html_report(
+            **base,
+            report_title="Driver Board Rev B Thermal Review",
+            board_name="Driver_RevB.kicad_pcb",
+            software_version="0.5.8",
+            report_notes=(
+                "## Conclusion\n"
+                "- **Peak** is acceptable under 85 C.\n"
+                "- [x] Verified `U1:1` pad power.\n"
+                "<script>alert('xss')</script>\n"
+            ),
+        )
+        with open(out, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        assert "Driver Board Rev B Thermal Review" in content
+        assert "Driver_RevB.kicad_pcb" in content
+        assert "ThermalSim v0.5.8" in content
+        assert "<h2>Conclusion</h2>" in content
+        assert "<strong>Peak</strong>" in content
+        assert "<code>U1:1</code>" in content
+        assert "<script>alert('xss')</script>" not in content
+        assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in content
+
+        notes_match = re.search(
+            r"<script id='report-notes-data' type='application/json'>(.*?)</script>",
+            content,
+            re.DOTALL,
+        )
+        assert notes_match is not None
+        notes_data = json.loads(notes_match.group(1))
+        assert notes_data["title"] == "Driver Board Rev B Thermal Review"
+        assert "Conclusion" in notes_data["main_notes"]
+
+    def test_sidecar_report_notes_md_autoload_and_override(self, temp_dir):
+        """report_notes.md in out_dir is loaded automatically unless report_notes overrides it."""
+        sidecar = os.path.join(temp_dir, "report_notes.md")
+        with open(sidecar, 'w', encoding='utf-8') as f:
+            f.write("### Sidecar Note\nLoaded from disk.")
+
+        base = self._base_kwargs(temp_dir)
+        out_auto = write_html_report(**base)
+        with open(out_auto, 'r', encoding='utf-8') as f:
+            auto_html = f.read()
+        assert "<h3>Sidecar Note</h3>" in auto_html
+        assert "Loaded from disk." in auto_html
+
+        out_override = write_html_report(**base, report_notes="Explicit override note")
+        with open(out_override, 'r', encoding='utf-8') as f:
+            override_html = f.read()
+        assert "Explicit override note" in override_html
+        assert "Sidecar Note" not in override_html
+
+    def test_self_saving_and_export_controls_present(self, temp_dir):
+        """Report embeds Edit Notes, Save HTML, Export Notes (.md), and showSaveFilePicker."""
+        out = write_html_report(**self._base_kwargs(temp_dir))
+        with open(out, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        assert "Edit Notes" in content
+        assert "Save HTML" in content
+        assert "Export Notes (.md)" in content
+        assert "showSaveFilePicker" in content
+        assert "report-notes-data" in content
+        assert "&quot;" not in content
+
+    def test_transient_svg_chart_rendered_only_with_enough_points(self, temp_dir):
+        """Inline SVG transient chart renders with >=2 stats points and omits with <2."""
+        base = self._base_kwargs(temp_dir)
+
+        out_single = write_html_report(
+            **base,
+            snapshot_debug={'stats': [{'t': 5.0, 'max_top': 40.0, 'max_bottom': 35.0}]},
+        )
+        with open(out_single, 'r', encoding='utf-8') as f:
+            single_html = f.read()
+        assert "Transient Temperature Trajectory" not in single_html
+
+        out_multi = write_html_report(
+            **base,
+            snapshot_debug={
+                'stats': [
+                    {'t': 0.0, 'max_top': 25.0, 'max_bottom': 25.0, 'heatsink_temp_c': 25.0},
+                    {'t': 10.0, 'max_top': 52.0, 'max_bottom': 41.0, 'heatsink_temp_c': 31.0},
+                    {'t': 30.0, 'max_top': 62.5, 'max_bottom': 48.0, 'heatsink_temp_c': 36.5},
+                ]
+            },
+        )
+        with open(out_multi, 'r', encoding='utf-8') as f:
+            multi_html = f.read()
+        assert "Transient Temperature Trajectory" in multi_html
+        assert "<svg viewBox='0 0 760 240'" in multi_html
+        assert "Top Max" in multi_html
+        assert "Bottom Max" in multi_html
+        assert "Heatsink Temp" in multi_html
+
+    def test_stackup_diagram_and_conditional_electrical_and_setup(self, temp_dir):
+        """Stackup diagram renders, empty electrical section is omitted, and raw settings stay in diagnostics."""
+        base = self._base_kwargs(temp_dir)
+        out_thermal_only = write_html_report(**base)
+        with open(out_thermal_only, 'r', encoding='utf-8') as f:
+            t_html = f.read()
+
+        assert "Stackup Cross-Section" in t_html
+        assert "Dielectric Gap 1" in t_html
+        assert "id='sec-electrical'" not in t_html
+        assert "href='#sec-electrical'" not in t_html
+        assert "Simulation Setup" in t_html
+        assert "Simulation Inputs (Raw Settings)" in t_html
+        assert "custom_debug_flag" in t_html
