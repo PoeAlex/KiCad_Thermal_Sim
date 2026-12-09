@@ -1924,3 +1924,21 @@ class TestReportOverhaulAndDocumentation:
         assert "Simulation Setup" in t_html
         assert "Simulation Inputs (Raw Settings)" in t_html
         assert "custom_debug_flag" in t_html
+
+    def test_custom_stackup_override_row_and_header_pill(self, temp_dir):
+        """Custom stackup override renders No by default and Yes + header pill when active."""
+        base = self._base_kwargs(temp_dir)
+        out_default = write_html_report(**base)
+        with open(out_default, 'r', encoding='utf-8') as f:
+            default_html = f.read()
+        assert "Custom stackup override" in default_html
+        assert "<td>Custom stackup override</td><td>No</td>" in default_html
+        assert "Custom Stackup</span>" not in default_html
+
+        custom_params = dict(base)
+        custom_params['stackup_derived'] = dict(base['stackup_derived'], custom_stackup_used=True)
+        out_custom = write_html_report(**custom_params)
+        with open(out_custom, 'r', encoding='utf-8') as f:
+            custom_html = f.read()
+        assert "<td>Custom stackup override</td><td>Yes</td>" in custom_html
+        assert "Custom Stackup</span>" in custom_html

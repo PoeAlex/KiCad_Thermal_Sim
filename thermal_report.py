@@ -3031,6 +3031,8 @@ def write_html_report(
         eyebrow_pills.append("<span class='pill pill--ok'>Dynamic Heatsink</span>")
     elif settings.get("use_heatsink"):
         eyebrow_pills.append("<span class='pill'>Fixed Thermal Pad</span>")
+    if stackup_derived.get("custom_stackup_used"):
+        eyebrow_pills.append("<span class='pill pill--warn'>Custom Stackup</span>")
 
     subtitle_text = (
         f"Board: {board_name} — Electro-thermal & multilayer PCB simulation deliverables."
