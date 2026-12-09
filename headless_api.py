@@ -1147,6 +1147,17 @@ def normalize_job_config(
         "current_groups": list(raw.get("current_groups") or []),
         "limits": limits_norm,
         "copper_thickness_scale": float(1.0 if raw.get("copper_thickness_scale") is None else raw["copper_thickness_scale"]),
+        "stackup_override_enabled": bool(raw.get("stackup_override_enabled", False)),
+        "stackup_copper_um": (
+            [float(v) for v in raw["stackup_copper_um"]]
+            if isinstance(raw.get("stackup_copper_um"), (list, tuple))
+            else None
+        ),
+        "stackup_dielectric_gaps_um": (
+            [float(g) for g in raw["stackup_dielectric_gaps_um"]]
+            if isinstance(raw.get("stackup_dielectric_gaps_um"), (list, tuple))
+            else None
+        ),
         "power_scale": float(1.0 if raw.get("power_scale") is None else raw["power_scale"]),
         "refill_zones": bool(raw.get("refill_zones", False)),
         "compute_self_rth": bool(raw.get("compute_self_rth", False)),
@@ -1491,6 +1502,38 @@ def _validate_with_context(
             "target": "copper_thickness_scale",
             "message": f"copper_thickness_scale must be > 0 (got {norm['copper_thickness_scale']}).",
         })
+    if norm.get("stackup_override_enabled"):
+        cu_um = norm.get("stackup_copper_um")
+        if cu_um is not None:
+            if (
+                not isinstance(cu_um, list)
+                or len(cu_um) != len(copper_ids)
+                or not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0.0 for v in cu_um)
+            ):
+                errors.append({
+                    "code": "INVALID_PARAMETER",
+                    "target": "stackup_copper_um",
+                    "message": (
+                        f"stackup_copper_um must be a list of {len(copper_ids)} positive finite values "
+                        f"(got {cu_um!r})."
+                    ),
+                })
+        gaps_um = norm.get("stackup_dielectric_gaps_um")
+        expected_gaps = max(0, len(copper_ids) - 1)
+        if gaps_um is not None and expected_gaps > 0:
+            if (
+                not isinstance(gaps_um, list)
+                or len(gaps_um) != expected_gaps
+                or not all(isinstance(g, (int, float)) and math.isfinite(g) and g > 0.0 for g in gaps_um)
+            ):
+                errors.append({
+                    "code": "INVALID_PARAMETER",
+                    "target": "stackup_dielectric_gaps_um",
+                    "message": (
+                        f"stackup_dielectric_gaps_um must be a list of {expected_gaps} positive finite values "
+                        f"(got {gaps_um!r})."
+                    ),
+                })
     if norm["heatsink_rth_kw"] <= 0.0:
         errors.append({
             "code": "INVALID_PARAMETER",

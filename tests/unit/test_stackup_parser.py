@@ -392,3 +392,72 @@ class TestFormatStackupReportUm:
 
         assert "id=0" in report
         assert "id=31" in report
+
+
+class TestDeriveStackupThicknessesOverride:
+    """Tests for custom stackup override in simulation_core.derive_stackup_thicknesses."""
+
+    def test_custom_override_2l_and_4l_and_1l_safety(self):
+        from ThermalSim.simulation_core import derive_stackup_thicknesses
+        from tests.mocks.pcbnew_mock import MockBoard, F_Cu, B_Cu, In1_Cu, In2_Cu
+
+        board = MockBoard()
+        stack_info_2l = {
+            "board_thickness_mm": 1.6,
+            "copper": [
+                {"name": "F.Cu", "layer_id": F_Cu, "thickness_mm": 0.035},
+                {"name": "B.Cu", "layer_id": B_Cu, "thickness_mm": 0.035},
+            ],
+            "dielectric_gaps_mm": [1.53],
+        }
+        # Disabled override preserves board stackup
+        d_off = derive_stackup_thicknesses(
+            board, [F_Cu, B_Cu], stack_info_2l, {"stackup_override_enabled": False, "stackup_copper_um": [70.0, 70.0]}
+        )
+        assert d_off["custom_stackup_used"] is False
+        assert d_off["copper_thickness_mm_used"] == pytest.approx([0.035, 0.035])
+        assert d_off["total_thick_mm_used"] == pytest.approx(1.6)
+
+        # Enabled override replaces copper and dielectric gaps and recomputes total thickness
+        d_on = derive_stackup_thicknesses(
+            board,
+            [F_Cu, B_Cu],
+            stack_info_2l,
+            {
+                "stackup_override_enabled": True,
+                "stackup_copper_um": [70.0, 105.0],
+                "stackup_dielectric_gaps_um": [1400.0],
+            },
+        )
+        assert d_on["custom_stackup_used"] is True
+        assert d_on["copper_thickness_mm_used"] == pytest.approx([0.070, 0.105])
+        assert d_on["gap_mm_used"] == pytest.approx([1.400])
+        assert d_on["total_thick_mm_used"] == pytest.approx(1.575)
+
+        # Mismatched length falls back cleanly
+        d_bad = derive_stackup_thicknesses(
+            board,
+            [F_Cu, In1_Cu, In2_Cu, B_Cu],
+            stack_info_2l,
+            {
+                "stackup_override_enabled": True,
+                "stackup_copper_um": [70.0, 70.0],
+                "stackup_dielectric_gaps_um": [500.0],
+            },
+        )
+        assert d_bad["custom_stackup_used"] is False
+
+        # 1-layer board does not collapse total thickness to copper foil thickness
+        d_1l = derive_stackup_thicknesses(
+            board,
+            [F_Cu],
+            {"board_thickness_mm": 1.6, "copper": [{"name": "F.Cu", "layer_id": F_Cu, "thickness_mm": 0.035}]},
+            {
+                "stackup_override_enabled": True,
+                "stackup_copper_um": [70.0],
+                "stackup_dielectric_gaps_um": [],
+            },
+        )
+        assert d_1l["custom_stackup_used"] is True
+        assert d_1l["copper_thickness_mm_used"] == pytest.approx([0.070])
+        assert d_1l["total_thick_mm_used"] == pytest.approx(1.6)

@@ -2789,6 +2789,7 @@ class TestV048PluginWiringAndSnapshot:
 
         plugin.Run()
         assert captured_kwargs["stackup_thickness_mm"] == pytest.approx(0.8)
+        assert captured_kwargs["stack_info"] == {"board_thickness_mm": 0.8}
 
     def test_run_simulation_via_map_3d_uses_structured_operator_and_records_k_norm(
         self, tmp_path, monkeypatch

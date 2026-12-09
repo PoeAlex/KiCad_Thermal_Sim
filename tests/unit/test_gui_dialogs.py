@@ -618,7 +618,7 @@ class TestCurrentGroupSettings:
         dlg = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"])
 
         page_labels = [caption for _, caption in dlg.notebook._pages]
-        assert page_labels == ["Overview", "Heat Sources", "Current Heating", "Advanced"]
+        assert page_labels == ["Overview", "Heat Sources", "Current Heating", "Stackup", "Advanced"]
         labels = " ".join(
             list(dlg.current_flow_list._columns)
             + list(dlg.flow_from_list._columns)
@@ -1814,3 +1814,95 @@ class TestSolverV048Controls:
 
         dlg.res_input.SetValue(0.025)
         assert dlg.get_values()["res"] == pytest.approx(0.025)
+
+
+class TestStackupTabAndBoardDetails:
+    """Tests for Board details display fix and editable Stackup tab."""
+
+    def test_board_details_uses_scrollable_tab_and_collapsible_handler(self):
+        import wx
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        dlg = SettingsDialog(
+            None, 1, 0.5, ["F.Cu", "B.Cu"],
+            stackup_details="Board thickness (general): 1.600 mm\n  F.Cu  35.0 um\n  B.Cu  35.0 um",
+        )
+        assert isinstance(dlg.tab_sim, wx.ScrolledWindow)
+        assert isinstance(dlg.tab_stackup, wx.ScrolledWindow)
+        assert isinstance(dlg.tab_adv, wx.ScrolledWindow)
+        assert wx.EVT_COLLAPSIBLEPANE_CHANGED in dlg.board_details._bindings
+        dlg.board_details.Expand()
+        dlg._on_overview_pane_changed(None)
+        assert dlg.tab_sim._fit_inside_called is True
+
+    def test_stackup_tab_defaults_from_stack_info_and_custom_override_flow(self, tmp_path):
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        stack_info = {
+            "board_thickness_mm": 1.6,
+            "copper": [
+                {"name": "F.Cu", "thickness_mm": 0.035, "layer_id": 0},
+                {"name": "In1.Cu", "thickness_mm": 0.0175, "layer_id": 1},
+                {"name": "In2.Cu", "thickness_mm": 0.0175, "layer_id": 2},
+                {"name": "B.Cu", "thickness_mm": 0.035, "layer_id": 3},
+            ],
+            "dielectric_gaps_mm": [0.2, 1.095, 0.2],
+        }
+        dlg = SettingsDialog(
+            None, 1, 0.5, ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            stackup_thickness_mm=1.6,
+            stack_info=stack_info,
+            board_name="TestBoard4L",
+        )
+        assert dlg.chk_custom_stackup.GetValue() is False
+        assert dlg.btn_reset_stackup.IsEnabled() is False
+        assert len(dlg.stackup_copper_inputs) == 4
+        assert len(dlg.stackup_gap_inputs) == 3
+        assert [c.GetValue() for c in dlg.stackup_copper_inputs] == pytest.approx([35.0, 17.5, 17.5, 35.0])
+        assert [g.GetValue() for g in dlg.stackup_gap_inputs] == pytest.approx([200.0, 1095.0, 200.0])
+        assert all(not c.IsEnabled() for c in dlg.stackup_copper_inputs)
+        assert all(not g.IsEnabled() for g in dlg.stackup_gap_inputs)
+        assert "[Board default]" in dlg.lbl_stackup_effective.GetLabel()
+
+        # Enable custom override and change F.Cu to 70 um (2.00 oz)
+        dlg.chk_custom_stackup.SetValue(True)
+        dlg._on_custom_stackup_toggle(None)
+        assert dlg.btn_reset_stackup.IsEnabled() is True
+        assert all(c.IsEnabled() for c in dlg.stackup_copper_inputs)
+        assert all(g.IsEnabled() for g in dlg.stackup_gap_inputs)
+
+        dlg.stackup_copper_inputs[0].SetValue(70.0)
+        dlg._on_stackup_value_changed(None)
+        assert "2.00 oz" in dlg.stackup_copper_oz_labels[0].GetLabel()
+        assert "[Custom override]" in dlg.lbl_stackup_effective.GetLabel()
+        assert "Custom stackup" in dlg.lbl_context.GetLabel()
+        assert "[Custom stackup override active]" in dlg.txt_stackup.GetValue()
+        # Total = (70 + 17.5 + 17.5 + 35 + 200 + 1095 + 200) um = 1.635 mm
+        assert dlg.thick_input.GetValue() == pytest.approx(1.635)
+
+        vals = dlg.get_values()
+        assert vals["stackup_override_enabled"] is True
+        assert vals["stackup_copper_um"] == pytest.approx([70.0, 17.5, 17.5, 35.0])
+        assert vals["stackup_dielectric_gaps_um"] == pytest.approx([200.0, 1095.0, 200.0])
+        assert vals["stackup_override_board"] == "TestBoard4L"
+
+        # Save/load roundtrip via JSON file restores custom stackup
+        cfg_file = tmp_path / "settings.json"
+        assert dlg._save_settings_file(vals, str(cfg_file)) is True
+        loaded = dlg._load_settings_file(str(cfg_file))
+        dlg._on_reset_stackup(None)
+        assert dlg.stackup_copper_inputs[0].GetValue() == pytest.approx(35.0)
+        dlg._apply_defaults(loaded, from_file=True)
+        assert dlg.chk_custom_stackup.GetValue() is True
+        assert dlg.stackup_copper_inputs[0].GetValue() == pytest.approx(70.0)
+
+        # Auto-loaded defaults for a different board reset override to unchecked defaults
+        dlg_other = SettingsDialog(
+            None, 1, 0.5, ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            stackup_thickness_mm=1.6,
+            stack_info=stack_info,
+            board_name="AnotherBoard4L",
+            defaults=vals,
+        )
+        assert dlg_other.chk_custom_stackup.GetValue() is False
+        assert dlg_other.stackup_copper_inputs[0].GetValue() == pytest.approx(35.0)

@@ -1122,6 +1122,38 @@ class TestV048ConvectionAndViaSettings:
         }
         jsonschema.validate(instance=job, schema=schema)
 
+    def test_custom_stackup_override_normalize_and_validate(self, sample_2layer_board_file):
+        board = _make_board(sample_2layer_board_file)
+        norm = headless_api.normalize_job_config({
+            "power_pads": {"U1.EP": 1.0},
+            "stackup_override_enabled": True,
+            "stackup_copper_um": [70, 70],
+            "stackup_dielectric_gaps_um": [1460],
+        })
+        assert norm["stackup_override_enabled"] is True
+        assert norm["stackup_copper_um"] == [70.0, 70.0]
+        assert norm["stackup_dielectric_gaps_um"] == [1460.0]
+
+        v_ok = headless_api.validate_job(board, norm)
+        assert v_ok["valid"] is True
+
+        v_bad_cu = headless_api.validate_job(board, {
+            "power_pads": {"U1.EP": 1.0},
+            "stackup_override_enabled": True,
+            "stackup_copper_um": [70.0],
+        })
+        assert v_bad_cu["valid"] is False
+        assert any(e["target"] == "stackup_copper_um" for e in v_bad_cu["errors"])
+
+        v_bad_gap = headless_api.validate_job(board, {
+            "power_pads": {"U1.EP": 1.0},
+            "stackup_override_enabled": True,
+            "stackup_copper_um": [70.0, 70.0],
+            "stackup_dielectric_gaps_um": [-10.0],
+        })
+        assert v_bad_gap["valid"] is False
+        assert any(e["target"] == "stackup_dielectric_gaps_um" for e in v_bad_gap["errors"])
+
     def test_headless_via_map_3d_bypasses_compact_operator_and_records_k_norm(
         self, sample_4layer_board_file, monkeypatch
     ):

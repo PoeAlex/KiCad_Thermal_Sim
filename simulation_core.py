@@ -616,6 +616,41 @@ def derive_stackup_thicknesses(
     else:
         gap_mm_used = [float(g) for g in stack_gaps]
 
+    custom_applied = False
+    if bool(settings.get("stackup_override_enabled", False)):
+        raw_cu_um = settings.get("stackup_copper_um")
+        if isinstance(raw_cu_um, (list, tuple)) and len(raw_cu_um) == len(copper_ids):
+            try:
+                parsed_cu = [float(v) for v in raw_cu_um]
+            except (TypeError, ValueError):
+                parsed_cu = []
+            if len(parsed_cu) == len(copper_ids) and all(
+                math.isfinite(v) and v > 0.0 for v in parsed_cu
+            ):
+                copper_thickness_mm_used = [v * 1e-3 * cu_scale for v in parsed_cu]
+                custom_applied = True
+
+        num_gaps = max(0, len(copper_ids) - 1)
+        raw_gaps_um = settings.get("stackup_dielectric_gaps_um")
+        if (
+            num_gaps > 0
+            and isinstance(raw_gaps_um, (list, tuple))
+            and len(raw_gaps_um) == num_gaps
+        ):
+            try:
+                parsed_gaps = [float(g) for g in raw_gaps_um]
+            except (TypeError, ValueError):
+                parsed_gaps = []
+            if len(parsed_gaps) == num_gaps and all(
+                math.isfinite(g) and g > 0.0 for g in parsed_gaps
+            ):
+                gap_mm_used = [g * 1e-3 for g in parsed_gaps]
+                use_uniform_gap = False
+                custom_applied = True
+
+        if custom_applied and len(gap_mm_used) > 0:
+            total_thick_mm_used = float(sum(copper_thickness_mm_used) + sum(gap_mm_used))
+
     return {
         "total_thick_mm_used": float(total_thick_mm_used),
         "stack_board_thick_mm": (
@@ -626,6 +661,7 @@ def derive_stackup_thicknesses(
         "copper_thickness_mm_used": copper_thickness_mm_used,
         "gap_mm_used": gap_mm_used,
         "gap_fallback_used": bool(use_uniform_gap),
+        "custom_stackup_used": bool(custom_applied),
     }
 
 
