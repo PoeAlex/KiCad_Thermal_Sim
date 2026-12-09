@@ -380,6 +380,7 @@ from .simulation_core import (
     GRID_DETAIL_PRESETS,
     MAX_CUSTOM_GRID_NODES,
     SparsePadContribution,
+    attach_junction_transient_series,
     auto_fast_engine_threshold,
     bbox_bounds_mm as _bbox_bounds_mm,
     build_compact_heatsink_model,
@@ -387,6 +388,7 @@ from .simulation_core import (
     build_power_vector as _build_power_vector,
     build_sparse_pad_contributions as _build_sparse_pad_contributions,
     build_sparse_power_vector,
+    build_sparse_source_contributions,
     calculate_suggested_resolution,
     call_with_supported_kwargs,
     coarsen_grid_resolution,
@@ -398,7 +400,9 @@ from .simulation_core import (
     estimate_solver_grid,
     format_memory_error_message,
     normalize_compute_engine,
+    normalize_power_distribution,
     pad_target_layer_index as _pad_target_layer_index,
+    parse_optional_rth_jc,
     resolve_convection_settings,
     resolve_grid_limits as _resolve_grid_limits,
     resolve_grid_policy as _resolve_grid_policy,
@@ -1485,6 +1489,18 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 descriptor = self._pad_descriptor(board, fp_ref, pad)
                 by_key[descriptor["pad_key"]] = (descriptor, pad)
                 by_name[descriptor["name"]] = (descriptor, pad)
+                try:
+                    number = str(pad.GetNumber())
+                except Exception:
+                    number = ""
+                if number:
+                    for alias in (
+                        f"{fp_ref}.{number}",
+                        f"{fp_ref}-{number}",
+                        f"{fp_ref}.{number}".upper(),
+                        f"{fp_ref}-{number}".upper(),
+                    ):
+                        by_name.setdefault(alias, (descriptor, pad))
         return by_key, by_name
 
     def _maybe_build_pad_lookup(self, board, settings):
@@ -1497,7 +1513,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         return self._build_pad_lookup(board)
 
     def _resolve_power_pad_entries(self, board, settings, pad_lookup=None):
-        """Resolve manual power-pad settings to live pad objects and power strings."""
+        """Resolve manual power-pad or grouped heat-source settings to live pad objects."""
         raw_power_pads = prepare_power_pads(
             settings.get("power_pads", []),
             settings.get("power_str", "1.0"),
@@ -1507,17 +1523,89 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         by_key, by_name = (
             pad_lookup if pad_lookup is not None else self._build_pad_lookup(board)
         )
+
+        def _match_member(info, default_ref=""):
+            pkey = info.get("pad_key")
+            if pkey and pkey in by_key:
+                return by_key[pkey]
+            cname = str(info.get("name", "") or "").strip()
+            if cname and cname in by_name:
+                return by_name[cname]
+            if cname and cname.upper() in by_name:
+                return by_name[cname.upper()]
+            ref_val = str(info.get("ref", "") or default_ref or "").strip()
+            pad_val = str(info.get("pad", "") or "").strip()
+            if ref_val and pad_val:
+                for alias in (
+                    f"{ref_val}.{pad_val}",
+                    f"{ref_val}-{pad_val}",
+                    f"{ref_val}.{pad_val}".upper(),
+                    f"{ref_val}-{pad_val}".upper(),
+                ):
+                    if alias in by_name:
+                        return by_name[alias]
+            if ref_val and cname and "." not in cname and "-" not in cname:
+                for alias in (
+                    f"{ref_val}.{cname}",
+                    f"{ref_val}-{cname}",
+                    f"{ref_val}.{cname}".upper(),
+                    f"{ref_val}-{cname}".upper(),
+                ):
+                    if alias in by_name:
+                        return by_name[alias]
+            return None
+
         entries = []
         missing = []
         for pad_info in raw_power_pads:
-            match = by_key.get(pad_info.get("pad_key")) or by_name.get(pad_info.get("name"))
+            members = pad_info.get("pads") or []
+            if members:
+                group_ref = str(pad_info.get("ref", "") or "").strip()
+                resolved_descs = []
+                resolved_pads = []
+                seen_ids = set()
+                group_missing = False
+                for member in members:
+                    m_info = dict(member) if isinstance(member, dict) else {"name": str(member)}
+                    match = _match_member(m_info, default_ref=group_ref)
+                    if not match:
+                        missing.append(
+                            m_info.get("name")
+                            or (f"{group_ref}.{m_info.get('pad', '')}" if group_ref else m_info.get("pad_key", "<unknown>"))
+                        )
+                        group_missing = True
+                        continue
+                    desc, pad_obj = match
+                    if id(pad_obj) not in seen_ids:
+                        seen_ids.add(id(pad_obj))
+                        resolved_descs.append(desc)
+                        resolved_pads.append(pad_obj)
+                if group_missing or not resolved_pads:
+                    continue
+                merged = dict(pad_info)
+                merged["pads"] = resolved_descs
+                merged["distribution"] = normalize_power_distribution(pad_info.get("distribution", "area"))
+                merged["power"] = str(pad_info.get("power", "0.0")).strip()
+                if "rth_jc_k_w" in pad_info and pad_info["rth_jc_k_w"] is not None:
+                    merged["rth_jc_k_w"] = pad_info["rth_jc_k_w"]
+                entries.append((merged, resolved_pads, merged["power"]))
+                continue
+
+            match = _match_member(pad_info)
             if not match:
                 missing.append(pad_info.get("name", pad_info.get("pad_key", "<unknown>")))
                 continue
             descriptor, pad = match
             merged = dict(descriptor)
+            custom_name = str(pad_info.get("name", "") or "").strip()
+            if custom_name and custom_name != merged["name"]:
+                # Preserve explicit user-supplied group/alias name when not just REF.PAD shorthand
+                if "." not in custom_name:
+                    merged["name"] = custom_name
             merged["power"] = str(pad_info.get("power", "0.0")).strip()
-            entries.append((merged, pad, merged["power"]))
+            if pad_info.get("rth_jc_k_w") is not None:
+                merged["rth_jc_k_w"] = pad_info["rth_jc_k_w"]
+            entries.append((merged, [pad], merged["power"]))
         return entries, missing
 
     def _resolve_power_pad_objects(self, board, settings, legacy_pads=None, pad_lookup=None):
@@ -1525,7 +1613,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         if "power_pads" not in (settings or {}):
             return list(legacy_pads or [])
         entries, _ = self._resolve_power_pad_entries(board, settings, pad_lookup=pad_lookup)
-        return self._unique_pads([pad for _, pad, _ in entries])
+        return self._unique_pads([pad for _, pads, _ in entries for pad in pads])
 
     def _resolve_current_pad_objects(self, board, settings, pad_lookup=None):
         """Resolve current-flow or legacy current-group pad descriptors to live pad objects."""
@@ -1792,7 +1880,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         power_entries, missing_power = self._resolve_power_pad_entries(
             board, settings, pad_lookup=pad_lookup
         )
-        power_pads = [pad for _, pad, _ in power_entries]
+        power_pads = self._unique_pads([pad for _, pads, _ in power_entries for pad in pads])
         terminals = []
         buses = []
         missing_current = []
@@ -1820,7 +1908,13 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             result.errors.append(f"{len(missing_power)} heat-source pad(s) are missing from the board.")
         has_power = False
         has_pwl = False
-        for _, _, entry in power_entries:
+        for desc, _, entry in power_entries:
+            raw_rth = desc.get("rth_jc_k_w")
+            if raw_rth is not None:
+                try:
+                    parse_optional_rth_jc(raw_rth)
+                except ValueError as exc:
+                    result.errors.append(f"Invalid R_th,jc for '{desc.get('name', 'source')}': {exc}")
             value = str(entry or "").strip()
             if not value:
                 continue
@@ -2347,11 +2441,21 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 power_pad_entries, missing_power_pads = self._resolve_power_pad_entries(
                     board, settings, pad_lookup=pad_lookup
                 )
-                power_pads = [pad for _, pad, _ in power_pad_entries]
+                power_source_descs = [descriptor for descriptor, _, _ in power_pad_entries]
+                power_source_specs = [
+                    (
+                        pads_seq,
+                        normalize_power_distribution(descriptor.get("distribution", "area")),
+                    )
+                    for descriptor, pads_seq, _ in power_pad_entries
+                ]
+                power_pads = self._unique_pads([pad for _, pads_seq, _ in power_pad_entries for pad in pads_seq])
                 power_pad_names = [descriptor.get("name", "") for descriptor, _, _ in power_pad_entries]
                 entries = [power for _, _, power in power_pad_entries if str(power).strip()]
             else:
                 power_pads = list(pads_list or [])
+                power_source_descs = [{"name": n} for n in (pad_names or [])]
+                power_source_specs = [([p], "area") for p in power_pads]
                 power_pad_names = list(pad_names or [])
                 entries = [x.strip() for x in settings.get('power_str', '').split(',') if x.strip()]
                 if len(entries) == 1:
@@ -2385,28 +2489,41 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         set_dialog_state("failed", "A PWL power profile could not be read.")
                         return
 
-            if len(pad_sources) == 1 and len(power_pads) > 1:
-                pad_sources = pad_sources * len(power_pads)
-                entries = entries * len(power_pads)
+            if len(pad_sources) == 1 and len(power_source_specs) > 1:
+                pad_sources = pad_sources * len(power_source_specs)
+                entries = entries * len(power_source_specs)
 
-            if len(pad_sources) != len(power_pads):
+            if len(pad_sources) != len(power_source_specs):
                 wx.MessageBox(
                     f"Number of power entries ({len(pad_sources)}) does not match "
-                    f"number of power pads ({len(power_pads)}).",
+                    f"number of heat sources ({len(power_source_specs)}).",
                     "Warning"
                 )
 
-            pad_contributions = _build_sparse_pad_contributions(
-                board=board,
-                copper_ids=copper_ids,
-                pads_list=power_pads,
-                rows=rows,
-                cols=cols,
-                x_min=x_min,
-                y_min=y_min,
-                res=res,
-                area_mask=getattr(geometry_state, "area_mask", None),
-            )
+            if any(len(pads_seq) > 1 for pads_seq, _ in power_source_specs):
+                pad_contributions = build_sparse_source_contributions(
+                    board=board,
+                    copper_ids=copper_ids,
+                    heat_sources=power_source_specs,
+                    rows=rows,
+                    cols=cols,
+                    x_min=x_min,
+                    y_min=y_min,
+                    res=res,
+                    area_mask=getattr(geometry_state, "area_mask", None),
+                )
+            else:
+                pad_contributions = _build_sparse_pad_contributions(
+                    board=board,
+                    copper_ids=copper_ids,
+                    pads_list=[pads_seq[0] for pads_seq, _ in power_source_specs],
+                    rows=rows,
+                    cols=cols,
+                    x_min=x_min,
+                    y_min=y_min,
+                    res=res,
+                    area_mask=getattr(geometry_state, "area_mask", None),
+                )
             has_pwl_sources = any(source_type == 'pwl' for source_type, _ in pad_sources)
             Q = None
             Q_func = None
@@ -3082,6 +3199,40 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 result.k_norm_info, settings, H_map, amb
             )
             use_heatsink_for_rth = bool(settings.get("use_heatsink"))
+
+            source_metadata = []
+            probe_sources = []
+            for s_idx, (sname, _) in enumerate(pad_power):
+                sdesc = power_source_descs[s_idx] if s_idx < len(power_source_descs) else {}
+                s_members = sdesc.get("pads") or []
+                s_rth_jc = parse_optional_rth_jc(sdesc.get("rth_jc_k_w"))
+                final_pwr = None
+                if s_idx < len(pad_sources):
+                    stype, sval = pad_sources[s_idx]
+                    if stype == "const":
+                        final_pwr = float(sval)
+                    else:
+                        t_arr, p_arr = sval
+                        final_pwr = float(np.interp(sim_time, t_arr, p_arr))
+                source_metadata.append({
+                    "pads": [str(m.get("name", "")) for m in s_members if m.get("name")] if s_members else [str(sname)],
+                    "pad_count": len(s_members) if s_members else 1,
+                    "distribution": sdesc.get("distribution", "area") if len(s_members) > 1 else None,
+                    "rth_jc_k_w": s_rth_jc,
+                    "final_power_w": final_pwr,
+                })
+                if (
+                    s_idx < len(pad_contributions)
+                    and pad_contributions[s_idx].indices.size > 0
+                    and s_idx < len(pad_sources)
+                ):
+                    probe_sources.append((str(sname), pad_sources[s_idx], s_rth_jc))
+
+            if getattr(result, "pad_transient_history", None) and any(
+                rth is not None for _, _, rth in probe_sources
+            ):
+                attach_junction_transient_series(result.pad_transient_history, probe_sources)
+
             pad_rth_metrics = call_with_supported_kwargs(
                 compute_pad_rth_metrics,
                 result.T,
@@ -3099,6 +3250,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         else None
                     ),
                     "layer_count": layer_count,
+                    "source_metadata": source_metadata,
                 },
             )
 
@@ -3315,8 +3467,15 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 max_temp_c=max_temp_c,
             )
             layers_info = (interactive_heatmap or {}).get("layers") or []
+            tj_entries = [
+                m for m in (pad_rth_metrics or [])
+                if m.get("t_j_c") is not None
+            ]
+            max_tj_entry = max(tj_entries, key=lambda m: float(m["t_j_c"])) if tj_entries else None
             key_metrics = {
                 "max_temp_c": max_temp_c,
+                "max_tj_c": float(max_tj_entry["t_j_c"]) if max_tj_entry else None,
+                "max_tj_source": str(max_tj_entry.get("name", "")) if max_tj_entry else None,
                 "top_peak_c": layers_info[0].get("max_c") if layers_info else None,
                 "bottom_peak_c": layers_info[-1].get("max_c") if layers_info else None,
                 "pin_w": (result.k_norm_info or {}).get("pin_w"),

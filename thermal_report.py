@@ -1919,6 +1919,7 @@ REPORT_SCRIPT = """
         const tMin = Number(times[0]), tMax = Number(times[times.length - 1]) > Number(times[0]) ? Number(times[times.length - 1]) : Number(times[0]) + 1.0;
 
         function padSeries(pad) {
+          if (padState.metric === 'tj') return pad.tj_c || [];
           return padState.metric === 'avg' ? (pad.avg_c || pad.max_c || []) : (pad.max_c || pad.avg_c || []);
         }
         function sx(t) { return PL + ((Number(t) - tMin) / (tMax - tMin)) * PW; }
@@ -1980,7 +1981,7 @@ REPORT_SCRIPT = """
           if (!anyVisible) {
             parts.push('<text x=\\'' + (PL + PW / 2).toFixed(1) + '\\' y=\\'' + (PT + PH / 2).toFixed(1) + '\\' text-anchor=\\'middle\\' font-size=\\'12\\' fill=\\'#64748b\\'>All pads hidden — click a pad in the legend below to show its curve.</text>');
           }
-          parts.push('<text x=\\'' + (PL + PW / 2).toFixed(1) + '\\' y=\\'' + (H - 4) + '\\' text-anchor=\\'middle\\' font-size=\\'10.5\\' fill=\\'#64748b\\'>Simulation Time (s) — ' + (padState.metric === 'avg' ? 'Pad Average' : 'Pad Hotspot (Max)') + '</text>');
+          parts.push('<text x=\\'' + (PL + PW / 2).toFixed(1) + '\\' y=\\'' + (H - 4) + '\\' text-anchor=\\'middle\\' font-size=\\'10.5\\' fill=\\'#64748b\\'>Simulation Time (s) — ' + (padState.metric === 'tj' ? 'Junction (T_j)' : (padState.metric === 'avg' ? 'Pad Average' : 'Pad Hotspot (Max)')) + '</text>');
           parts.push('<line id=\\'pad-hover-line\\' x1=\\'0\\' y1=\\'' + PT + '\\' x2=\\'0\\' y2=\\'' + (PT + PH) + '\\' stroke=\\'#64748b\\' stroke-width=\\'1\\' stroke-dasharray=\\'3,3\\' style=\\'display:none\\'/>');
           parts.push('<g id=\\'pad-hover-dots\\'></g>');
           padSvg.innerHTML = parts.join('');
@@ -2041,9 +2042,11 @@ REPORT_SCRIPT = """
               const s = String(v == null ? '' : v);
               return /[",\\n\\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
             }
+            const hasTj = exportPads.some(p => Array.isArray(p.tj_c) && p.tj_c.length);
             const headers = ['time_s'];
             exportPads.forEach(p => {
               headers.push(p.name + '_hotspot_C', p.name + '_avg_C');
+              if (hasTj) headers.push(p.name + '_tj_C');
             });
             const lines = [headers.map(csvCell).join(',')];
             for (let i = 0; i < times.length; i++) {
@@ -2052,6 +2055,10 @@ REPORT_SCRIPT = """
                 const mx = p.max_c && i < p.max_c.length ? p.max_c[i] : '';
                 const av = p.avg_c && i < p.avg_c.length ? p.avg_c[i] : '';
                 row.push(mx, av);
+                if (hasTj) {
+                  const tj = p.tj_c && i < p.tj_c.length ? p.tj_c[i] : '';
+                  row.push(tj);
+                }
               });
               lines.push(row.map(csvCell).join(','));
             }
@@ -2434,7 +2441,14 @@ def _resolve_grid_summary(settings, interactive_heatmap, k_norm_info):
     return actual_res, res_detail, grid_label, limit_mode
 
 
-def _build_summary_metrics(settings, interactive_heatmap, k_norm_info, snapshot_debug, electrical_summary=None):
+def _build_summary_metrics(
+    settings,
+    interactive_heatmap,
+    k_norm_info,
+    snapshot_debug,
+    electrical_summary=None,
+    pad_rth_metrics=None,
+):
     """Build two-tier executive summary: Hero KPI cards + compact metadata strip."""
     settings = settings or {}
     k_norm_info = k_norm_info or {}
@@ -2480,6 +2494,22 @@ def _build_summary_metrics(settings, interactive_heatmap, k_norm_info, snapshot_
             "metric-card metric-card--featured",
         ),
     ]
+
+    tj_candidates = [
+        item for item in (pad_rth_metrics or [])
+        if isinstance(item, dict) and item.get("t_j_c") is not None
+    ]
+    if tj_candidates:
+        max_tj_item = max(tj_candidates, key=lambda item: float(item["t_j_c"]))
+        tj_detail_parts = [str(max_tj_item.get("name", ""))]
+        if max_tj_item.get("rth_jc_k_w") is not None:
+            tj_detail_parts.append(f"R_th,jc {float(max_tj_item['rth_jc_k_w']):.2f} K/W")
+        hero_cards.append((
+            "Max Junction (T_j)",
+            _fmt_num(max_tj_item["t_j_c"], 2, " C"),
+            " · ".join(part for part in tj_detail_parts if part) or None,
+            "metric-card metric-card--thermal",
+        ))
 
     if k_norm_info.get("heatsink_enabled") and k_norm_info.get("heatsink_temp_c") is not None:
         t_hs = k_norm_info.get("heatsink_temp_c")
@@ -2958,14 +2988,19 @@ def _build_pad_transient_chart(pad_transient_history):
         avg_c = p.get("avg_c") or []
         if len(max_c) < 2 and len(avg_c) < 2:
             continue
-        pads.append({
+        pad_item = {
             "name": str(p.get("name") or f"Pad {idx + 1}"),
             "max_c": [float(v) for v in max_c],
             "avg_c": [float(v) for v in avg_c],
             "color": _PAD_CHART_COLORS[len(pads) % len(_PAD_CHART_COLORS)],
-        })
+        }
+        tj_c = p.get("tj_c") or []
+        if len(tj_c) >= 2:
+            pad_item["tj_c"] = [float(v) for v in tj_c]
+        pads.append(pad_item)
     if not pads:
         return ""
+    has_tj = any("tj_c" in p for p in pads)
 
     w, h, pl, pr, pt, pb = 820, 290, 56, 24, 22, 38
     pw, ph = w - pl - pr, h - pt - pb
@@ -3036,7 +3071,8 @@ def _build_pad_transient_chart(pad_transient_history):
         "<div class='segmented-toggle' role='group' aria-label='Pad temperature metric'>"
         "<button type='button' class='seg-btn is-active' data-pad-metric='max'>Hotspot (Max)</button>"
         "<button type='button' class='seg-btn' data-pad-metric='avg'>Average (Avg)</button>"
-        "</div>"
+        + ("<button type='button' class='seg-btn' data-pad-metric='tj'>Junction (T_j)</button>" if has_tj else "")
+        + "</div>"
         "<button id='pad-legend-all' type='button' class='btn btn--sm btn--ghost'>All</button>"
         "<button id='pad-legend-none' type='button' class='btn btn--sm btn--ghost'>None</button>"
         "<button id='pad-export-csv' type='button' class='btn btn--sm'>Export CSV</button>"
@@ -3178,6 +3214,11 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
         str(item.get("metric_kind", "")).startswith("Z_th")
         for item in pad_rth_metrics
     )
+    has_groups = any(int(item.get("pad_count") or 1) > 1 for item in pad_rth_metrics)
+    has_junction = any(
+        item.get("rth_jc_k_w") is not None or item.get("t_j_c") is not None
+        for item in pad_rth_metrics
+    )
     has_to_sink = any(item.get("rth_to_sink_k_w") is not None for item in pad_rth_metrics)
     has_tim_split = any(
         item.get("rth_top_to_bottom_k_w") is not None or item.get("rth_tim_k_w") is not None
@@ -3193,7 +3234,10 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
     rth_prefix = "Z_th" if is_transient else "R_th"
     eff_header = "Z_th(t)" if is_transient else "R_th,eff"
     peak_header = "Z_th,peak(t)" if is_transient else "R_th,peak"
-    headers = ["Pad", "Power", "T_avg", "T_max", "ΔT_avg", eff_header, peak_header]
+    headers = ["Source", "Pads"] if has_groups else ["Pad"]
+    headers.extend(["Power", "T_avg", "T_max", "ΔT_avg", eff_header, peak_header])
+    if has_junction:
+        headers.extend(["R_th,jc", "T_j", f"{rth_prefix},ja"])
     if has_to_sink:
         headers.append("R_th,pad->sink")
     if has_tim_split:
@@ -3209,15 +3253,26 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
             if pwr_val is not None
             else str(item.get("power_label") or "n/a")
         )
-        row = [
-            str(item.get("name", "")),
+        row = [str(item.get("name", ""))]
+        if has_groups:
+            p_cnt = int(item.get("pad_count") or 1)
+            dist = item.get("distribution") or "area"
+            row.append(f"{p_cnt} ({dist})" if p_cnt > 1 else "1")
+        row.extend([
             power_str,
             _fmt_num(item.get("t_avg_c"), 2, " C"),
             _fmt_num(item.get("t_max_c"), 2, " C"),
             _fmt_num(item.get("delta_t_avg_c"), 2, " K"),
             _fmt_num(item.get("rth_eff_k_w"), 2, " K/W"),
             _fmt_num(item.get("rth_peak_k_w"), 2, " K/W"),
-        ]
+        ])
+        if has_junction:
+            rth_jc_v = item.get("rth_jc_k_w")
+            tj_v = item.get("t_j_c")
+            rth_ja_v = item.get("rth_ja_k_w")
+            row.append(_fmt_num(rth_jc_v, 2, " K/W") if rth_jc_v is not None else "—")
+            row.append(_fmt_num(tj_v, 2, " C") if tj_v is not None else "—")
+            row.append(_fmt_num(rth_ja_v, 2, " K/W") if rth_ja_v is not None else "—")
         if has_to_sink:
             row.append(_fmt_num(item.get("rth_to_sink_k_w"), 2, " K/W"))
         if has_tim_split:
@@ -3241,6 +3296,12 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
             "(vias + FR4; 0.000 K/W for bottom pads), R_th,TIM = (T_bot − T_sink) / P is the "
             "effective bottom-to-housing TIM resistance including bottom copper spreading, and "
             "R_th,pad→sink = R_th,Top→Bot + R_th,TIM for housing-cooled pads (non-TIM pads show —)."
+        )
+    if has_junction:
+        note_text += (
+            " T_j = T_avg + P * R_th,jc estimates junction temperature using the specified "
+            "Junction-to-Case (bottom) or Junction-to-Board thermal resistance, and "
+            "R_th,ja = R_th,eff + R_th,jc (quasi-static in transient mode)."
         )
     note = f"<p class='section-note' style='margin:10px 0 0'>{_esc(note_text)}</p>"
     return (
@@ -4143,6 +4204,7 @@ def write_html_report(
             k_norm_info,
             snapshot_debug,
             electrical_summary=electrical_summary,
+            pad_rth_metrics=pad_rth_metrics,
         )
         + "</section>"
     )

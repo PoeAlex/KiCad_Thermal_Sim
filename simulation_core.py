@@ -800,6 +800,102 @@ def pad_target_layer_index(
     return len(copper_ids) - 1 if ("B." in lname or "BOT" in lname) else 0
 
 
+def normalize_power_distribution(value: Any) -> str:
+    """Normalize a multi-pad power distribution mode to ``'area'`` or ``'equal'``."""
+    raw = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if raw in {"equal", "equal_per_pad", "per_pad", "split"}:
+        return "equal"
+    if raw in {"", "area", "area_weighted", "flux", "uniform_flux"}:
+        return "area"
+    return "area"
+
+
+def parse_optional_rth_jc(value: Any) -> Optional[float]:
+    """Parse an optional non-negative thermal resistance ``R_th,jc`` in K/W."""
+    if value is None or isinstance(value, bool):
+        if isinstance(value, bool):
+            raise ValueError("rth_jc_k_w must be a non-negative number or null.")
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        val = float(stripped)
+    else:
+        val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("rth_jc_k_w must be a finite number >= 0.")
+    return float(val)
+
+
+def _build_single_pad_contribution_data(
+    board: Any,
+    copper_ids: List[int],
+    pad: Any,
+    lid_to_idx: Dict[int, int],
+    rows: int,
+    cols: int,
+    x_min: float,
+    y_min: float,
+    res: float,
+    area_mask: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """Return ``(indices, weights, footprint_2d_cells)`` normalized to 1 W for one pad."""
+    copper_indices = get_pad_copper_layer_indices(pad, copper_ids, lid_to_idx=lid_to_idx)
+    if len(copper_indices) > 1:
+        layer_indices_list: List[np.ndarray] = []
+        for layer_idx in copper_indices:
+            if not (0 <= layer_idx < len(copper_ids)):
+                continue
+            layer_lid = copper_ids[layer_idx]
+            layer_cells = get_pad_power_indices(
+                pad,
+                target_idx=layer_idx,
+                rows=rows,
+                cols=cols,
+                x_min=x_min,
+                y_min=y_min,
+                res=res,
+                layer_id=layer_lid,
+                area_mask=area_mask,
+            )
+            if layer_cells.size:
+                layer_indices_list.append(layer_cells)
+        if layer_indices_list:
+            layer_share = 1.0 / float(len(layer_indices_list))
+            layer_weights_list = [
+                np.full(arr.shape, layer_share / float(arr.size), dtype=np.float64)
+                for arr in layer_indices_list
+            ]
+            indices = np.concatenate(layer_indices_list)
+            weights = np.concatenate(layer_weights_list)
+        else:
+            indices = np.empty(0, dtype=np.int64)
+            weights = np.empty(0, dtype=np.float64)
+    else:
+        target_idx = pad_target_layer_index(board, copper_ids, pad, lid_to_idx)
+        target_lid = copper_ids[target_idx] if 0 <= target_idx < len(copper_ids) else None
+        indices = get_pad_power_indices(
+            pad,
+            target_idx=target_idx,
+            rows=rows,
+            cols=cols,
+            x_min=x_min,
+            y_min=y_min,
+            res=res,
+            layer_id=target_lid,
+            area_mask=area_mask,
+        )
+        if indices.size:
+            weights = np.full(indices.shape, 1.0 / float(indices.size), dtype=np.float64)
+        else:
+            weights = np.empty(0, dtype=np.float64)
+
+    rc = max(1, int(rows) * int(cols))
+    footprint_2d_cells = int(np.unique(indices % rc).size) if indices.size else 0
+    return indices, weights, footprint_2d_cells
+
+
 def build_sparse_pad_contributions(
     board: Any,
     copper_ids: List[int],
@@ -816,56 +912,118 @@ def build_sparse_pad_contributions(
     contributions: List[SparsePadContribution] = []
 
     for pad in pads_list:
-        copper_indices = get_pad_copper_layer_indices(pad, copper_ids, lid_to_idx=lid_to_idx)
-        if len(copper_indices) > 1:
-            layer_indices_list: List[np.ndarray] = []
-            for layer_idx in copper_indices:
-                if not (0 <= layer_idx < len(copper_ids)):
-                    continue
-                layer_lid = copper_ids[layer_idx]
-                layer_cells = get_pad_power_indices(
-                    pad,
-                    target_idx=layer_idx,
-                    rows=rows,
-                    cols=cols,
-                    x_min=x_min,
-                    y_min=y_min,
-                    res=res,
-                    layer_id=layer_lid,
-                    area_mask=area_mask,
-                )
-                if layer_cells.size:
-                    layer_indices_list.append(layer_cells)
-            if layer_indices_list:
-                layer_share = 1.0 / float(len(layer_indices_list))
-                layer_weights_list = [
-                    np.full(arr.shape, layer_share / float(arr.size), dtype=np.float64)
-                    for arr in layer_indices_list
-                ]
-                indices = np.concatenate(layer_indices_list)
-                weights = np.concatenate(layer_weights_list)
-            else:
-                indices = np.empty(0, dtype=np.int64)
-                weights = np.empty(0, dtype=np.float64)
+        indices, weights, _ = _build_single_pad_contribution_data(
+            board,
+            copper_ids,
+            pad,
+            lid_to_idx,
+            rows,
+            cols,
+            x_min,
+            y_min,
+            res,
+            area_mask=area_mask,
+        )
+        contributions.append(SparsePadContribution(indices=indices, weights=weights))
+
+    return contributions
+
+
+def build_sparse_source_contributions(
+    board: Any,
+    copper_ids: List[int],
+    heat_sources: Sequence[Any],
+    rows: int,
+    cols: int,
+    x_min: float,
+    y_min: float,
+    res: float,
+    area_mask: Optional[np.ndarray] = None,
+) -> List[SparsePadContribution]:
+    """Build sparse unit-power distributions for single-pad or multi-pad heat sources."""
+    lid_to_idx = {lid: idx for idx, lid in enumerate(copper_ids)}
+    contributions: List[SparsePadContribution] = []
+
+    for source in heat_sources:
+        if isinstance(source, dict):
+            pads_seq = list(source.get("pads") or [])
+            dist = normalize_power_distribution(source.get("distribution", "area"))
+        elif isinstance(source, tuple) and len(source) == 2 and isinstance(source[0], (list, tuple)):
+            pads_seq = list(source[0])
+            dist = normalize_power_distribution(source[1])
+        elif isinstance(source, (list, tuple)):
+            pads_seq = list(source)
+            dist = "area"
         else:
-            target_idx = pad_target_layer_index(board, copper_ids, pad, lid_to_idx)
-            target_lid = copper_ids[target_idx] if 0 <= target_idx < len(copper_ids) else None
-            indices = get_pad_power_indices(
+            pads_seq = [source]
+            dist = "area"
+
+        if not pads_seq:
+            contributions.append(
+                SparsePadContribution(
+                    indices=np.empty(0, dtype=np.int64),
+                    weights=np.empty(0, dtype=np.float64),
+                )
+            )
+            continue
+
+        if len(pads_seq) == 1:
+            indices, weights, _ = _build_single_pad_contribution_data(
+                board,
+                copper_ids,
+                pads_seq[0],
+                lid_to_idx,
+                rows,
+                cols,
+                x_min,
+                y_min,
+                res,
+                area_mask=area_mask,
+            )
+            contributions.append(SparsePadContribution(indices=indices, weights=weights))
+            continue
+
+        member_data: List[Tuple[np.ndarray, np.ndarray, int]] = []
+        for pad in pads_seq:
+            indices, weights, area_cells = _build_single_pad_contribution_data(
+                board,
+                copper_ids,
                 pad,
-                target_idx=target_idx,
-                rows=rows,
-                cols=cols,
-                x_min=x_min,
-                y_min=y_min,
-                res=res,
-                layer_id=target_lid,
+                lid_to_idx,
+                rows,
+                cols,
+                x_min,
+                y_min,
+                res,
                 area_mask=area_mask,
             )
             if indices.size:
-                weights = np.full(indices.shape, 1.0 / float(indices.size), dtype=np.float64)
-            else:
-                weights = np.empty(0, dtype=np.float64)
-        contributions.append(SparsePadContribution(indices=indices, weights=weights))
+                member_data.append((indices, weights, max(1, area_cells)))
+
+        if not member_data:
+            contributions.append(
+                SparsePadContribution(
+                    indices=np.empty(0, dtype=np.int64),
+                    weights=np.empty(0, dtype=np.float64),
+                )
+            )
+            continue
+
+        if dist == "equal":
+            shares = [1.0 / float(len(member_data)) for _ in member_data]
+        else:
+            total_area = float(sum(area_cells for _, _, area_cells in member_data))
+            shares = [float(area_cells) / total_area for _, _, area_cells in member_data]
+
+        idx_parts = [idx_arr for idx_arr, _, _ in member_data]
+        weight_parts = [w_arr * share for (_, w_arr, _), share in zip(member_data, shares)]
+        all_idx = np.concatenate(idx_parts)
+        all_w = np.concatenate(weight_parts)
+
+        uniq_idx, inv = np.unique(all_idx, return_inverse=True)
+        merged_w = np.zeros(uniq_idx.size, dtype=np.float64)
+        np.add.at(merged_w, inv, all_w)
+        contributions.append(SparsePadContribution(indices=uniq_idx, weights=merged_w))
 
     return contributions
 
@@ -1043,6 +1201,7 @@ def compute_pad_rth_metrics(
     self_rth_by_pad: Optional[Dict[int, float]] = None,
     heatsink_mask: Optional[np.ndarray] = None,
     layer_count: Optional[int] = None,
+    source_metadata: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """Compute per-pad effective/peak/self thermal resistance (or transient Z_th(t)) metrics."""
     T_arr = np.asarray(T_final, dtype=np.float64)
@@ -1160,6 +1319,36 @@ def compute_pad_rth_metrics(
         else:
             coupling_delta_t_c = None
 
+        meta = (
+            source_metadata[idx]
+            if (source_metadata is not None and idx < len(source_metadata) and isinstance(source_metadata[idx], dict))
+            else {}
+        )
+        pads_meta = [str(p) for p in (meta.get("pads") or []) if str(p).strip()]
+        pad_count = int(meta.get("pad_count") or (len(pads_meta) if pads_meta else 1))
+        distribution = (
+            normalize_power_distribution(meta.get("distribution"))
+            if pad_count > 1
+            else None
+        )
+        rth_jc_k_w = parse_optional_rth_jc(meta.get("rth_jc_k_w"))
+        final_power_w = meta.get("final_power_w")
+        p_for_tj = (
+            power_w
+            if power_w is not None
+            else (float(final_power_w) if final_power_w is not None else None)
+        )
+        if rth_jc_k_w is not None and p_for_tj is not None:
+            t_j_c: Optional[float] = t_avg_c + float(p_for_tj) * rth_jc_k_w
+            delta_t_j_c: Optional[float] = t_j_c - amb_f
+            rth_ja_k_w: Optional[float] = (
+                rth_eff_k_w + rth_jc_k_w if rth_eff_k_w is not None else None
+            )
+        else:
+            t_j_c = None
+            delta_t_j_c = None
+            rth_ja_k_w = None
+
         metrics.append({
             "name": name,
             "power_w": power_w,
@@ -1177,8 +1366,65 @@ def compute_pad_rth_metrics(
             "rth_tim_k_w": rth_tim_k_w,
             "rth_self_k_w": rth_self_k_w,
             "coupling_delta_t_c": coupling_delta_t_c,
+            "pad_count": pad_count,
+            "pads": pads_meta if pads_meta else [name],
+            "distribution": distribution,
+            "rth_jc_k_w": rth_jc_k_w,
+            "t_j_c": t_j_c,
+            "delta_t_j_c": delta_t_j_c,
+            "rth_ja_k_w": rth_ja_k_w,
             "metric_kind": metric_kind,
             "is_isolated": bool(is_isolated),
         })
 
     return metrics
+
+
+def attach_junction_transient_series(
+    pad_transient_history: Optional[Dict[str, Any]],
+    probe_sources: Sequence[Tuple[str, Tuple[str, Any], Optional[float]]],
+) -> Optional[Dict[str, Any]]:
+    """Attach ``tj_c`` and ``rth_jc_k_w`` curves to transient pad probe history."""
+    if not isinstance(pad_transient_history, dict):
+        return pad_transient_history
+    times_s = pad_transient_history.get("times_s") or []
+    pads = pad_transient_history.get("pads") or []
+    if not times_s or not pads:
+        return pad_transient_history
+
+    by_name: Dict[str, Tuple[Tuple[str, Any], Optional[float]]] = {}
+    for idx, item in enumerate(probe_sources):
+        if len(item) >= 3:
+            pname, src_tuple, rth_jc = str(item[0]), item[1], parse_optional_rth_jc(item[2])
+            if idx < len(pads) and str(pads[idx].get("name", "")) == pname:
+                pad_entry = pads[idx]
+            else:
+                pad_entry = next((p for p in pads if str(p.get("name", "")) == pname), None)
+            if pad_entry is None:
+                by_name[pname] = (src_tuple, rth_jc)
+                continue
+            if rth_jc is None:
+                continue
+            avg_c = pad_entry.get("avg_c") or []
+            if not avg_c:
+                continue
+            stype, sval = src_tuple
+            tj_series: List[float] = []
+            for k, t_val in enumerate(times_s):
+                if k >= len(avg_c):
+                    break
+                base_t = float(avg_c[k])
+                if stype == "const":
+                    if k == 0 and len(times_s) > 1 and float(t_val) == 0.0:
+                        p_t = 0.0
+                    else:
+                        p_t = float(sval)
+                else:
+                    t_arr, p_arr = sval
+                    p_t = float(np.interp(float(t_val), t_arr, p_arr))
+                tj_series.append(base_t + p_t * rth_jc)
+            if tj_series:
+                pad_entry["tj_c"] = tj_series
+                pad_entry["rth_jc_k_w"] = float(rth_jc)
+
+    return pad_transient_history

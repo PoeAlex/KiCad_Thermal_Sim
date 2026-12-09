@@ -91,6 +91,7 @@ from .simulation_core import (
     MAX_CUSTOM_GRID_NODES,
     SparsePadContribution,
     SparsePadContribution as _SparsePadContribution,
+    attach_junction_transient_series,
     auto_fast_engine_threshold,
     bbox_bounds_mm as _bbox_bounds_mm,
     build_compact_heatsink_model,
@@ -98,6 +99,7 @@ from .simulation_core import (
     build_power_vector as _build_power_vector,
     build_sparse_pad_contributions as _build_sparse_pad_contributions,
     build_sparse_power_vector,
+    build_sparse_source_contributions,
     calculate_suggested_resolution as _calculate_suggested_resolution,
     call_with_supported_kwargs,
     coarsen_grid_resolution as _coarsen_grid_resolution,
@@ -109,8 +111,10 @@ from .simulation_core import (
     estimate_solver_grid,
     format_memory_error_message,
     normalize_compute_engine,
+    normalize_power_distribution,
     normalize_via_fill,
     pad_target_layer_index as _pad_target_layer_index,
+    parse_optional_rth_jc,
     resolve_convection_settings,
     resolve_grid_policy as _resolve_grid_policy,
     resolve_mesh_mode,
@@ -769,9 +773,42 @@ def _is_pwl_string(power_str: str) -> bool:
         return True
 
 
-def _normalize_power_pads_input(raw_pads: Any, fallback_power: str = "1.0") -> List[Dict[str, str]]:
-    """Normalize ``power_pads`` from list or mapping into ``[{ref, pad, name, power}]``."""
-    entries: List[Dict[str, str]] = []
+def _normalize_power_member_spec(raw_member: Any, default_ref: str = "") -> Dict[str, str]:
+    """Normalize a member pad selector inside a grouped ``power_pads`` entry."""
+    if isinstance(raw_member, str):
+        token = raw_member.strip()
+        if "." in token:
+            ref, pad = _parse_ref_pad_name(token)
+            name = f"{ref}.{pad}" if (ref and pad) else token
+        elif default_ref:
+            ref = default_ref
+            pad = token
+            name = f"{ref}.{pad}" if pad else ref
+        else:
+            ref, pad = _parse_ref_pad_name(token)
+            name = token
+        return {"ref": ref, "pad": pad, "name": name}
+
+    if isinstance(raw_member, dict):
+        ref = str(raw_member.get("ref", "") or default_ref or "").strip()
+        pad = str(raw_member.get("pad", "") or "").strip()
+        raw_name = str(raw_member.get("name", "") or "").strip()
+        if not (ref and pad) and raw_name:
+            parsed_ref, parsed_pad = _parse_ref_pad_name(raw_name)
+            ref = ref or parsed_ref
+            pad = pad or parsed_pad
+        name = f"{ref}.{pad}" if (ref and pad) else raw_name
+        out: Dict[str, str] = {"ref": ref, "pad": pad, "name": name}
+        if raw_member.get("pad_key"):
+            out["pad_key"] = str(raw_member["pad_key"])
+        return out
+
+    return {"ref": default_ref, "pad": "", "name": str(raw_member)}
+
+
+def _normalize_power_pads_input(raw_pads: Any, fallback_power: str = "1.0") -> List[Dict[str, Any]]:
+    """Normalize ``power_pads`` from list or mapping into heat-source descriptors."""
+    entries: List[Dict[str, Any]] = []
     if isinstance(raw_pads, dict):
         for key, val in raw_pads.items():
             ref, pad = _parse_ref_pad_name(str(key))
@@ -787,14 +824,6 @@ def _normalize_power_pads_input(raw_pads: Any, fallback_power: str = "1.0") -> L
     for item in list(raw_pads or []):
         if not isinstance(item, dict):
             continue
-        ref = str(item.get("ref", "") or "").strip()
-        pad = str(item.get("pad", "") or "").strip()
-        raw_name = str(item.get("name", "") or "").strip()
-        if not (ref and pad) and raw_name:
-            parsed_ref, parsed_pad = _parse_ref_pad_name(raw_name)
-            ref = ref or parsed_ref
-            pad = pad or parsed_pad
-        canonical_name = f"{ref}.{pad}" if (ref and pad) else raw_name
 
         if item.get("pwl") not in (None, ""):
             power_val = str(item["pwl"]).strip()
@@ -807,7 +836,74 @@ def _normalize_power_pads_input(raw_pads: Any, fallback_power: str = "1.0") -> L
         else:
             power_val = _normalize_power_value(fallback_power)
 
-        entry: Dict[str, str] = {
+        raw_rth = item.get("rth_jc_k_w", item.get("rth_jc", None))
+        rth_jc_val: Optional[float] = None
+        rth_jc_error: Optional[str] = None
+        if raw_rth is not None and str(raw_rth).strip() != "":
+            try:
+                rth_jc_val = parse_optional_rth_jc(raw_rth)
+            except ValueError as exc:
+                rth_jc_error = str(exc)
+
+        if "pads" in item:
+            top_ref = str(item.get("ref", "") or "").strip()
+            raw_members = item.get("pads")
+            members = (
+                [_normalize_power_member_spec(m, default_ref=top_ref) for m in raw_members]
+                if isinstance(raw_members, list)
+                else []
+            )
+            member_refs = []
+            for m in members:
+                r = str(m.get("ref", "") or "").strip()
+                if r and r not in member_refs:
+                    member_refs.append(r)
+            inferred_ref = top_ref or (member_refs[0] if len(member_refs) == 1 else "")
+            raw_name = str(item.get("name", "") or "").strip()
+            if not raw_name:
+                if len(member_refs) == 1:
+                    raw_name = member_refs[0]
+                elif len(member_refs) == 2:
+                    raw_name = f"{member_refs[0]} + {member_refs[1]}"
+                elif top_ref:
+                    raw_name = top_ref
+                else:
+                    raw_name = "Heat Group"
+
+            raw_dist = item.get("distribution", "area")
+            dist_norm_key = str(raw_dist or "").strip().lower().replace("-", "_").replace(" ", "_")
+            dist_valid = dist_norm_key in {
+                "", "area", "area_weighted", "flux", "uniform_flux",
+                "equal", "equal_per_pad", "per_pad", "split",
+            }
+            entry: Dict[str, Any] = {
+                "ref": inferred_ref,
+                "name": raw_name,
+                "pads": members,
+                "power": power_val,
+                "distribution": normalize_power_distribution(raw_dist) if dist_valid else str(raw_dist),
+            }
+            if not dist_valid:
+                entry["_invalid_distribution"] = str(raw_dist)
+            if not isinstance(raw_members, list) or len(members) == 0:
+                entry["_empty_group"] = True
+            if rth_jc_val is not None:
+                entry["rth_jc_k_w"] = rth_jc_val
+            if rth_jc_error is not None:
+                entry["_rth_jc_error"] = rth_jc_error
+            entries.append(entry)
+            continue
+
+        ref = str(item.get("ref", "") or "").strip()
+        pad = str(item.get("pad", "") or "").strip()
+        raw_name = str(item.get("name", "") or "").strip()
+        if not (ref and pad) and raw_name:
+            parsed_ref, parsed_pad = _parse_ref_pad_name(raw_name)
+            ref = ref or parsed_ref
+            pad = pad or parsed_pad
+        canonical_name = f"{ref}.{pad}" if (ref and pad) else raw_name
+
+        entry = {
             "ref": ref,
             "pad": pad,
             "name": canonical_name,
@@ -815,6 +911,10 @@ def _normalize_power_pads_input(raw_pads: Any, fallback_power: str = "1.0") -> L
         }
         if item.get("pad_key"):
             entry["pad_key"] = str(item["pad_key"])
+        if rth_jc_val is not None:
+            entry["rth_jc_k_w"] = rth_jc_val
+        if rth_jc_error is not None:
+            entry["_rth_jc_error"] = rth_jc_error
         entries.append(entry)
     return entries
 
@@ -1097,6 +1197,11 @@ def normalize_job_config(
             "max_heatsink_c": (
                 float(raw_limits["max_heatsink_c"])
                 if raw_limits.get("max_heatsink_c") is not None
+                else None
+            ),
+            "max_tj_c": (
+                float(raw_limits["max_tj_c"])
+                if raw_limits.get("max_tj_c") is not None
                 else None
             ),
             "components": comp_limits,
@@ -1624,12 +1729,139 @@ def _validate_with_context(
 
     resolved_power_pads: List[Dict[str, Any]] = []
     resolved_power_objs: List[Any] = []
+    resolved_power_sources: List[Tuple[List[Any], str]] = []
+    seen_power_obj_ids = set()
     pad_sources: List[Tuple[str, Any]] = []
     has_nonzero_power = False
     has_pwl = False
     power_scale = float(norm["power_scale"])
 
+    def _parse_source_power_entry(raw_power_str: str, target_label: str) -> Optional[Tuple[str, Any]]:
+        nonlocal has_nonzero_power, has_pwl
+        raw_power = str(raw_power_str or "0.0").strip()
+        try:
+            pval = float(raw_power)
+            if not math.isfinite(pval):
+                raise ValueError("non-finite power")
+            scaled_val = pval * power_scale
+            if abs(scaled_val) > 0.0:
+                has_nonzero_power = True
+            return ("const", scaled_val)
+        except ValueError:
+            has_pwl = True
+            try:
+                times_pwl, powers_pwl = parse_pwl_file(raw_power)
+                pwl_warnings = validate_pwl(times_pwl, powers_pwl)
+                for msg in pwl_warnings:
+                    warnings.append({"code": "PWL_WARNING", "target": target_label, "message": msg})
+                scaled_powers = np.asarray(powers_pwl, dtype=np.float64) * power_scale
+                if bool(np.any(scaled_powers != 0.0)):
+                    has_nonzero_power = True
+                return ("pwl", (times_pwl, scaled_powers))
+            except Exception as exc:
+                errors.append({
+                    "code": "INVALID_PWL",
+                    "target": target_label,
+                    "message": f"Invalid PWL file '{raw_power}': {exc}",
+                    "hint": "Provide a valid 2-column (time_s power_w) PWL file.",
+                })
+                return None
+
     for pspec in norm["power_pads"]:
+        source_label = pspec.get("name") or f"{pspec.get('ref', '')}.{pspec.get('pad', '')}"
+        if pspec.get("_rth_jc_error"):
+            errors.append({
+                "code": "INVALID_RTH_JC",
+                "target": source_label,
+                "message": f"Invalid rth_jc_k_w for '{source_label}': {pspec['_rth_jc_error']}",
+                "hint": "Provide a finite non-negative number in K/W or omit rth_jc_k_w.",
+            })
+            continue
+        if pspec.get("_invalid_distribution"):
+            errors.append({
+                "code": "INVALID_POWER_DISTRIBUTION",
+                "target": source_label,
+                "message": f"Unsupported power distribution '{pspec['_invalid_distribution']}' for '{source_label}'.",
+                "hint": "Use 'area' or 'equal'.",
+            })
+            continue
+
+        if "pads" in pspec:
+            if pspec.get("_empty_group") or not pspec.get("pads"):
+                errors.append({
+                    "code": "INVALID_POWER_GROUP",
+                    "target": source_label,
+                    "message": f"Grouped heat source '{source_label}' must contain at least one pad.",
+                    "hint": "Provide a non-empty 'pads' list.",
+                })
+                continue
+
+            member_descs: List[Dict[str, Any]] = []
+            member_objs: List[Any] = []
+            seen_member_ids = set()
+            missing_member = False
+            for mspec in pspec["pads"]:
+                match, hint = _lookup_pad(pad_index, mspec)
+                if not match:
+                    mtarget = mspec.get("name") or f"{mspec.get('ref', '')}.{mspec.get('pad', '')}"
+                    errors.append({
+                        "code": "PAD_NOT_FOUND",
+                        "target": mtarget,
+                        "message": f"Pad '{mtarget}' in group '{source_label}' was not found on the board.",
+                        "hint": hint,
+                    })
+                    missing_member = True
+                    continue
+                desc, pad_obj = match
+                if id(pad_obj) in seen_member_ids:
+                    warnings.append({
+                        "code": "DUPLICATE_GROUP_PAD",
+                        "target": desc["name"],
+                        "message": f"Duplicate pad '{desc['name']}' in heat-source group '{source_label}' was deduplicated.",
+                    })
+                    continue
+                seen_member_ids.add(id(pad_obj))
+                member_descs.append(desc)
+                member_objs.append(pad_obj)
+
+            if missing_member or not member_objs:
+                continue
+
+            raw_power = str(pspec.get("power", "0.0")).strip()
+            parsed_src = _parse_source_power_entry(raw_power, source_label)
+            if parsed_src is None:
+                continue
+
+            pad_sources.append(parsed_src)
+            dist_mode = normalize_power_distribution(pspec.get("distribution", "area"))
+            resolved_power_sources.append((member_objs, dist_mode))
+            for pad_obj in member_objs:
+                if id(pad_obj) not in seen_power_obj_ids:
+                    seen_power_obj_ids.add(id(pad_obj))
+                    resolved_power_objs.append(pad_obj)
+
+            nets = []
+            layers = []
+            for d in member_descs:
+                if d.get("net") and d["net"] not in nets:
+                    nets.append(d["net"])
+                if d.get("layer") and d["layer"] not in layers:
+                    layers.append(d["layer"])
+            group_out: Dict[str, Any] = {
+                "name": source_label,
+                "ref": pspec.get("ref", ""),
+                "pads": [d["name"] for d in member_descs],
+                "pad_count": len(member_descs),
+                "distribution": dist_mode,
+                "net": ", ".join(nets),
+                "layer": ", ".join(layers),
+                "power": raw_power,
+            }
+            if pspec.get("rth_jc_k_w") is not None:
+                group_out["rth_jc_k_w"] = float(pspec["rth_jc_k_w"])
+            resolved_power_pads.append(group_out)
+            continue
+
         match, hint = _lookup_pad(pad_index, pspec)
         if not match:
             target = pspec.get("name") or f"{pspec.get('ref', '')}.{pspec.get('pad', '')}"
@@ -1642,43 +1874,26 @@ def _validate_with_context(
             continue
         desc, pad_obj = match
         raw_power = str(pspec.get("power", "0.0")).strip()
-        try:
-            pval = float(raw_power)
-            if not math.isfinite(pval):
-                raise ValueError("non-finite power")
-            scaled_val = pval * power_scale
-            if abs(scaled_val) > 0.0:
-                has_nonzero_power = True
-            pad_sources.append(("const", scaled_val))
-        except ValueError:
-            has_pwl = True
-            try:
-                times_pwl, powers_pwl = parse_pwl_file(raw_power)
-                pwl_warnings = validate_pwl(times_pwl, powers_pwl)
-                for msg in pwl_warnings:
-                    warnings.append({"code": "PWL_WARNING", "target": desc["name"], "message": msg})
-                scaled_powers = np.asarray(powers_pwl, dtype=np.float64) * power_scale
-                if bool(np.any(scaled_powers != 0.0)):
-                    has_nonzero_power = True
-                pad_sources.append(("pwl", (times_pwl, scaled_powers)))
-            except Exception as exc:
-                errors.append({
-                    "code": "INVALID_PWL",
-                    "target": desc["name"],
-                    "message": f"Invalid PWL file '{raw_power}': {exc}",
-                    "hint": "Provide a valid 2-column (time_s power_w) PWL file.",
-                })
-                continue
+        parsed_src = _parse_source_power_entry(raw_power, desc["name"])
+        if parsed_src is None:
+            continue
 
-        resolved_power_objs.append(pad_obj)
-        resolved_power_pads.append({
+        pad_sources.append(parsed_src)
+        resolved_power_sources.append(([pad_obj], "area"))
+        if id(pad_obj) not in seen_power_obj_ids:
+            seen_power_obj_ids.add(id(pad_obj))
+            resolved_power_objs.append(pad_obj)
+        single_out: Dict[str, Any] = {
             "ref": desc["ref"],
             "pad": desc["pad"],
             "name": desc["name"],
             "net": desc["net"],
             "layer": desc["layer"],
             "power": raw_power,
-        })
+        }
+        if pspec.get("rth_jc_k_w") is not None:
+            single_out["rth_jc_k_w"] = float(pspec["rth_jc_k_w"])
+        resolved_power_pads.append(single_out)
 
     if isinstance(job_config, dict):
         known_keys = set(norm.keys()) | {"power_str", "adaptive_max_cell_ratio", "$schema"}
@@ -1868,6 +2083,7 @@ def _validate_with_context(
         "grid": grid,
         "resolved_power_objs": resolved_power_objs,
         "resolved_power_pads": resolved_power_pads,
+        "resolved_power_sources": resolved_power_sources,
         "pad_sources": pad_sources,
         "terminals": terminals,
         "buses": buses,
@@ -2154,6 +2370,7 @@ def _evaluate_limits(
     board_max_c: float,
     heatsink: Dict[str, Any],
     components: Dict[str, Dict[str, Any]],
+    pad_rth: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Evaluate thermal pass/fail limits against board, heatsink, and components."""
     if not isinstance(limits_cfg, dict):
@@ -2234,6 +2451,35 @@ def _evaluate_limits(
                     "margin_c": None,
                     "reason": "target_not_found",
                 })
+
+    max_tj = limits_cfg.get("max_tj_c")
+    if max_tj is not None:
+        enabled = True
+        limit_f = float(max_tj)
+        tj_items = [
+            item for item in (pad_rth or [])
+            if isinstance(item, dict) and item.get("t_j_c") is not None
+        ]
+        if not tj_items:
+            violations.append({
+                "rule": "max_tj_c",
+                "target": "junction",
+                "limit_c": limit_f,
+                "actual_c": None,
+                "margin_c": None,
+                "reason": "no_rth_jc_configured",
+            })
+        else:
+            for item in tj_items:
+                actual_c = float(item["t_j_c"])
+                if actual_c > limit_f:
+                    violations.append({
+                        "rule": "max_tj_c",
+                        "target": str(item.get("name", "junction")),
+                        "limit_c": limit_f,
+                        "actual_c": actual_c,
+                        "margin_c": limit_f - actual_c,
+                    })
 
     return {
         "enabled": enabled,
@@ -2594,7 +2840,7 @@ def build_semantic_summary(
         else board_max_c
     )
     limits_check = _evaluate_limits(
-        settings.get("limits"), peak_board_c, heatsink, components
+        settings.get("limits"), peak_board_c, heatsink, components, pad_rth=pad_rth
     )
 
     if board_info is None and board is not None:
@@ -2951,17 +3197,31 @@ def run_headless_simulation(
 
     RC = rows * cols
     N = RC * layer_count
-    pad_contributions = _build_sparse_pad_contributions(
-        board=board,
-        copper_ids=copper_ids,
-        pads_list=power_pads,
-        rows=rows,
-        cols=cols,
-        x_min=x_min,
-        y_min=y_min,
-        res=res,
-        area_mask=getattr(geometry_state, "area_mask", None),
-    )
+    power_source_specs = vctx.get("resolved_power_sources")
+    if power_source_specs and any(len(pads_seq) > 1 for pads_seq, _ in power_source_specs):
+        pad_contributions = build_sparse_source_contributions(
+            board=board,
+            copper_ids=copper_ids,
+            heat_sources=power_source_specs,
+            rows=rows,
+            cols=cols,
+            x_min=x_min,
+            y_min=y_min,
+            res=res,
+            area_mask=getattr(geometry_state, "area_mask", None),
+        )
+    else:
+        pad_contributions = _build_sparse_pad_contributions(
+            board=board,
+            copper_ids=copper_ids,
+            pads_list=power_pads,
+            rows=rows,
+            cols=cols,
+            x_min=x_min,
+            y_min=y_min,
+            res=res,
+            area_mask=getattr(geometry_state, "area_mask", None),
+        )
     has_pwl_sources = any(stype == "pwl" for stype, _ in pad_sources)
     Q = None
     Q_func = None
@@ -3431,16 +3691,43 @@ def run_headless_simulation(
             })
 
     pad_power_rows = []
+    source_metadata = []
+    probe_sources = []
     for p_idx, p_item in enumerate(vctx["resolved_power_pads"]):
         pname = p_item["name"]
+        final_pwr = None
         if p_idx < len(pad_sources):
             stype, sval = pad_sources[p_idx]
             if stype == "const":
                 pad_power_rows.append((pname, sval))
+                final_pwr = float(sval)
             else:
                 pad_power_rows.append((pname, f"PWL:{p_item['power']}"))
+                t_arr, p_arr = sval
+                final_pwr = float(np.interp(sim_time, t_arr, p_arr))
         else:
             pad_power_rows.append((pname, p_item["power"]))
+
+        s_members = p_item.get("pads") or []
+        s_rth_jc = parse_optional_rth_jc(p_item.get("rth_jc_k_w"))
+        source_metadata.append({
+            "pads": [str(m) for m in s_members] if s_members else [str(pname)],
+            "pad_count": int(p_item.get("pad_count") or (len(s_members) if s_members else 1)),
+            "distribution": p_item.get("distribution") if len(s_members) > 1 else None,
+            "rth_jc_k_w": s_rth_jc,
+            "final_power_w": final_pwr,
+        })
+        if (
+            p_idx < len(pad_contributions)
+            and pad_contributions[p_idx].indices.size > 0
+            and p_idx < len(pad_sources)
+        ):
+            probe_sources.append((str(pname), pad_sources[p_idx], s_rth_jc))
+
+    if getattr(result, "pad_transient_history", None) and any(
+        rth is not None for _, _, rth in probe_sources
+    ):
+        attach_junction_transient_series(result.pad_transient_history, probe_sources)
 
     heatsink_temp_c_for_rth = resolve_pad_rth_heatsink_temp_c(
         result.k_norm_info, settings, H_map, amb
@@ -3463,6 +3750,7 @@ def run_headless_simulation(
                 else None
             ),
             "layer_count": layer_count,
+            "source_metadata": source_metadata,
         },
     )
 

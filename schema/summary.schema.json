@@ -299,6 +299,16 @@
           "rth_tim_k_w": {"type": ["number", "null"]},
           "rth_self_k_w": {"type": ["number", "null"]},
           "coupling_delta_t_c": {"type": ["number", "null"]},
+          "pad_count": {"type": "integer", "minimum": 1},
+          "pads": {
+            "type": "array",
+            "items": {"type": "string"}
+          },
+          "distribution": {"type": ["string", "null"], "enum": ["area", "equal", null]},
+          "rth_jc_k_w": {"type": ["number", "null"]},
+          "t_j_c": {"type": ["number", "null"]},
+          "delta_t_j_c": {"type": ["number", "null"]},
+          "rth_ja_k_w": {"type": ["number", "null"]},
           "metric_kind": {"type": "string", "enum": ["R_th", "Z_th(t)"]},
           "is_isolated": {"type": "boolean"}
         }

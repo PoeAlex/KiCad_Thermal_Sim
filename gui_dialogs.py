@@ -106,6 +106,13 @@ TOOLTIP_TEXTS = {
     'load_settings': "Load simulation settings from a JSON file.",
     'save_settings': "Save the current simulation settings to a JSON file.",
     'power_add': "Add the pads currently selected in KiCad PCB Editor to the heat-source list.",
+    'power_add_group': "Add the pads currently selected in KiCad PCB Editor as a single grouped heat source.",
+    'power_pick_pads': "Open the Pad Picker dialog to add one pad or a grouped multi-pad heat source from any footprint or net.",
+    'power_group': "Merge two or more selected heat-source rows into a single multi-pad heat source.",
+    'power_ungroup': "Split selected multi-pad heat-source group(s) back into individual pad rows.",
+    'power_rth_jc': "Optional Junction-to-Case (bottom) or Junction-to-Board (R_th,jb) thermal resistance in K/W for estimating junction temperature T_j = T_pad,avg + P * R_th,jc. Leave blank to omit; do not use R_th,jc(top).",
+    'power_apply_rth_jc': "Apply the R_th,jc value (or leave blank to clear) to selected heat-source rows, or to all rows if none is selected.",
+    'power_distribution': "Power distribution across pads within a multi-pad heat source: Area-weighted applies uniform heat flux (W/mm^2); Equal per pad splits total power evenly across pads.",
     'power_remove': "Remove the selected rows from the heat-source list.",
     'power_clear': "Remove all manual heat sources from the list.",
     'current_enable': "Enable DC current-flow simulation for Joule heating in traces, vias, and copper pours.",
@@ -256,34 +263,197 @@ def normalize_pad_descriptor(pad):
     }
 
 
+POWER_DISTRIBUTION_LABELS = ["Area-weighted", "Equal per pad"]
+POWER_DISTRIBUTION_VALUES = ["area", "equal"]
+
+
+def normalize_power_distribution(mode):
+    """Normalize a multi-pad power distribution mode to ``area`` or ``equal``."""
+    value = str(mode or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if value in ("equal", "equal_per_pad", "per_pad", "split"):
+        return "equal"
+    if value in ("", "area", "area_weighted", "flux", "uniform_flux"):
+        return "area"
+    return "area"
+
+
+def parse_optional_rth_jc(value):
+    """Parse an optional non-negative R_th,jc value (K/W), or return None if blank."""
+    if value is None or isinstance(value, bool):
+        if isinstance(value, bool):
+            raise ValueError("R_th,jc must be a non-negative number or blank.")
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    val = float(text)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("R_th,jc must be a finite number >= 0.")
+    return float(val)
+
+
+def extract_pad_ref(pad_desc):
+    """Extract footprint reference designator from a pad descriptor."""
+    if not isinstance(pad_desc, dict):
+        return ""
+    ref = str(pad_desc.get("ref", "") or "").strip()
+    if ref:
+        return ref
+    pad_key = str(pad_desc.get("pad_key", pad_desc.get("key", "")) or "").strip()
+    if ":" in pad_key:
+        return pad_key.split(":", 1)[0].strip()
+    name = str(pad_desc.get("name", "") or "").strip()
+    if " [" in name:
+        name = name.split(" [", 1)[0].strip()
+    if "." in name:
+        return name.split(".", 1)[0].strip()
+    if "-" in name:
+        return name.rsplit("-", 1)[0].strip()
+    return name
+
+
+def default_group_name(member_pads):
+    """Derive a clean default label for a multi-pad heat-source group."""
+    refs = []
+    seen = set()
+    for pad in (member_pads or []):
+        ref = extract_pad_ref(pad)
+        if ref and ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
+    if len(refs) == 1:
+        return refs[0]
+    if len(refs) == 2:
+        return f"{refs[0]} + {refs[1]}"
+    return "Heat Group"
+
+
+def _normalize_power_member_pad(pad):
+    """Normalize a member pad descriptor inside a multi-pad heat-source group."""
+    pad = dict(pad or {})
+    ref = str(pad.get('ref', '') or '').strip()
+    pad_num = str(pad.get('pad', '') or '').strip()
+    name = str(pad.get('name', '') or '').strip()
+    if not name and ref and pad_num:
+        name = f"{ref}.{pad_num}"
+    out = {
+        'pad_key': str(pad.get('pad_key', pad.get('key', ''))),
+        'name': name,
+        'net_name': str(pad.get('net_name', pad.get('net', ''))),
+        'net_code': int(_safe_float(pad.get('net_code', 0), 0)),
+        'layer': str(pad.get('layer', '')),
+    }
+    if ref:
+        out['ref'] = ref
+    if pad_num:
+        out['pad'] = pad_num
+    return out
+
+
 def normalize_power_pad_descriptor(pad, default_power="1.0"):
     """
-    Return a serializable manual-power pad descriptor.
+    Return a serializable manual-power pad or heat-source group descriptor.
 
     Parameters
     ----------
     pad : dict
-        Pad descriptor from saved settings or live KiCad selection.
+        Pad or grouped heat-source descriptor from saved settings or live KiCad selection.
     default_power : str, optional
         Power value to use when the descriptor has no explicit power value.
 
     Returns
     -------
     dict
-        Normalized power-pad descriptor suitable for settings persistence.
+        Normalized heat-source descriptor suitable for settings persistence.
     """
     pad = dict(pad or {})
     power = pad.get('power', pad.get('power_str', pad.get('power_w', default_power)))
     if power is None:
         power = default_power
-    return {
+
+    raw_rth = pad.get('rth_jc_k_w', pad.get('rth_jc', None))
+    try:
+        rth_jc_val = parse_optional_rth_jc(raw_rth)
+    except Exception:
+        rth_jc_val = None
+
+    raw_members = pad.get('pads')
+    if isinstance(raw_members, list) and len(raw_members) > 0:
+        top_ref = str(pad.get('ref', '') or '').strip()
+        members = []
+        seen_members = set()
+        for raw_m in raw_members:
+            if not isinstance(raw_m, dict):
+                token = str(raw_m).strip()
+                if top_ref and "." not in token and "-" not in token:
+                    raw_m = {'ref': top_ref, 'pad': token}
+                else:
+                    raw_m = {'name': token}
+            elif top_ref and not raw_m.get('ref'):
+                raw_m = {**raw_m, 'ref': top_ref}
+            m_desc = _normalize_power_member_pad(raw_m)
+            ident = m_desc['pad_key'] or m_desc['name']
+            if ident and ident in seen_members:
+                continue
+            if ident:
+                seen_members.add(ident)
+            members.append(m_desc)
+
+        nets = []
+        for m in members:
+            n = m.get('net_name') or ""
+            if n and n not in nets:
+                nets.append(n)
+        if not nets:
+            net_display = ""
+        elif len(nets) <= 2:
+            net_display = ", ".join(nets)
+        else:
+            net_display = f"{nets[0]} (+{len(nets) - 1})"
+
+        layers = []
+        for m in members:
+            lyr = m.get('layer') or ""
+            if lyr and lyr not in layers:
+                layers.append(lyr)
+        layer_display = ", ".join(layers) if len(layers) <= 2 else "Mixed"
+
+        name = str(pad.get('name', '') or '').strip() or default_group_name(members)
+        out = {
+            'pad_key': '',
+            'name': name,
+            'net_name': net_display,
+            'net_code': 0,
+            'layer': layer_display,
+            'power': str(power).strip(),
+            'pads': members,
+            'distribution': normalize_power_distribution(pad.get('distribution', 'area')),
+            'rth_jc_k_w': rth_jc_val,
+        }
+        if pad.get('ref'):
+            out['ref'] = str(pad['ref']).strip()
+        return out
+
+    single_ref = str(pad.get('ref', '') or '').strip()
+    single_pad = str(pad.get('pad', '') or '').strip()
+    single_name = str(pad.get('name', '') or '').strip()
+    if not single_name and single_ref and single_pad:
+        single_name = f"{single_ref}.{single_pad}"
+    out = {
         'pad_key': str(pad.get('pad_key', pad.get('key', ''))),
-        'name': str(pad.get('name', '')),
+        'name': single_name,
         'net_name': str(pad.get('net_name', pad.get('net', ''))),
         'net_code': int(_safe_float(pad.get('net_code', 0), 0)),
         'layer': str(pad.get('layer', '')),
         'power': str(power).strip(),
     }
+    if single_ref:
+        out['ref'] = single_ref
+    if single_pad:
+        out['pad'] = single_pad
+    if rth_jc_val is not None:
+        out['rth_jc_k_w'] = rth_jc_val
+    return out
 
 
 def prepare_power_pads(pads, power_str="1.0"):
@@ -1005,6 +1175,133 @@ class PadPickerDialog(wx.Dialog):
         ]
 
 
+class HeatSourceEditDialog(wx.Dialog):
+    """Modal dialog for editing a single-pad or multi-pad heat source."""
+
+    def __init__(self, parent, source_desc, title="Edit Heat Source"):
+        dialog_style = (
+            getattr(wx, "DEFAULT_DIALOG_STYLE", 0)
+            | getattr(wx, "RESIZE_BORDER", 0)
+        )
+        super().__init__(parent, title=title, style=dialog_style)
+        self._source = normalize_power_pad_descriptor(source_desc)
+        members = self._source.get("pads") or []
+        self._is_group = len(members) > 1
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        row_name = wx.BoxSizer(wx.HORIZONTAL)
+        row_name.Add(wx.StaticText(self, label="Source name:", size=(115, -1)), 0, wx.RIGHT, 6)
+        self.name_input = wx.TextCtrl(self, value=self._source.get("name", ""))
+        row_name.Add(self.name_input, 1, wx.EXPAND)
+        sizer.Add(row_name, 0, wx.EXPAND | wx.ALL, 8)
+
+        row_pwr = wx.BoxSizer(wx.HORIZONTAL)
+        row_pwr.Add(wx.StaticText(self, label="Power (W / PWL):", size=(115, -1)), 0, wx.RIGHT, 6)
+        self.power_input = wx.TextCtrl(self, value=self._source.get("power", "1.0"))
+        row_pwr.Add(self.power_input, 1, wx.EXPAND | wx.RIGHT, 6)
+        btn_pwl = wx.Button(self, label="Browse...")
+        btn_pwl.Bind(wx.EVT_BUTTON, self._on_browse_pwl)
+        row_pwr.Add(btn_pwl, 0)
+        sizer.Add(row_pwr, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        row_dist = wx.BoxSizer(wx.HORIZONTAL)
+        row_dist.Add(wx.StaticText(self, label="Pad split:", size=(115, -1)), 0, wx.RIGHT, 6)
+        self.dist_choice = wx.Choice(self, choices=POWER_DISTRIBUTION_LABELS)
+        dist_val = normalize_power_distribution(self._source.get("distribution", "area"))
+        self.dist_choice.SetSelection(POWER_DISTRIBUTION_VALUES.index(dist_val))
+        _set_control_enabled(self.dist_choice, self._is_group)
+        row_dist.Add(self.dist_choice, 1, wx.EXPAND)
+        sizer.Add(row_dist, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        row_rth = wx.BoxSizer(wx.HORIZONTAL)
+        row_rth.Add(wx.StaticText(self, label="R_th,jc / jb (K/W):", size=(115, -1)), 0, wx.RIGHT, 6)
+        rth_val = self._source.get("rth_jc_k_w")
+        rth_text = "" if rth_val is None else f"{float(rth_val):g}"
+        self.rth_jc_input = wx.TextCtrl(self, value=rth_text)
+        self.rth_jc_input.SetToolTip(TOOLTIP_TEXTS['power_rth_jc'])
+        row_rth.Add(self.rth_jc_input, 1, wx.EXPAND)
+        sizer.Add(row_rth, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        if self._is_group:
+            preview_names = ", ".join(m.get("name", "") for m in members[:6])
+            if len(members) > 6:
+                preview_names += f", ... (+{len(members) - 6})"
+            lbl_members = wx.StaticText(self, label=f"Members ({len(members)}): {preview_names}")
+            sizer.Add(lbl_members, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        btn_row.AddStretchSpacer()
+        btn_ok = wx.Button(self, wx.ID_OK, label="Save")
+        btn_ok.SetDefault()
+        btn_ok.Bind(wx.EVT_BUTTON, self._on_ok)
+        btn_cancel = wx.Button(self, wx.ID_CANCEL, label="Cancel")
+        btn_cancel.Bind(wx.EVT_BUTTON, self._on_cancel)
+        btn_row.Add(btn_ok, 0, wx.RIGHT, 6)
+        btn_row.Add(btn_cancel, 0)
+        sizer.Add(btn_row, 0, wx.EXPAND | wx.ALL, 8)
+
+        self.SetSizer(sizer)
+        self.SetSize((460, 270 if self._is_group else 235))
+        self.SetMinSize((400, 220))
+        self.Center()
+
+    def _on_browse_pwl(self, event):
+        style = getattr(wx, "FD_OPEN", 0) | getattr(wx, "FD_FILE_MUST_EXIST", 0)
+        dlg = wx.FileDialog(
+            self,
+            "Select PWL Power Profile",
+            wildcard="PWL/CSV files (*.pwl;*.csv;*.txt)|*.pwl;*.csv;*.txt|All files (*.*)|*.*",
+            style=style,
+        )
+        try:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.power_input.SetValue(dlg.GetPath())
+        finally:
+            dlg.Destroy()
+
+    def _on_ok(self, event):
+        if self.get_result() is None:
+            return
+        try:
+            self.EndModal(wx.ID_OK)
+        except Exception:
+            pass
+
+    def _on_cancel(self, event):
+        try:
+            self.EndModal(wx.ID_CANCEL)
+        except Exception:
+            pass
+
+    def get_result(self):
+        """Validate and return the edited heat-source descriptor, or None if invalid."""
+        power_val = self.power_input.GetValue().strip()
+        if not power_val:
+            wx.MessageBox("Power / PWL cannot be empty.", "ThermalSim")
+            return None
+        try:
+            rth_jc = parse_optional_rth_jc(self.rth_jc_input.GetValue())
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "ThermalSim")
+            return None
+
+        updated = copy.deepcopy(self._source)
+        name_val = self.name_input.GetValue().strip()
+        if name_val:
+            updated["name"] = name_val
+        updated["power"] = power_val
+        if self._is_group:
+            sel_idx = self.dist_choice.GetSelection()
+            if 0 <= sel_idx < len(POWER_DISTRIBUTION_VALUES):
+                updated["distribution"] = POWER_DISTRIBUTION_VALUES[sel_idx]
+        if rth_jc is not None:
+            updated["rth_jc_k_w"] = rth_jc
+        else:
+            updated.pop("rth_jc_k_w", None)
+        return normalize_power_pad_descriptor(updated)
+
+
 def extract_board_stackup_defaults(
     layer_names,
     stack_info=None,
@@ -1642,11 +1939,44 @@ class SettingsDialog(wx.Dialog):
         row_pwr.Add(btn_apply, 0)
         edit_box.Add(row_pwr, 0, wx.EXPAND | wx.ALL, 3)
 
+        row_rth = wx.BoxSizer(wx.HORIZONTAL)
+        row_rth.Add(wx.StaticText(edit_parent, label="R_th,jc / jb (K/W)", size=(105, -1)), 0, wx.RIGHT, 5)
+        self.rth_jc_input = wx.TextCtrl(edit_parent, value="")
+        self.rth_jc_input.SetToolTip(TOOLTIP_TEXTS['power_rth_jc'])
+        row_rth.Add(self.rth_jc_input, 1, wx.EXPAND | wx.RIGHT, 5)
+        btn_apply_rth = wx.Button(edit_parent, label="Apply R_th,jc")
+        btn_apply_rth.Bind(wx.EVT_BUTTON, self._on_power_apply_rth_jc)
+        btn_apply_rth.SetToolTip(TOOLTIP_TEXTS['power_apply_rth_jc'])
+        row_rth.Add(btn_apply_rth, 0, wx.RIGHT, 8)
+        row_rth.Add(wx.StaticText(edit_parent, label="Split"), 0, wx.RIGHT, 5)
+        self.power_dist_choice = wx.Choice(edit_parent, choices=POWER_DISTRIBUTION_LABELS)
+        self.power_dist_choice.SetSelection(0)
+        self.power_dist_choice.SetToolTip(TOOLTIP_TEXTS['power_distribution'])
+        self.power_dist_choice.Bind(wx.EVT_CHOICE, self._on_power_distribution_changed)
+        row_rth.Add(self.power_dist_choice, 0)
+        edit_box.Add(row_rth, 0, wx.EXPAND | wx.ALL, 3)
+
         edit_buttons = wx.BoxSizer(wx.HORIZONTAL)
         btn_add = wx.Button(edit_parent, label="Add Selected")
         btn_add.SetToolTip(TOOLTIP_TEXTS['power_add'])
         btn_add.Bind(wx.EVT_BUTTON, self._on_power_add_selection)
         edit_buttons.Add(btn_add, 0, wx.ALL, 2)
+        btn_add_group = wx.Button(edit_parent, label="Add as Group")
+        btn_add_group.SetToolTip(TOOLTIP_TEXTS['power_add_group'])
+        btn_add_group.Bind(wx.EVT_BUTTON, self._on_power_add_group_selection)
+        edit_buttons.Add(btn_add_group, 0, wx.ALL, 2)
+        btn_pick = wx.Button(edit_parent, label="Pick Pads...")
+        btn_pick.SetToolTip(TOOLTIP_TEXTS['power_pick_pads'])
+        btn_pick.Bind(wx.EVT_BUTTON, self._on_power_pick_pads)
+        edit_buttons.Add(btn_pick, 0, wx.ALL, 2)
+        btn_group = wx.Button(edit_parent, label="Group")
+        btn_group.SetToolTip(TOOLTIP_TEXTS['power_group'])
+        btn_group.Bind(wx.EVT_BUTTON, self._on_power_group_selected)
+        edit_buttons.Add(btn_group, 0, wx.ALL, 2)
+        btn_ungroup = wx.Button(edit_parent, label="Ungroup")
+        btn_ungroup.SetToolTip(TOOLTIP_TEXTS['power_ungroup'])
+        btn_ungroup.Bind(wx.EVT_BUTTON, self._on_power_ungroup_selected)
+        edit_buttons.Add(btn_ungroup, 0, wx.ALL, 2)
         btn_remove = wx.Button(edit_parent, label="Remove")
         btn_remove.SetToolTip(TOOLTIP_TEXTS['power_remove'])
         btn_remove.Bind(wx.EVT_BUTTON, self._on_power_remove_pads)
@@ -1662,7 +1992,7 @@ class SettingsDialog(wx.Dialog):
             style=getattr(wx, "LC_REPORT", 0)
         )
         for idx, (title, width) in enumerate([
-            ("Pad", 210), ("Net", 150), ("Layer", 80), ("Power W/PWL", 180),
+            ("Source", 160), ("Pads / Net", 165), ("Layer", 75), ("Power W/PWL", 145), ("R_th,jc", 75),
         ]):
             self.power_pad_list.InsertColumn(idx, title, width=width)
         self.power_pad_list.SetMinSize((-1, 300))
@@ -2959,6 +3289,10 @@ class SettingsDialog(wx.Dialog):
         lines = ["### Key Simulation Results"]
         if metrics.get("max_temp_c") is not None:
             lines.append(f"- **Overall Peak:** {float(metrics['max_temp_c']):.2f} C")
+        if metrics.get("max_tj_c") is not None:
+            src = metrics.get("max_tj_source")
+            suffix = f" ({src})" if src else ""
+            lines.append(f"- **Peak Junction (T_j):** {float(metrics['max_tj_c']):.2f} C{suffix}")
         if metrics.get("top_peak_c") is not None:
             lines.append(f"- **Top Peak:** {float(metrics['top_peak_c']):.2f} C")
         if metrics.get("bottom_peak_c") is not None:
@@ -3710,6 +4044,36 @@ class SettingsDialog(wx.Dialog):
             pass
         return indices
 
+    def _current_power_distribution(self):
+        """Return the active multi-pad distribution mode (``area`` or ``equal``)."""
+        if hasattr(self, "power_dist_choice"):
+            idx = self.power_dist_choice.GetSelection()
+            if 0 <= idx < len(POWER_DISTRIBUTION_VALUES):
+                return POWER_DISTRIBUTION_VALUES[idx]
+        return "area"
+
+    def _parse_rth_jc_input(self):
+        """Parse the R_th,jc text field, showing a message box on invalid input."""
+        if not hasattr(self, "rth_jc_input"):
+            return True, None
+        try:
+            return True, parse_optional_rth_jc(self.rth_jc_input.GetValue())
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "ThermalSim")
+            return False, None
+
+    def _existing_power_pad_keys(self):
+        """Return all pad_keys already referenced by single pads or groups."""
+        keys = set()
+        for src in self.power_pads:
+            if src.get("pads"):
+                for m in src.get("pads") or []:
+                    if m.get("pad_key"):
+                        keys.add(m["pad_key"])
+            elif src.get("pad_key"):
+                keys.add(src["pad_key"])
+        return keys
+
     def _on_power_add_selection(self, event):
         """Add the live KiCad pad selection to the manual power-pad list."""
         pads = self._selection_descriptors()
@@ -3717,14 +4081,191 @@ class SettingsDialog(wx.Dialog):
             wx.MessageBox("Select one or more pads in KiCad first.", "ThermalSim")
             return
         power_value = self.power_input.GetValue().strip() or "0.0"
-        existing = {pad.get('pad_key') for pad in self.power_pads}
+        ok_rth, rth_jc = self._parse_rth_jc_input()
+        if not ok_rth:
+            return
+        existing = self._existing_power_pad_keys()
         for pad in pads:
-            descriptor = normalize_power_pad_descriptor(pad, default_power=power_value)
+            raw = dict(pad)
+            if rth_jc is not None:
+                raw["rth_jc_k_w"] = rth_jc
+            descriptor = normalize_power_pad_descriptor(raw, default_power=power_value)
             if descriptor['pad_key'] not in existing:
                 self.power_pads.append(descriptor)
                 existing.add(descriptor['pad_key'])
         self._power_pads_edited = True
         self._render_power_pads()
+
+    def _add_power_group_from_pads(self, pads):
+        """Add a list of pad descriptors as one grouped (or single if 1 pad) heat source."""
+        if not pads:
+            return
+        power_value = self.power_input.GetValue().strip() or "0.0"
+        ok_rth, rth_jc = self._parse_rth_jc_input()
+        if not ok_rth:
+            return
+        if len(pads) == 1:
+            raw = dict(pads[0])
+            if rth_jc is not None:
+                raw["rth_jc_k_w"] = rth_jc
+            desc = normalize_power_pad_descriptor(raw, default_power=power_value)
+            existing = self._existing_power_pad_keys()
+            if not desc.get("pad_key") or desc["pad_key"] not in existing:
+                self.power_pads.append(desc)
+        else:
+            group_raw = {
+                "name": default_group_name(pads),
+                "pads": list(pads),
+                "power": power_value,
+                "distribution": self._current_power_distribution(),
+            }
+            if rth_jc is not None:
+                group_raw["rth_jc_k_w"] = rth_jc
+            self.power_pads.append(normalize_power_pad_descriptor(group_raw, default_power=power_value))
+        self._power_pads_edited = True
+        self._render_power_pads()
+
+    def _on_power_add_group_selection(self, event):
+        """Add the live KiCad pad selection as a single grouped heat source."""
+        pads = self._selection_descriptors()
+        if not pads:
+            wx.MessageBox("Select one or more pads in KiCad first.", "ThermalSim")
+            return
+        self._add_power_group_from_pads(pads)
+
+    def _on_power_pick_pads(self, event):
+        """Open PadPickerDialog to add one pad or a grouped multi-pad heat source."""
+        if not self.board_pads:
+            wx.MessageBox("No board pads are available to pick from.", "ThermalSim")
+            return
+        picker = PadPickerDialog(self, self.board_pads, title="Pick Heat Source Pads")
+        try:
+            if picker.ShowModal() != wx.ID_OK:
+                return
+            picked = picker.get_selected_pads()
+        finally:
+            picker.Destroy()
+        if picked:
+            self._add_power_group_from_pads(picked)
+
+    def _on_power_group_selected(self, event):
+        """Merge two or more selected heat-source rows into one multi-pad group."""
+        indices = sorted(self._selected_power_pad_indices())
+        if len(indices) < 2:
+            wx.MessageBox("Select at least two rows to group.", "ThermalSim")
+            return
+        selected_rows = [self.power_pads[i] for i in indices if 0 <= i < len(self.power_pads)]
+        if len(selected_rows) < 2:
+            return
+
+        members = []
+        seen = set()
+        total_power = 0.0
+        all_numeric = True
+        first_power_str = None
+        group_rth = None
+        for row in selected_rows:
+            if group_rth is None and row.get("rth_jc_k_w") is not None:
+                group_rth = row.get("rth_jc_k_w")
+            p_str = str(row.get("power", "")).strip()
+            if first_power_str is None and p_str:
+                first_power_str = p_str
+            try:
+                total_power += float(p_str)
+            except (TypeError, ValueError):
+                all_numeric = False
+
+            row_members = row.get("pads") or [row]
+            for m in row_members:
+                m_norm = _normalize_power_member_pad(m)
+                ident = m_norm["pad_key"] or m_norm["name"]
+                if ident and ident in seen:
+                    continue
+                if ident:
+                    seen.add(ident)
+                members.append(m_norm)
+
+        power_str = f"{total_power:g}" if all_numeric else (first_power_str or "0.0")
+        group_raw = {
+            "name": default_group_name(members),
+            "pads": members,
+            "power": power_str,
+            "distribution": self._current_power_distribution(),
+        }
+        if group_rth is not None:
+            group_raw["rth_jc_k_w"] = group_rth
+        grouped_desc = normalize_power_pad_descriptor(group_raw, default_power=power_str)
+
+        insert_at = indices[0]
+        idx_set = set(indices)
+        new_list = []
+        for idx, row in enumerate(self.power_pads):
+            if idx == insert_at:
+                new_list.append(grouped_desc)
+            elif idx not in idx_set:
+                new_list.append(row)
+        self.power_pads = new_list
+        self._power_pads_edited = True
+        self._render_power_pads()
+
+    def _on_power_ungroup_selected(self, event):
+        """Split selected multi-pad heat-source group(s) back into individual pad rows."""
+        indices = set(self._selected_power_pad_indices())
+        if not indices:
+            return
+        new_list = []
+        changed = False
+        for idx, row in enumerate(self.power_pads):
+            members = row.get("pads") or []
+            if idx in indices and len(members) > 1:
+                changed = True
+                p_str = str(row.get("power", "0.0")).strip()
+                try:
+                    per_pad_str = f"{float(p_str) / float(len(members)):.6g}"
+                except (TypeError, ValueError):
+                    per_pad_str = p_str
+                for m in members:
+                    single_raw = dict(m)
+                    single_raw["power"] = per_pad_str
+                    if row.get("rth_jc_k_w") is not None:
+                        single_raw["rth_jc_k_w"] = row["rth_jc_k_w"]
+                    new_list.append(normalize_power_pad_descriptor(single_raw, default_power=per_pad_str))
+            else:
+                new_list.append(row)
+        if changed:
+            self.power_pads = new_list
+            self._power_pads_edited = True
+            self._render_power_pads()
+
+    def _on_power_apply_rth_jc(self, event):
+        """Apply R_th,jc (or clear when blank) to selected rows or all rows."""
+        ok_rth, rth_jc = self._parse_rth_jc_input()
+        if not ok_rth:
+            return
+        indices = self._selected_power_pad_indices()
+        if not indices:
+            indices = list(range(len(self.power_pads)))
+        for idx in indices:
+            if 0 <= idx < len(self.power_pads):
+                if rth_jc is not None:
+                    self.power_pads[idx]['rth_jc_k_w'] = rth_jc
+                else:
+                    self.power_pads[idx].pop('rth_jc_k_w', None)
+        self._power_pads_edited = True
+        self._render_power_pads()
+
+    def _on_power_distribution_changed(self, event):
+        """Update pad-split distribution on selected multi-pad groups."""
+        dist = self._current_power_distribution()
+        indices = self._selected_power_pad_indices()
+        changed = False
+        for idx in indices:
+            if 0 <= idx < len(self.power_pads) and len(self.power_pads[idx].get("pads") or []) > 1:
+                self.power_pads[idx]["distribution"] = dist
+                changed = True
+        if changed:
+            self._power_pads_edited = True
+            self._render_power_pads()
 
     def _on_power_remove_pads(self, event):
         """Remove selected rows from the manual power-pad list."""
@@ -3788,28 +4329,22 @@ class SettingsDialog(wx.Dialog):
         self._render_power_pads()
 
     def _on_power_edit_row(self, event):
-        """Edit a heat-source value by activating its table row."""
+        """Edit a heat-source name, power/PWL, split mode, and optional R_th,jc."""
         try:
             index = int(event.GetIndex())
         except Exception:
             return
         if not (0 <= index < len(self.power_pads)):
             return
-        current = str(self.power_pads[index].get('power', ''))
-        dialog = wx.TextEntryDialog(
-            self,
-            "Enter constant power in W or a PWL file path:",
-            "Edit Heat Source",
-            current,
-        )
+        dialog = HeatSourceEditDialog(self, self.power_pads[index])
         try:
             if dialog.ShowModal() != wx.ID_OK:
                 return
-            value = dialog.GetValue().strip()
+            updated = dialog.get_result()
         finally:
             dialog.Destroy()
-        if value:
-            self.power_pads[index]['power'] = value
+        if updated is not None:
+            self.power_pads[index] = updated
             self._power_pads_edited = True
             self._render_power_pads()
 
@@ -3819,11 +4354,20 @@ class SettingsDialog(wx.Dialog):
         try:
             self.power_pad_list.DeleteAllItems()
             for row_idx, pad in enumerate(self.power_pads):
+                members = pad.get('pads') or []
+                if len(members) > 1:
+                    dist = normalize_power_distribution(pad.get('distribution', 'area'))
+                    pads_col = f"{len(members)} pads ({dist})"
+                else:
+                    pads_col = pad.get('net_name') or "(no net)"
+                rth_val = pad.get('rth_jc_k_w')
+                rth_col = f"{float(rth_val):g}" if rth_val is not None else "—"
                 values = [
                     pad.get('name', ''),
-                    pad.get('net_name') or "(no net)",
+                    pads_col,
                     pad.get('layer', ''),
                     pad.get('power', ''),
+                    rth_col,
                 ]
                 self.power_pad_list.InsertItem(row_idx, values[0])
                 for col_idx, value in enumerate(values[1:], start=1):

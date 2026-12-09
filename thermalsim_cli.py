@@ -271,7 +271,7 @@ def _load_config_file(path_str: str) -> Dict[str, Any]:
 
 def _pad_entry_key(entry: Any) -> Optional[Tuple[str, str]]:
     """Extract normalized (REF, PAD) key from a power_pads entry if possible."""
-    if not isinstance(entry, dict):
+    if not isinstance(entry, dict) or "pads" in entry:
         return None
     ref = entry.get("ref")
     pad = entry.get("pad")
