@@ -2022,3 +2022,48 @@ class TestReportOverhaulAndDocumentation:
             assert "thermalsim-live-save" not in on_disk
         finally:
             srv.stop()
+
+    def test_per_pad_transient_chart_with_hotspot_avg_toggle_and_legend(self, temp_dir):
+        """Interactive per-pad transient chart renders controls, SVG, legend, and omits when empty."""
+        base = self._base_kwargs(temp_dir)
+
+        out_none = write_html_report(**base, pad_transient_history=None)
+        with open(out_none, 'r', encoding='utf-8') as f:
+            assert "Per-Pad Transient Temperature" not in f.read()
+
+        out_short = write_html_report(
+            **base,
+            pad_transient_history={"times_s": [0.0], "pads": [{"name": "U1:EP", "max_c": [25.0], "avg_c": [25.0]}]},
+        )
+        with open(out_short, 'r', encoding='utf-8') as f:
+            assert "Per-Pad Transient Temperature" not in f.read()
+
+        pad_hist = {
+            "times_s": [0.0, 5.0, 15.0, 30.0],
+            "pads": [
+                {"name": "U1:EP", "max_c": [25.0, 48.2, 66.4, 78.5], "avg_c": [25.0, 44.1, 61.2, 73.4]},
+                {"name": "U2:EP", "max_c": [25.0, 39.0, 52.1, 62.0], "avg_c": [25.0, 36.5, 48.9, 57.8]},
+            ],
+        }
+        out_chart = write_html_report(**base, pad_transient_history=pad_hist)
+        with open(out_chart, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        assert "Per-Pad Transient Temperature" in content
+        assert "id='pad-transient-svg'" in content
+        assert "Hotspot (Max)" in content
+        assert "Average (Avg)" in content
+        assert "id='pad-legend-all'" in content
+        assert "id='pad-legend-none'" in content
+        assert "id='pad-transient-legend'" in content
+        assert "&quot;" not in content
+
+        m = re.search(
+            r"<script id='pad-transient-data' type='application/json'>(.*?)</script>",
+            content,
+            re.DOTALL,
+        )
+        assert m is not None
+        parsed = json.loads(m.group(1))
+        assert parsed["times_s"] == [0.0, 5.0, 15.0, 30.0]
+        assert [p["name"] for p in parsed["pads"]] == ["U1:EP", "U2:EP"]

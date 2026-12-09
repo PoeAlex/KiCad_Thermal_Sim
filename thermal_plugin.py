@@ -2786,6 +2786,17 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         and _supports_kwarg(run_simulation_matrix_free, "consume_q")
                     ):
                         mf_kwargs["consume_q"] = True
+                    if (
+                        not steady_state
+                        and pad_power
+                        and pad_contributions
+                        and _supports_kwarg(run_simulation_matrix_free, "pad_probes")
+                    ):
+                        mf_kwargs["pad_probes"] = [
+                            (str(name), pad_contributions[idx])
+                            for idx, (name, _) in enumerate(pad_power)
+                            if idx < len(pad_contributions) and pad_contributions[idx].indices.size > 0
+                        ]
                     worker_result["result"] = run_simulation_matrix_free(
                         config, K_matrix, C, solver_power,
                         b, hA,
@@ -3272,6 +3283,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         "report_author": rep_author,
                         "report_revision": rep_rev,
                         "report_notes": rep_notes,
+                        "pad_transient_history": getattr(result, "pad_transient_history", None),
                     },
                 ),
                 97,

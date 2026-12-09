@@ -3682,3 +3682,42 @@ class TestPhysicsFixesV049:
             )
 
 
+
+
+class TestPadTransientProbes:
+    """Tests for per-pad transient temperature probing in run_simulation_matrix_free."""
+
+    def test_pad_probes_record_transient_and_omit_steady_state(self):
+        layers, rows, cols = 2, 16, 16
+        amb = 25.0
+        args, capacity, power = TestStructuredMultigridPreconditioner._build_pcb_problem(
+            layers=layers, rows=rows, cols=cols, res_mm=0.5
+        )
+        op, b, hA, _ = build_structured_operator(*args)
+        p1_idx = np.array([7 * cols + 7, 7 * cols + 8, 8 * cols + 7, 8 * cols + 8], dtype=np.int64)
+        p2_idx = np.array([2 * cols + 2, 2 * cols + 3], dtype=np.int64)
+
+        probes = [("U1:EP", p1_idx), ("U2:EP", p2_idx)]
+        tr_cfg = SolverConfig(
+            sim_time=5.0, amb=amb, dt_base=0.5, steps_target=10,
+            use_multi_phase=False, early_stop=False, steady_state=False,
+        )
+        tr_res = run_simulation_matrix_free(
+            tr_cfg, op, capacity, power, b, hA, pad_probes=probes
+        )
+        hist = tr_res.pad_transient_history
+        assert hist is not None
+        assert len(hist["times_s"]) >= 2
+        assert hist["times_s"][0] == pytest.approx(0.0)
+        assert [p["name"] for p in hist["pads"]] == ["U1:EP", "U2:EP"]
+        u1 = hist["pads"][0]
+        assert u1["max_c"][0] == pytest.approx(amb)
+        assert u1["avg_c"][0] == pytest.approx(amb)
+        assert u1["max_c"][-1] > amb
+        assert all(mx >= av - 1e-6 for mx, av in zip(u1["max_c"], u1["avg_c"]))
+
+        ss_cfg = SolverConfig(sim_time=5.0, amb=amb, dt_base=0.5, steps_target=10, steady_state=True)
+        ss_res = run_simulation_matrix_free(
+            ss_cfg, op, capacity, power, b, hA, pad_probes=probes
+        )
+        assert ss_res.pad_transient_history is None

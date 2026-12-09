@@ -457,6 +457,7 @@ class SolverResult:
     balance_history: List[Dict]
     k_norm_info: Dict
     T_peak: Optional[np.ndarray] = None
+    pad_transient_history: Optional[Dict[str, Any]] = None
 
 
 class _LinearOperator:
@@ -3434,6 +3435,7 @@ def run_steady_state_matrix_free(
     cancel_check: Optional[Callable[[], bool]] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
     consume_q: bool = False,
+    pad_probes: Optional[List[Any]] = None,
 ) -> SolverResult:
     """Solve ``K * T = Q + b`` directly using a matrix-free operator."""
     layer_count = operator.layer_count
@@ -3778,6 +3780,7 @@ def run_simulation_matrix_free(
     cancel_check: Optional[Callable[[], bool]] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
     consume_q: bool = False,
+    pad_probes: Optional[List[Any]] = None,
 ) -> SolverResult:
     """Run BDF2 using a matrix-free structured operator and iterative solves."""
     if config.steady_state and Q_func is None:
@@ -3886,6 +3889,57 @@ def run_simulation_matrix_free(
     peak_heatsink_time_s = 0.0 if hs_active else None
     t_peak = temperature.copy() if node_count <= 5_000_000 else None
     backend_name = "Native-MatrixFree-PCG" if HAS_NATIVE_CORE else "MatrixFree-PCG"
+
+    normalized_probes = []
+    if pad_probes:
+        for probe in pad_probes:
+            if not isinstance(probe, (list, tuple)) or len(probe) < 2:
+                continue
+            p_name = str(probe[0])
+            p_obj = probe[1]
+            if hasattr(p_obj, "indices"):
+                raw_idx = np.asarray(p_obj.indices, dtype=np.int64)
+                raw_w = (
+                    np.asarray(p_obj.weights, dtype=np.float64)
+                    if hasattr(p_obj, "weights") and p_obj.weights is not None
+                    else np.ones(raw_idx.shape, dtype=np.float64)
+                )
+            else:
+                raw_idx = np.asarray(p_obj, dtype=np.int64)
+                raw_w = (
+                    np.asarray(probe[2], dtype=np.float64)
+                    if len(probe) >= 3 and probe[2] is not None
+                    else np.ones(raw_idx.shape, dtype=np.float64)
+                )
+            if raw_idx.size == 0:
+                continue
+            valid_mask = (raw_idx >= 0) & (raw_idx < node_count)
+            if not np.all(valid_mask):
+                raw_idx = raw_idx[valid_mask]
+                if raw_w.size == valid_mask.size:
+                    raw_w = raw_w[valid_mask]
+            if raw_idx.size == 0:
+                continue
+            if raw_w.size != raw_idx.size:
+                raw_w = np.ones(raw_idx.shape, dtype=np.float64)
+            w_sum = float(np.sum(raw_w))
+            normalized_probes.append((p_name, raw_idx, raw_w, w_sum))
+
+    pad_probe_times: List[float] = []
+    pad_probe_max: List[List[float]] = [[] for _ in normalized_probes]
+    pad_probe_avg: List[List[float]] = [[] for _ in normalized_probes]
+
+    def record_pad_probes(t_val: float) -> None:
+        if not normalized_probes:
+            return
+        pad_probe_times.append(float(t_val))
+        for p_i, (_, p_idx, p_w, p_wsum) in enumerate(normalized_probes):
+            vals = temperature[p_idx]
+            pad_probe_max[p_i].append(float(np.max(vals)))
+            t_avg = float(np.dot(vals, p_w) / p_wsum) if p_wsum > 0.0 else float(np.mean(vals))
+            pad_probe_avg[p_i].append(t_avg)
+
+    record_pad_probes(0.0)
 
     if (
         config.time_stepping in ("auto", "geometric")
@@ -4033,6 +4087,7 @@ def run_simulation_matrix_free(
         energy_in_j += dt_value * pin
         energy_out_j += dt_value * pout_step
         balance_integral = energy_in_j - energy_out_j
+        record_pad_probes(current_time)
         return elapsed, iterations
 
     use_blas_limit = HAS_NATIVE_CORE
@@ -4268,6 +4323,32 @@ def run_simulation_matrix_free(
     if hs_active:
         k_norm_info["peak_heatsink_c"] = peak_heatsink_c
         k_norm_info["peak_heatsink_time_s"] = peak_heatsink_time_s
+
+    pad_transient_history = None
+    if normalized_probes and len(pad_probe_times) >= 2:
+        n_pts = len(pad_probe_times)
+        if n_pts > 300:
+            keep = set(int(round(i)) for i in np.linspace(0, n_pts - 1, 300))
+            keep.add(0)
+            keep.add(n_pts - 1)
+            for p_max in pad_probe_max:
+                if p_max:
+                    keep.add(int(np.argmax(p_max)))
+            keep_indices = sorted(keep)
+        else:
+            keep_indices = list(range(n_pts))
+        pad_transient_history = {
+            "times_s": [round(float(pad_probe_times[k]), 4) for k in keep_indices],
+            "pads": [
+                {
+                    "name": p_name,
+                    "max_c": [round(float(pad_probe_max[p_i][k]), 3) for k in keep_indices],
+                    "avg_c": [round(float(pad_probe_avg[p_i][k]), 3) for k in keep_indices],
+                }
+                for p_i, (p_name, _, _, _) in enumerate(normalized_probes)
+            ],
+        }
+
     return SolverResult(
         T=final_view,
         aborted=aborted,
@@ -4281,6 +4362,7 @@ def run_simulation_matrix_free(
         balance_history=balance_history,
         k_norm_info=k_norm_info,
         T_peak=(t_peak.reshape(layer_count, rows, cols) if t_peak is not None else None),
+        pad_transient_history=pad_transient_history,
     )
 
 

@@ -867,6 +867,98 @@ REPORT_STYLE = """
   .report-toast--warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
   .report-toast--error { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
 
+  /* Interactive Per-Pad Transient Chart */
+  .pad-chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .pad-chart-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .segmented-toggle {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 9px;
+    border: 1px solid var(--strong);
+    background: var(--alt);
+    gap: 2px;
+  }
+  .seg-btn {
+    font: inherit;
+    font-size: .8rem;
+    font-weight: 600;
+    padding: 4px 10px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .seg-btn:hover { color: var(--ink); }
+  .seg-btn.is-active { background: var(--accent); color: #fff; }
+  .pad-chart-stage { position: relative; }
+  .pad-chart-tooltip {
+    position: fixed;
+    z-index: 65;
+    pointer-events: none;
+    min-width: 170px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, .94);
+    color: #f8fafc;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, .25);
+    font-size: .82rem;
+    line-height: 1.45;
+    display: none;
+    white-space: nowrap;
+  }
+  .pad-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-top: 10px;
+  }
+  .pad-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font: inherit;
+    font-size: .82rem;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--alt);
+    color: var(--ink);
+    cursor: pointer;
+    transition: opacity .15s, border-color .15s, background .15s;
+  }
+  .pad-legend-item:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .pad-legend-item.is-hidden {
+    opacity: .42;
+    text-decoration: line-through;
+    background: #f8fafc;
+  }
+  .pad-legend-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .pad-legend-val {
+    color: var(--muted);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
   @media (max-width: 1080px) {
     .details-grid, .image-grid, .notes-split, .notes-fields-row { grid-template-columns: 1fr; }
     .report-header { flex-direction: column; }
@@ -896,7 +988,7 @@ REPORT_STYLE = """
     .report-nav, .report-actions, .notes-editor, .notes-empty, .section-note-editor,
     .section-note-trigger, .viewer-controls, .viewer-help, .viewer-tooltip,
     .delete-btn, .interactive-heatmap-panel, .diagnostics-section, .print-hide-col,
-    .lightbox-backdrop, .report-toast {
+    .lightbox-backdrop, .report-toast, .pad-chart-controls, .pad-chart-tooltip {
       display: none !important;
     }
     .print-only { display: block !important; }
@@ -1801,6 +1893,222 @@ REPORT_SCRIPT = """
         evt.returnValue = '';
       }
     });
+
+    /* Interactive Per-Pad Transient Chart */
+    const padChartNode = document.getElementById('pad-transient-data');
+    if (padChartNode) {
+      let padPayload = null;
+      try { padPayload = JSON.parse(padChartNode.textContent); } catch (err) { console.error('Failed to parse pad transient payload', err); }
+      const padSvg = document.getElementById('pad-transient-svg');
+      const padLegend = document.getElementById('pad-transient-legend');
+      const padTip = document.getElementById('pad-chart-tooltip');
+      const padAllBtn = document.getElementById('pad-legend-all');
+      const padNoneBtn = document.getElementById('pad-legend-none');
+      const metricBtns = document.querySelectorAll('.seg-btn[data-pad-metric]');
+
+      if (padPayload && Array.isArray(padPayload.times_s) && padPayload.times_s.length >= 2 && Array.isArray(padPayload.pads) && padPayload.pads.length && padSvg && padLegend) {
+        const times = padPayload.times_s;
+        const pads = padPayload.pads;
+        const padState = {
+          metric: 'max',
+          visible: pads.map(() => true)
+        };
+        const W = 820, H = 290, PL = 56, PR = 24, PT = 22, PB = 38;
+        const PW = W - PL - PR, PH = H - PT - PB;
+        const tMin = Number(times[0]), tMax = Number(times[times.length - 1]) > Number(times[0]) ? Number(times[times.length - 1]) : Number(times[0]) + 1.0;
+
+        function padSeries(pad) {
+          return padState.metric === 'avg' ? (pad.avg_c || pad.max_c || []) : (pad.max_c || pad.avg_c || []);
+        }
+        function sx(t) { return PL + ((Number(t) - tMin) / (tMax - tMin)) * PW; }
+        function renderPadChart() {
+          const yVals = [];
+          pads.forEach((p, idx) => {
+            if (!padState.visible[idx]) return;
+            const arr = padSeries(p);
+            for (let i = 0; i < arr.length; i++) {
+              if (arr[i] !== null && arr[i] !== undefined && isFinite(arr[i])) yVals.push(Number(arr[i]));
+            }
+          });
+          let yLo = 20.0, yHi = 80.0;
+          if (yVals.length) {
+            const yMin = Math.min.apply(null, yVals);
+            const yMax = Math.max.apply(null, yVals);
+            const span = Math.max(yMax - yMin, 1.0);
+            yLo = yMin - span * 0.08;
+            yHi = yMax + span * 0.12;
+          }
+          function sy(v) { return PT + PH - ((Number(v) - yLo) / Math.max(yHi - yLo, 1e-9)) * PH; }
+
+          const parts = [];
+          for (let i = 0; i < 5; i++) {
+            const frac = i / 4.0;
+            const yy = PT + PH - frac * PH;
+            const val = yLo + frac * (yHi - yLo);
+            parts.push('<line x1=\\'' + PL + '\\' y1=\\'' + yy.toFixed(1) + '\\' x2=\\'' + (PL + PW) + '\\' y2=\\'' + yy.toFixed(1) + '\\' stroke=\\'#e2e8f0\\' stroke-width=\\'1\\'/>');
+            parts.push('<text x=\\'' + (PL - 8) + '\\' y=\\'' + (yy + 4).toFixed(1) + '\\' text-anchor=\\'end\\' font-size=\\'10.5\\' fill=\\'#64748b\\'>' + val.toFixed(1) + ' C</text>');
+          }
+          for (let i = 0; i < 5; i++) {
+            const frac = i / 4.0;
+            const xx = PL + frac * PW;
+            const tTick = tMin + frac * (tMax - tMin);
+            parts.push('<line x1=\\'' + xx.toFixed(1) + '\\' y1=\\'' + PT + '\\' x2=\\'' + xx.toFixed(1) + '\\' y2=\\'' + (PT + PH) + '\\' stroke=\\'#f1f5f9\\' stroke-width=\\'1\\'/>');
+            parts.push('<text x=\\'' + xx.toFixed(1) + '\\' y=\\'' + (PT + PH + 16) + '\\' text-anchor=\\'middle\\' font-size=\\'10.5\\' fill=\\'#64748b\\'>' + Number(tTick.toPrecision(3)) + ' s</text>');
+          }
+          parts.push('<rect x=\\'' + PL + '\\' y=\\'' + PT + '\\' width=\\'' + PW + '\\' height=\\'' + PH + '\\' fill=\\'none\\' stroke=\\'#cbd5e1\\' stroke-width=\\'1\\'/>');
+
+          let anyVisible = false;
+          pads.forEach((p, idx) => {
+            if (!padState.visible[idx]) return;
+            const arr = padSeries(p);
+            const color = p.color || '#0f5ea8';
+            const pts = [];
+            for (let k = 0; k < Math.min(times.length, arr.length); k++) {
+              if (arr[k] === null || arr[k] === undefined || !isFinite(arr[k])) continue;
+              pts.push(sx(times[k]).toFixed(1) + ',' + sy(arr[k]).toFixed(1));
+            }
+            if (pts.length >= 2) {
+              anyVisible = true;
+              parts.push('<polyline points=\\'' + pts.join(' ') + '\\' fill=\\'none\\' stroke=\\'' + esc(color) + '\\' stroke-width=\\'2.2\\' stroke-linecap=\\'round\\' stroke-linejoin=\\'round\\'/>');
+              const lastV = Number(arr[arr.length - 1]);
+              const lastX = sx(times[times.length - 1]);
+              const lastY = sy(lastV);
+              parts.push('<circle cx=\\'' + lastX.toFixed(1) + '\\' cy=\\'' + lastY.toFixed(1) + '\\' r=\\'3\\' fill=\\'#fff\\' stroke=\\'' + esc(color) + '\\' stroke-width=\\'2\\'/>');
+            }
+          });
+          if (!anyVisible) {
+            parts.push('<text x=\\'' + (PL + PW / 2).toFixed(1) + '\\' y=\\'' + (PT + PH / 2).toFixed(1) + '\\' text-anchor=\\'middle\\' font-size=\\'12\\' fill=\\'#64748b\\'>All pads hidden — click a pad in the legend below to show its curve.</text>');
+          }
+          parts.push('<text x=\\'' + (PL + PW / 2).toFixed(1) + '\\' y=\\'' + (H - 4) + '\\' text-anchor=\\'middle\\' font-size=\\'10.5\\' fill=\\'#64748b\\'>Simulation Time (s) — ' + (padState.metric === 'avg' ? 'Pad Average' : 'Pad Hotspot (Max)') + '</text>');
+          parts.push('<line id=\\'pad-hover-line\\' x1=\\'0\\' y1=\\'' + PT + '\\' x2=\\'0\\' y2=\\'' + (PT + PH) + '\\' stroke=\\'#64748b\\' stroke-width=\\'1\\' stroke-dasharray=\\'3,3\\' style=\\'display:none\\'/>');
+          parts.push('<g id=\\'pad-hover-dots\\'></g>');
+          padSvg.innerHTML = parts.join('');
+
+          padLegend.innerHTML = '';
+          pads.forEach((p, idx) => {
+            const arr = padSeries(p);
+            const fin = arr.length ? Number(arr[arr.length - 1]) : null;
+            const pk = arr.length ? Math.max.apply(null, arr.map(Number)) : null;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'pad-legend-item' + (padState.visible[idx] ? '' : ' is-hidden');
+            btn.setAttribute('aria-pressed', padState.visible[idx] ? 'true' : 'false');
+            btn.setAttribute('data-pad-idx', String(idx));
+            const valTxt = fin !== null && isFinite(fin) ? (fin.toFixed(1) + ' C (peak ' + pk.toFixed(1) + ')') : 'n/a';
+            btn.innerHTML = '<span class=\\'pad-legend-dot\\' style=\\'background:' + esc(p.color || '#0f5ea8') + '\\'></span>' +
+              '<span>' + esc(p.name) + '</span>' +
+              '<span class=\\'pad-legend-val\\'>' + esc(valTxt) + '</span>';
+            padLegend.appendChild(btn);
+          });
+        }
+
+        metricBtns.forEach(btn => {
+          btn.addEventListener('click', () => {
+            const m = btn.getAttribute('data-pad-metric');
+            if (!m || m === padState.metric) return;
+            padState.metric = m;
+            metricBtns.forEach(b => b.classList.toggle('is-active', b.getAttribute('data-pad-metric') === m));
+            renderPadChart();
+          });
+        });
+        padLegend.addEventListener('click', evt => {
+          const item = evt.target.closest('.pad-legend-item');
+          if (!item) return;
+          const idx = parseInt(item.getAttribute('data-pad-idx'), 10);
+          if (!isNaN(idx) && idx >= 0 && idx < padState.visible.length) {
+            padState.visible[idx] = !padState.visible[idx];
+            renderPadChart();
+          }
+        });
+        if (padAllBtn) {
+          padAllBtn.addEventListener('click', () => {
+            padState.visible = pads.map(() => true);
+            renderPadChart();
+          });
+        }
+        if (padNoneBtn) {
+          padNoneBtn.addEventListener('click', () => {
+            padState.visible = pads.map(() => false);
+            renderPadChart();
+          });
+        }
+
+        padSvg.addEventListener('mousemove', evt => {
+          const r = padSvg.getBoundingClientRect();
+          if (!r.width || !r.height) return;
+          const xSvg = ((evt.clientX - r.left) / r.width) * W;
+          if (xSvg < PL || xSvg > PL + PW) {
+            const hl = document.getElementById('pad-hover-line');
+            const hd = document.getElementById('pad-hover-dots');
+            if (hl) hl.style.display = 'none';
+            if (hd) hd.innerHTML = '';
+            if (padTip) padTip.style.display = 'none';
+            return;
+          }
+          const tTarget = tMin + ((xSvg - PL) / PW) * (tMax - tMin);
+          let bestIdx = 0, bestDist = Infinity;
+          for (let i = 0; i < times.length; i++) {
+            const d = Math.abs(Number(times[i]) - tTarget);
+            if (d < bestDist) { bestDist = d; bestIdx = i; }
+          }
+          const tSnap = Number(times[bestIdx]);
+          const xSnap = sx(tSnap);
+          const hl = document.getElementById('pad-hover-line');
+          const hd = document.getElementById('pad-hover-dots');
+          if (hl) {
+            hl.setAttribute('x1', xSnap.toFixed(1));
+            hl.setAttribute('x2', xSnap.toFixed(1));
+            hl.style.display = 'block';
+          }
+          const yVals = [];
+          pads.forEach((p, idx) => {
+            if (!padState.visible[idx]) return;
+            const arr = padSeries(p);
+            for (let i = 0; i < arr.length; i++) if (isFinite(arr[i])) yVals.push(Number(arr[i]));
+          });
+          let yLo = 20.0, yHi = 80.0;
+          if (yVals.length) {
+            const yMin = Math.min.apply(null, yVals), yMax = Math.max.apply(null, yVals), span = Math.max(yMax - yMin, 1.0);
+            yLo = yMin - span * 0.08; yHi = yMax + span * 0.12;
+          }
+          const rows = [];
+          const dots = [];
+          pads.forEach((p, idx) => {
+            if (!padState.visible[idx]) return;
+            const arr = padSeries(p);
+            if (bestIdx >= arr.length) return;
+            const val = Number(arr[bestIdx]);
+            if (!isFinite(val)) return;
+            const cy = PT + PH - ((val - yLo) / Math.max(yHi - yLo, 1e-9)) * PH;
+            const color = p.color || '#0f5ea8';
+            dots.push('<circle cx=\\'' + xSnap.toFixed(1) + '\\' cy=\\'' + cy.toFixed(1) + '\\' r=\\'3.5\\' fill=\\'' + esc(color) + '\\' stroke=\\'#fff\\' stroke-width=\\'1.5\\'/>');
+            rows.push({ name: p.name, color: color, val: val });
+          });
+          if (hd) hd.innerHTML = dots.join('');
+          rows.sort((a, b) => b.val - a.val);
+          if (padTip) {
+            if (!rows.length) { padTip.style.display = 'none'; return; }
+            const lines = ['<strong>t = ' + tSnap.toFixed(2) + ' s</strong> (' + (padState.metric === 'avg' ? 'Avg' : 'Hotspot') + ')'];
+            rows.forEach(item => {
+              lines.push('<span style=\\'color:' + esc(item.color) + '\\'>&#9679;</span> ' + esc(item.name) + ': <strong>' + item.val.toFixed(2) + ' C</strong>');
+            });
+            padTip.innerHTML = lines.join('<br>');
+            padTip.style.left = (evt.clientX + 16) + 'px';
+            padTip.style.top = (evt.clientY + 16) + 'px';
+            padTip.style.display = 'block';
+          }
+        });
+        padSvg.addEventListener('mouseleave', () => {
+          const hl = document.getElementById('pad-hover-line');
+          const hd = document.getElementById('pad-hover-dots');
+          if (hl) hl.style.display = 'none';
+          if (hd) hd.innerHTML = '';
+          if (padTip) padTip.style.display = 'none';
+        });
+
+        renderPadChart();
+      }
+    }
   });
 })();
 </script>
@@ -2590,6 +2898,124 @@ def _build_transient_chart_svg(snapshot_debug):
         "<div class='chart-card'>"
         "<h3 class='section-title section-title--sub'>Transient Temperature Trajectory</h3>"
         f"{svg}"
+        "</div>"
+    )
+
+
+_PAD_CHART_COLORS = [
+    "#d9480f", "#0f5ea8", "#0d9488", "#7c3aed",
+    "#dc2626", "#d97706", "#059669", "#4f46e5",
+    "#db2777", "#0284c7", "#65a30d", "#475569",
+]
+
+
+def _build_pad_transient_chart(pad_transient_history):
+    """Render an interactive per-pad transient temperature chart (Hotspot/Avg toggle + clickable legend)."""
+    if not isinstance(pad_transient_history, dict):
+        return ""
+    times = pad_transient_history.get("times_s") or []
+    raw_pads = pad_transient_history.get("pads") or []
+    if len(times) < 2 or not raw_pads:
+        return ""
+
+    pads = []
+    for idx, p in enumerate(raw_pads):
+        if not isinstance(p, dict):
+            continue
+        max_c = p.get("max_c") or []
+        avg_c = p.get("avg_c") or []
+        if len(max_c) < 2 and len(avg_c) < 2:
+            continue
+        pads.append({
+            "name": str(p.get("name") or f"Pad {idx + 1}"),
+            "max_c": [float(v) for v in max_c],
+            "avg_c": [float(v) for v in avg_c],
+            "color": _PAD_CHART_COLORS[len(pads) % len(_PAD_CHART_COLORS)],
+        })
+    if not pads:
+        return ""
+
+    w, h, pl, pr, pt, pb = 820, 290, 56, 24, 22, 38
+    pw, ph = w - pl - pr, h - pt - pb
+    t_min = float(times[0])
+    t_max = float(times[-1]) if float(times[-1]) > t_min else t_min + 1.0
+    all_vals = [float(v) for p in pads for v in p["max_c"]]
+    y_min = min(all_vals)
+    y_max = max(all_vals)
+    span = max(y_max - y_min, 1.0)
+    y_lo = y_min - span * 0.08
+    y_hi = y_max + span * 0.12
+
+    def sx(t):
+        return pl + ((float(t) - t_min) / (t_max - t_min)) * pw
+
+    def sy(v):
+        return pt + ph - ((float(v) - y_lo) / max(y_hi - y_lo, 1e-9)) * ph
+
+    svg_parts = []
+    for i in range(5):
+        frac = i / 4.0
+        yy = pt + ph - frac * ph
+        val = y_lo + frac * (y_hi - y_lo)
+        svg_parts.append(
+            f"<line x1='{pl}' y1='{yy:.1f}' x2='{pl + pw}' y2='{yy:.1f}' stroke='#e2e8f0' stroke-width='1'/>"
+            f"<text x='{pl - 8}' y='{yy + 4:.1f}' text-anchor='end' font-size='10.5' fill='#64748b'>{val:.1f} C</text>"
+        )
+    for i in range(5):
+        frac = i / 4.0
+        xx = pl + frac * pw
+        t_tick = t_min + frac * (t_max - t_min)
+        svg_parts.append(
+            f"<line x1='{xx:.1f}' y1='{pt}' x2='{xx:.1f}' y2='{pt + ph}' stroke='#f1f5f9' stroke-width='1'/>"
+            f"<text x='{xx:.1f}' y='{pt + ph + 16}' text-anchor='middle' font-size='10.5' fill='#64748b'>{t_tick:.3g} s</text>"
+        )
+    svg_parts.append(f"<rect x='{pl}' y='{pt}' width='{pw}' height='{ph}' fill='none' stroke='#cbd5e1' stroke-width='1'/>")
+
+    legend_chips = []
+    for p in pads:
+        series = p["max_c"]
+        pts_str = " ".join(
+            f"{sx(times[k]):.1f},{sy(series[k]):.1f}"
+            for k in range(min(len(times), len(series)))
+        )
+        color = p["color"]
+        svg_parts.append(
+            f"<polyline points='{pts_str}' fill='none' stroke='{color}' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/>"
+        )
+        fin = series[-1]
+        pk = max(series)
+        legend_chips.append(
+            f"<button type='button' class='pad-legend-item' aria-pressed='true'>"
+            f"<span class='pad-legend-dot' style='background:{color}'></span>"
+            f"<span>{_esc(p['name'])}</span>"
+            f"<span class='pad-legend-val'>{fin:.1f} C (peak {pk:.1f})</span>"
+            "</button>"
+        )
+    svg_parts.append(
+        f"<text x='{pl + pw / 2:.1f}' y='{h - 4}' text-anchor='middle' font-size='10.5' fill='#64748b'>Simulation Time (s) — Pad Hotspot (Max)</text>"
+    )
+
+    payload_json = _json_for_script({"times_s": [float(t) for t in times], "pads": pads})
+    return (
+        "<div class='chart-card'>"
+        "<div class='pad-chart-head'>"
+        "<h3 class='section-title section-title--sub' style='margin:0'>Per-Pad Transient Temperature</h3>"
+        "<div class='pad-chart-controls'>"
+        "<div class='segmented-toggle' role='group' aria-label='Pad temperature metric'>"
+        "<button type='button' class='seg-btn is-active' data-pad-metric='max'>Hotspot (Max)</button>"
+        "<button type='button' class='seg-btn' data-pad-metric='avg'>Average (Avg)</button>"
+        "</div>"
+        "<button id='pad-legend-all' type='button' class='btn btn--sm btn--ghost'>All</button>"
+        "<button id='pad-legend-none' type='button' class='btn btn--sm btn--ghost'>None</button>"
+        "</div></div>"
+        "<div class='pad-chart-stage'>"
+        f"<svg id='pad-transient-svg' viewBox='0 0 {w} {h}' role='img' aria-label='Per-Pad Transient Temperature'>"
+        + "".join(svg_parts)
+        + "</svg>"
+        "<div id='pad-chart-tooltip' class='pad-chart-tooltip'></div>"
+        "</div>"
+        f"<div id='pad-transient-legend' class='pad-legend'>{''.join(legend_chips)}</div>"
+        f"<script id='pad-transient-data' type='application/json'>{payload_json}</script>"
         "</div>"
     )
 
@@ -3521,6 +3947,7 @@ def write_html_report(
     software_version=None,
     report_author=None,
     report_revision=None,
+    pad_transient_history=None,
 ):
     """Generate an HTML report for the thermal simulation."""
     out_dir = out_dir or os.path.dirname(__file__)
@@ -3773,6 +4200,7 @@ def write_html_report(
     )
 
     # Section 5: Thermal Analysis (Full Width)
+    pad_transient_html = _build_pad_transient_chart(pad_transient_history)
     transient_chart_html = _build_transient_chart_svg(snapshot_debug)
     snapshot_stats_html = _build_snapshot_stats_table(snapshot_debug)
     thermal_html = (
@@ -3780,6 +4208,7 @@ def write_html_report(
         + _section_header("Thermal Analysis", section_key="thermal", accent_thermal=True)
         + _build_pad_rth_section(pad_power, pad_rth_metrics=pad_rth_metrics)
         + _build_thermal_pad_section(settings, k_norm_info)
+        + (f"<div class='spacer-sm'></div>{pad_transient_html}" if pad_transient_html else "")
         + (f"<div class='spacer-sm'></div>{transient_chart_html}" if transient_chart_html else "")
         + snapshot_stats_html
         + _details_block("Snapshots", _build_snapshot_gallery(snapshot_items), open_by_default=False)
