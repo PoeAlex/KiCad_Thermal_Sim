@@ -1361,7 +1361,7 @@ class SettingsDialog(wx.Dialog):
         self.progress_panel = wx.Panel(self)
         progress_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.progress_gauge = wx.Gauge(self.progress_panel, range=100)
-        progress_sizer.Add(self.progress_gauge, 1, wx.EXPAND | wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        progress_sizer.Add(self.progress_gauge, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         self.lbl_progress_pct = wx.StaticText(self.progress_panel, label="0%")
         progress_sizer.Add(self.lbl_progress_pct, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         self.btn_cancel_run = wx.Button(self.progress_panel, label="Cancel Run")
