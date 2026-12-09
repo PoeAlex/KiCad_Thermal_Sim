@@ -439,6 +439,20 @@ class _WxMock:
         def GetToolTipText(self):
             return self._tooltip
 
+    class Gauge:
+        def __init__(self, parent, range=100, style=0, **kwargs):
+            self._range = int(range)
+            self._value = 0
+
+        def SetValue(self, value):
+            self._value = int(value)
+
+        def GetValue(self):
+            return self._value
+
+        def SetRange(self, range_val):
+            self._range = int(range_val)
+
     class Button:
         def __init__(self, parent, id=None, label=""):
             self.parent = parent
@@ -568,6 +582,7 @@ class _WxMock:
     PD_APP_MODAL = 0x02
     PD_REMAINING_TIME = 0x04
     PD_AUTO_HIDE = 0x08
+    GA_HORIZONTAL = 0x04
 
     # Event types
     EVT_BUTTON = "EVT_BUTTON"

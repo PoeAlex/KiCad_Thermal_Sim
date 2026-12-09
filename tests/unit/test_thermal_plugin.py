@@ -4063,3 +4063,56 @@ class TestV055LargeGridCachesAndOomReporting:
 
         assert len(captured_styles) == 1
         assert (captured_styles[0] & plugin_mod.wx.PD_APP_MODAL) == 0
+
+    def test_progress_reporter_inline_dialog_avoids_progress_dialog_and_pumps(self, monkeypatch):
+        import ThermalSim.thermal_plugin as plugin_mod
+
+        spawned = []
+        yields = []
+
+        class ForbiddenProgressDialog:
+            def __init__(self, *args, **kwargs):
+                spawned.append(True)
+
+        class FakeInlineDialog:
+            def __init__(self):
+                self.begun = False
+                self.updates = []
+                self.ended = False
+
+            def begin_inline_progress(self, cancel_token, message=""):
+                self.begun = True
+                self.token = cancel_token
+
+            def update_inline_progress(self, percent, message=""):
+                self.updates.append((percent, message))
+
+            def end_inline_progress(self):
+                self.ended = True
+
+        class FakeApp:
+            def Yield(self, onlyIfNeeded=True):
+                yields.append(onlyIfNeeded)
+
+        monkeypatch.setattr(plugin_mod.wx, "ProgressDialog", ForbiddenProgressDialog, raising=False)
+        monkeypatch.setattr(plugin_mod.wx, "GetApp", lambda: FakeApp(), raising=False)
+
+        inline = FakeInlineDialog()
+        with plugin_mod._UiProgressReporter(
+            title="ThermalSim",
+            initial_message="Starting...",
+            inline_dialog=inline,
+        ) as rep:
+            assert rep.pd is None
+            assert rep.poll_interval_s <= 0.015
+            assert inline.begun is True
+            assert rep.update(35, "Working...", force=True) is True
+            # Throttled update still yields wx events for responsive typing
+            assert rep.update(36, "Working...", force=False) is True
+            inline.token.cancel()
+            assert rep.cancelled is True
+
+        assert spawned == []
+        assert (35, "Working...") in inline.updates
+        assert inline.ended is True
+        assert len(yields) >= 2

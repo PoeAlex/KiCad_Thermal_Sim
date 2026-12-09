@@ -1261,6 +1261,7 @@ class SettingsDialog(wx.Dialog):
         self.last_run_metrics = {}
         self._report_edit_server = None
         self._parameter_tabs = []
+        self._active_cancel_token = None
         self._preflight_debounce_ms = 150
         self._preflight_timer = None
         self._init_preflight_timer()
@@ -1355,6 +1356,20 @@ class SettingsDialog(wx.Dialog):
         self.result_panel.SetSizer(result_sizer)
         self.result_panel.Show(False)
         main_sizer.Add(self.result_panel, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 12)
+
+        # Inline non-blocking run progress panel (keeps Report Notes tab editable).
+        self.progress_panel = wx.Panel(self)
+        progress_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.progress_gauge = wx.Gauge(self.progress_panel, range=100)
+        progress_sizer.Add(self.progress_gauge, 1, wx.EXPAND | wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.lbl_progress_pct = wx.StaticText(self.progress_panel, label="0%")
+        progress_sizer.Add(self.lbl_progress_pct, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.btn_cancel_run = wx.Button(self.progress_panel, label="Cancel Run")
+        self.btn_cancel_run.Bind(wx.EVT_BUTTON, self._on_cancel_run)
+        progress_sizer.Add(self.btn_cancel_run, 0)
+        self.progress_panel.SetSizer(progress_sizer)
+        self.progress_panel.Show(False)
+        main_sizer.Add(self.progress_panel, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
 
         main_sizer.Add(wx.StaticLine(self), 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 12)
 
@@ -3070,11 +3085,68 @@ class SettingsDialog(wx.Dialog):
             )
         self._flush_ui_updates()
 
+    def begin_inline_progress(self, cancel_token, message=""):
+        """Show inline footer progress bar so Report Notes remains responsive."""
+        self._active_cancel_token = cancel_token
+        if hasattr(self, "progress_gauge"):
+            self.progress_gauge.SetValue(0)
+        if hasattr(self, "lbl_progress_pct"):
+            self.lbl_progress_pct.SetLabel("0%")
+        if hasattr(self, "btn_cancel_run"):
+            self.btn_cancel_run.Enable(True)
+        if hasattr(self, "progress_panel"):
+            self.progress_panel.Show(True)
+        self._set_footer_status("Running", message or "Thermal simulation is in progress...")
+        try:
+            self.Layout()
+        except Exception:
+            pass
+        self._flush_ui_updates()
+
+    def update_inline_progress(self, percent, message=""):
+        """Update inline progress gauge and status message."""
+        pct = max(0, min(100, int(percent)))
+        if hasattr(self, "progress_gauge"):
+            self.progress_gauge.SetValue(pct)
+        if hasattr(self, "lbl_progress_pct"):
+            self.lbl_progress_pct.SetLabel(f"{pct}%")
+        if message and hasattr(self, "lbl_preflight"):
+            self.lbl_preflight.SetLabel(str(message))
+
+    def end_inline_progress(self):
+        """Hide inline progress bar after simulation ends or cancels."""
+        self._active_cancel_token = None
+        if hasattr(self, "progress_panel"):
+            self.progress_panel.Show(False)
+        try:
+            self.Layout()
+        except Exception:
+            pass
+
+    def _on_cancel_run(self, event):
+        """Cancel the active background simulation from the inline Cancel Run button."""
+        if self._active_cancel_token is not None:
+            self._active_cancel_token.cancel()
+        if hasattr(self, "btn_cancel_run"):
+            self.btn_cancel_run.Enable(False)
+        if hasattr(self, "lbl_preflight"):
+            self.lbl_preflight.SetLabel("Cancelling simulation...")
+
     def set_artifacts(self, report_path, run_dir, elapsed_s=None, max_temp_c=None, key_metrics=None):
         """Expose completion summary and actions for a successful run."""
         self.last_report_path = report_path
         self.last_run_dir = run_dir
         self.last_run_status = "success"
+        self.end_inline_progress()
+        for tab in getattr(self, "_parameter_tabs", []):
+            try:
+                tab.Enable(True)
+            except Exception:
+                pass
+        if hasattr(self, "btn_preview"):
+            self.btn_preview.Enable(True)
+        if hasattr(self, "btn_run"):
+            self.btn_run.Enable(True)
         metrics = dict(key_metrics or {})
         if max_temp_c is not None and "max_temp_c" not in metrics:
             metrics["max_temp_c"] = float(max_temp_c)
@@ -3084,6 +3156,10 @@ class SettingsDialog(wx.Dialog):
         if hasattr(self, "btn_insert_metrics"):
             self.btn_insert_metrics.Enable(bool(metrics))
         self._set_notes_target_report(report_path)
+        if hasattr(self, "lbl_notes_status"):
+            self.lbl_notes_status.SetLabel(
+                "Simulation complete. Edit notes and click Update Report to save changes."
+            )
         summary = ["Completed"]
         if max_temp_c is not None:
             summary.append(f"max {float(max_temp_c):.1f} °C")
@@ -3119,6 +3195,11 @@ class SettingsDialog(wx.Dialog):
 
     def _on_cancel(self, event):
         """Handle Cancel button click."""
+        if self._active_cancel_token is not None:
+            try:
+                self._active_cancel_token.cancel()
+            except Exception:
+                pass
         self._stop_preflight_timer()
         self._preflight_timer = None
         self._stop_report_edit_server()

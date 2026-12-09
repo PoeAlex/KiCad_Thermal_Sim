@@ -136,16 +136,30 @@ class _UiProgressReporter:
     """Cancellable wx.ProgressDialog wrapper with throttled updates and background pumping."""
 
     def __init__(self, title="ThermalSim", initial_message="Preparing...", parent=None,
-                 throttle_s=0.04, poll_interval_s=0.05, modal=True):
+                 throttle_s=0.04, poll_interval_s=0.05, modal=True, inline_dialog=None):
         self.cancel_token = CancellationToken()
         self.throttle_s = float(throttle_s)
-        self.poll_interval_s = float(poll_interval_s)
+        has_inline = (
+            inline_dialog is not None
+            and hasattr(inline_dialog, "update_inline_progress")
+        )
+        self._inline_dialog = inline_dialog if has_inline else None
+        self.poll_interval_s = (
+            min(float(poll_interval_s), 0.015) if has_inline else float(poll_interval_s)
+        )
         self._last_update_t = 0.0
         self._last_message = str(initial_message or "")
         self._last_phase = _message_phase(self._last_message)
         self._last_percent = 0
         self._closed = False
-        self.pd = self._create_dialog(title, self._last_message, parent=parent, modal=modal)
+        if has_inline:
+            self.pd = None
+            try:
+                self._inline_dialog.begin_inline_progress(self.cancel_token, self._last_message)
+            except Exception:
+                pass
+        else:
+            self.pd = self._create_dialog(title, self._last_message, parent=parent, modal=modal)
 
     @staticmethod
     def _create_dialog(title, message, parent=None, modal=True):
@@ -199,12 +213,19 @@ class _UiProgressReporter:
         phase_changed = phase != self._last_phase
         now = time.monotonic()
         if not force and not phase_changed and (now - self._last_update_t) < self.throttle_s:
-            return True
+            if self._inline_dialog is not None:
+                self._yield_wx()
+            return not self.cancel_token.cancelled
         self._last_update_t = now
         self._last_message = msg
         self._last_phase = phase
         self._last_percent = clamped_pct
-        if self.pd is not None:
+        if self._inline_dialog is not None:
+            try:
+                self._inline_dialog.update_inline_progress(clamped_pct, msg)
+            except Exception:
+                pass
+        elif self.pd is not None:
             try:
                 update_result = self.pd.Update(clamped_pct, msg)
                 keep_going = (
@@ -292,10 +313,16 @@ class _UiProgressReporter:
         return box.get("value")
 
     def close(self):
-        """Hide and destroy the underlying ProgressDialog safely."""
+        """Hide and destroy the underlying ProgressDialog or inline progress safely."""
         if self._closed:
             return
         self._closed = True
+        if self._inline_dialog is not None:
+            try:
+                self._inline_dialog.end_inline_progress()
+            except Exception:
+                pass
+            self._yield_wx()
         if self.pd is not None:
             try:
                 self.pd.Hide()
@@ -2052,6 +2079,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             initial_message="Preparing thermal simulation...",
             parent=self.settings_dialog or self.host_window,
             modal=(self.settings_dialog is None),
+            inline_dialog=self.settings_dialog,
         )
         cancel_token = reporter.cancel_token
         self.cancel_token = cancel_token

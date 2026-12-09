@@ -2018,3 +2018,34 @@ class TestReportNotesTabAndLiveEditing:
         assert dlg_b.notes_author_input.GetValue() == "Bob"
         assert dlg_b.notes_text_input.GetValue() == ""
         assert dlg_b.notes_title_input.GetValue() == ""
+
+    def test_inline_progress_and_set_artifacts_reenables_tabs(self, tmp_path):
+        from ThermalSim.gui_dialogs import SettingsDialog
+        from ThermalSim.thermal_plugin import CancellationToken
+
+        dlg = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"], board_name="BoardA")
+        assert dlg.progress_panel.IsShown() is False
+
+        token = CancellationToken()
+        dlg.set_run_state("running")
+        dlg.begin_inline_progress(token, "Solving...")
+        assert dlg.progress_panel.IsShown() is True
+        assert dlg.btn_cancel_run.IsEnabled() is True
+
+        dlg.update_inline_progress(42, "Step 42")
+        assert dlg.progress_gauge.GetValue() == 42
+        assert dlg.lbl_progress_pct.GetLabel() == "42%"
+
+        # Cancel button cancels token
+        dlg._on_cancel_run(None)
+        assert token.cancelled is True
+        assert dlg.btn_cancel_run.IsEnabled() is False
+
+        # set_artifacts hides inline progress and re-enables parameter tabs & buttons
+        rep = tmp_path / "thermal_report.html"
+        rep.write_text("<!DOCTYPE html><html></html>", encoding="utf-8")
+        dlg.set_artifacts(str(rep), str(tmp_path), elapsed_s=3.2, max_temp_c=61.0)
+        assert dlg.progress_panel.IsShown() is False
+        assert all(tab.IsEnabled() for tab in dlg._parameter_tabs)
+        assert dlg.btn_run.IsEnabled() is True
+        assert dlg.btn_preview.IsEnabled() is True
