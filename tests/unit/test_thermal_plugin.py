@@ -4028,3 +4028,38 @@ class TestV055LargeGridCachesAndOomReporting:
         assert msg_calls[0][0] == "Out of Memory"
         assert "10,000,000 nodes" in msg_calls[0][1]
         assert "Commit Limit" in msg_calls[0][1] or "paging file" in msg_calls[0][1]
+
+
+    def test_progress_dialog_non_modal_omits_pd_app_modal(self, monkeypatch):
+        import ThermalSim.thermal_plugin as plugin_mod
+
+        captured_styles = []
+
+        class RecordingStyleProgressDialog:
+            def __init__(self, title, message, maximum=100, **kwargs):
+                captured_styles.append(kwargs.get("style", 0))
+
+            def Update(self, value, newmsg=""):
+                return (True, False)
+
+            def WasCancelled(self):
+                return False
+
+            def Hide(self):
+                pass
+
+            def Destroy(self):
+                pass
+
+        monkeypatch.setattr(plugin_mod.wx, "PD_CAN_ABORT", 0x01, raising=False)
+        monkeypatch.setattr(plugin_mod.wx, "PD_APP_MODAL", 0x02, raising=False)
+        monkeypatch.setattr(plugin_mod.wx, "PD_ELAPSED_TIME", 0x08, raising=False)
+        monkeypatch.setattr(plugin_mod.wx, "PD_AUTO_HIDE", 0x10, raising=False)
+        monkeypatch.setattr(plugin_mod.wx, "ProgressDialog", RecordingStyleProgressDialog, raising=False)
+        monkeypatch.setattr(plugin_mod.wx, "GetApp", lambda: None, raising=False)
+
+        with plugin_mod._UiProgressReporter(title="ThermalSim", initial_message="Preparing...", modal=False):
+            pass
+
+        assert len(captured_styles) == 1
+        assert (captured_styles[0] & plugin_mod.wx.PD_APP_MODAL) == 0

@@ -134,6 +134,12 @@ TOOLTIP_TEXTS = {
     'geometry_pane': "Expand to filter traces or crop the simulation area around active heat sources and current nets.",
     'thermal_pad_pane': "Expand to configure a bottom-layer thermal pad / heatsink boundary (shapes on User.Eco1).",
     'solver_pane': "Expand to adjust top/bottom convection, via plating/fill, PCB thickness fallback, compute engine, and transient time stepping.",
+    'report_notes': "Write Markdown documentation before or during a simulation run, or load an existing HTML report to edit.",
+    'load_report': "Load notes and metadata from an existing thermal_report.html file into this editor.",
+    'edit_report': "Open the latest report (or select an existing thermal_report.html) in the browser with direct disk saving.",
+    'update_report': "Write the current notes and metadata directly into the target HTML report without re-running.",
+    'notes_template': "Insert a structured Markdown engineering review template.",
+    'insert_metrics': "Insert key thermal and electrical metrics from the completed simulation.",
 }
 
 
@@ -1251,6 +1257,10 @@ class SettingsDialog(wx.Dialog):
         self.last_report_path = None
         self.last_run_dir = None
         self.last_run_status = "idle"
+        self.notes_target_report_path = None
+        self.last_run_metrics = {}
+        self._report_edit_server = None
+        self._parameter_tabs = []
         self._preflight_debounce_ms = 150
         self._preflight_timer = None
         self._init_preflight_timer()
@@ -1312,6 +1322,19 @@ class SettingsDialog(wx.Dialog):
         self._build_advanced_tab(self.tab_adv)
         self.notebook.AddPage(self.tab_adv, "Advanced")
 
+        # Tab 6: Report Notes (remains editable while simulation runs)
+        self.tab_notes = self._create_scrolled_tab(self.notebook)
+        self._build_report_notes_tab(self.tab_notes)
+        self.notebook.AddPage(self.tab_notes, "Report Notes")
+
+        self._parameter_tabs = [
+            self.tab_sim,
+            self.tab_power,
+            self.tab_current,
+            self.tab_stackup,
+            self.tab_adv,
+        ]
+
         main_sizer.Add(self.notebook, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
 
         # Compact completion summary, hidden until a run finishes.
@@ -1367,6 +1390,11 @@ class SettingsDialog(wx.Dialog):
         self.btn_more.SetToolTip(TOOLTIP_TEXTS['more'])
         self.btn_more.Bind(wx.EVT_BUTTON, self._on_more)
         footer.Add(self.btn_more, 0, wx.ALL, 4)
+
+        self.btn_edit_report = wx.Button(self.footer_actions_panel, label="Edit Report")
+        self.btn_edit_report.SetToolTip(TOOLTIP_TEXTS['edit_report'])
+        self.btn_edit_report.Bind(wx.EVT_BUTTON, self._on_edit_report)
+        footer.Add(self.btn_edit_report, 0, wx.ALL, 4)
 
         self.btn_preview = wx.Button(self.footer_actions_panel, label="Preview")
         self.btn_preview.Bind(wx.EVT_BUTTON, self._on_preview)
@@ -2705,6 +2733,311 @@ class SettingsDialog(wx.Dialog):
             self.btn_run.Enable(False)
             return False
 
+    def _build_report_notes_tab(self, parent):
+        """Build the Report Notes tab (stays editable while a simulation runs)."""
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        intro = wx.StaticText(
+            parent,
+            label=(
+                "Write Markdown notes before or during a simulation run, or load an existing "
+                "thermal_report.html to edit its documentation directly on disk."
+            ),
+        )
+        try:
+            intro.Wrap(740)
+        except Exception:
+            pass
+        sizer.Add(intro, 0, wx.EXPAND | wx.ALL, 10)
+
+        target_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_notes_target = wx.StaticText(parent, label="Target: Next simulation run")
+        target_row.Add(self.lbl_notes_target, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.btn_load_report = wx.Button(parent, label="Load Report...")
+        self.btn_load_report.SetToolTip(TOOLTIP_TEXTS['load_report'])
+        self.btn_load_report.Bind(wx.EVT_BUTTON, self._on_load_report)
+        target_row.Add(self.btn_load_report, 0, wx.RIGHT, 6)
+        self.btn_edit_report_browser = wx.Button(parent, label="Edit in Browser")
+        self.btn_edit_report_browser.SetToolTip(TOOLTIP_TEXTS['edit_report'])
+        self.btn_edit_report_browser.Bind(wx.EVT_BUTTON, self._on_edit_report)
+        target_row.Add(self.btn_edit_report_browser, 0)
+        sizer.Add(target_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+        meta_box = wx.StaticBoxSizer(wx.VERTICAL, parent, "Report Metadata")
+        meta_row = wx.BoxSizer(wx.HORIZONTAL)
+
+        meta_row.Add(wx.StaticText(parent, label="Title:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.notes_title_input = wx.TextCtrl(parent, value="")
+        meta_row.Add(self.notes_title_input, 2, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+
+        meta_row.Add(wx.StaticText(parent, label="Author:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.notes_author_input = wx.TextCtrl(parent, value="")
+        meta_row.Add(self.notes_author_input, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+
+        meta_row.Add(wx.StaticText(parent, label="Revision:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.notes_rev_input = wx.TextCtrl(parent, value="")
+        meta_row.Add(self.notes_rev_input, 1, wx.ALIGN_CENTER_VERTICAL)
+
+        meta_box.Add(meta_row, 0, wx.EXPAND | wx.ALL, 6)
+        sizer.Add(meta_box, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+        tools_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_notes_template = wx.Button(parent, label="Insert Template")
+        self.btn_notes_template.SetToolTip(TOOLTIP_TEXTS['notes_template'])
+        self.btn_notes_template.Bind(wx.EVT_BUTTON, self._on_insert_template)
+        tools_row.Add(self.btn_notes_template, 0, wx.RIGHT, 6)
+
+        self.btn_insert_metrics = wx.Button(parent, label="Insert Key Results")
+        self.btn_insert_metrics.SetToolTip(TOOLTIP_TEXTS['insert_metrics'])
+        self.btn_insert_metrics.Bind(wx.EVT_BUTTON, self._on_insert_metrics)
+        self.btn_insert_metrics.Enable(False)
+        tools_row.Add(self.btn_insert_metrics, 0, wx.RIGHT, 6)
+
+        self.btn_notes_clear = wx.Button(parent, label="Clear")
+        self.btn_notes_clear.Bind(wx.EVT_BUTTON, self._on_clear_notes)
+        tools_row.Add(self.btn_notes_clear, 0)
+        tools_row.AddStretchSpacer()
+        sizer.Add(tools_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+
+        self.notes_text_input = wx.TextCtrl(
+            parent,
+            value="",
+            style=wx.TE_MULTILINE,
+        )
+        self.notes_text_input.SetToolTip(TOOLTIP_TEXTS['report_notes'])
+        try:
+            self.notes_text_input.SetMinSize((-1, 220))
+        except Exception:
+            pass
+        sizer.Add(self.notes_text_input, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+        bottom_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_notes_status = wx.StaticText(
+            parent,
+            label="Notes are automatically included in the next generated HTML report.",
+        )
+        bottom_row.Add(self.lbl_notes_status, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.btn_update_report = wx.Button(parent, label="Update Report")
+        self.btn_update_report.SetToolTip(TOOLTIP_TEXTS['update_report'])
+        self.btn_update_report.Bind(wx.EVT_BUTTON, self._on_update_report)
+        self.btn_update_report.Enable(False)
+        bottom_row.Add(self.btn_update_report, 0)
+        sizer.Add(bottom_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+        parent.SetSizer(sizer)
+        if hasattr(parent, "FitInside"):
+            try:
+                parent.FitInside()
+            except Exception:
+                pass
+
+    def get_report_notes_payload(self):
+        """Return live report notes and metadata from the Report Notes tab."""
+        return {
+            "report_title": self.notes_title_input.GetValue().strip() if hasattr(self, "notes_title_input") else "",
+            "report_author": self.notes_author_input.GetValue().strip() if hasattr(self, "notes_author_input") else "",
+            "report_revision": self.notes_rev_input.GetValue().strip() if hasattr(self, "notes_rev_input") else "",
+            "report_notes": self.notes_text_input.GetValue() if hasattr(self, "notes_text_input") else "",
+        }
+
+    def _set_notes_target_report(self, report_path):
+        """Set the active target HTML report path for direct patching/editing."""
+        valid = bool(report_path and os.path.isfile(report_path))
+        self.notes_target_report_path = os.path.abspath(report_path) if valid else None
+        if hasattr(self, "lbl_notes_target"):
+            self.lbl_notes_target.SetLabel(
+                f"Target: {self.notes_target_report_path}"
+                if self.notes_target_report_path
+                else "Target: Next simulation run"
+            )
+        if hasattr(self, "btn_update_report"):
+            self.btn_update_report.Enable(valid)
+
+    def _load_report_file_into_tab(self, report_path):
+        """Load notes and metadata from an existing HTML report into the Report Notes tab."""
+        try:
+            from .thermal_report import extract_report_notes
+        except ImportError:
+            from thermal_report import extract_report_notes
+        data = extract_report_notes(report_path)
+        self.notes_title_input.SetValue(data.get("title") or "")
+        self.notes_author_input.SetValue(data.get("author") or "")
+        self.notes_rev_input.SetValue(data.get("revision") or "")
+        self.notes_text_input.SetValue(data.get("main_notes") or "")
+        self._set_notes_target_report(report_path)
+        self.lbl_notes_status.SetLabel(f"Loaded notes from {os.path.basename(report_path)}.")
+
+    def _pick_existing_report_path(self):
+        """Open a file dialog to pick an existing thermal_report.html."""
+        start_dir = ""
+        if self.last_run_dir and os.path.isdir(self.last_run_dir):
+            start_dir = self.last_run_dir
+        elif hasattr(self, "output_dir_input"):
+            candidate = self.output_dir_input.GetValue().strip()
+            if candidate and os.path.isdir(candidate):
+                start_dir = candidate
+        dlg = wx.FileDialog(
+            self,
+            "Select ThermalSim HTML Report",
+            defaultDir=start_dir,
+            wildcard="HTML reports (*.html)|*.html|All files (*.*)|*.*",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        )
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return None
+            return dlg.GetPath() or None
+        finally:
+            dlg.Destroy()
+
+    def _on_load_report(self, event):
+        path = self._pick_existing_report_path()
+        if path and os.path.isfile(path):
+            self._load_report_file_into_tab(path)
+
+    def _on_update_report(self, event):
+        target = self.notes_target_report_path
+        if not target or not os.path.isfile(target):
+            target = self._pick_existing_report_path()
+            if not target or not os.path.isfile(target):
+                return
+            self._set_notes_target_report(target)
+        try:
+            from .thermal_report import patch_report_notes
+        except ImportError:
+            from thermal_report import patch_report_notes
+        payload = self.get_report_notes_payload()
+        try:
+            updated = patch_report_notes(
+                target,
+                title=payload["report_title"] or None,
+                author=payload["report_author"],
+                revision=payload["report_revision"],
+                main_notes=payload["report_notes"],
+            )
+            saved_at = updated.get("saved_at") or "now"
+            self.lbl_notes_status.SetLabel(
+                f"Updated {os.path.basename(target)} directly on disk ({saved_at})."
+            )
+        except Exception as exc:
+            wx.MessageBox(f"Failed to update report:\n{exc}", "ThermalSim")
+
+    def _on_insert_template(self, event):
+        template = (
+            "## Setup & Assumptions\n"
+            "- Ambient / boundary conditions:\n"
+            "- Power / current load case:\n\n"
+            "## Findings\n"
+            "- Peak temperature & thermal margin:\n"
+            "- Hotspot / current-density observations:\n\n"
+            "## Action Items\n"
+            "- [ ] Review layout / via stitching\n"
+        )
+        current = self.notes_text_input.GetValue()
+        sep = "\n\n" if current.strip() else ""
+        self.notes_text_input.SetValue((current.rstrip() + sep + template) if sep else template)
+
+    def _on_insert_metrics(self, event):
+        metrics = self.last_run_metrics or {}
+        if not metrics:
+            return
+        lines = ["### Key Simulation Results"]
+        if metrics.get("max_temp_c") is not None:
+            lines.append(f"- **Overall Peak:** {float(metrics['max_temp_c']):.2f} C")
+        if metrics.get("top_peak_c") is not None:
+            lines.append(f"- **Top Peak:** {float(metrics['top_peak_c']):.2f} C")
+        if metrics.get("bottom_peak_c") is not None:
+            lines.append(f"- **Bottom Peak:** {float(metrics['bottom_peak_c']):.2f} C")
+        if metrics.get("pin_w") is not None:
+            lines.append(f"- **Input Power:** {float(metrics['pin_w']):.3f} W")
+        if metrics.get("heatsink_temp_c") is not None:
+            lines.append(f"- **Heatsink Temp:** {float(metrics['heatsink_temp_c']):.2f} C")
+        if metrics.get("copper_loss_w") is not None:
+            lines.append(f"- **Copper Loss:** {float(metrics['copper_loss_w']):.4f} W")
+        if metrics.get("elapsed_s") is not None:
+            lines.append(f"- **Runtime:** {float(metrics['elapsed_s']):.1f} s")
+        block = "\n".join(lines) + "\n"
+        current = self.notes_text_input.GetValue()
+        sep = "\n\n" if current.strip() else ""
+        self.notes_text_input.SetValue((current.rstrip() + sep + block) if sep else block)
+
+    def _on_clear_notes(self, event):
+        self.notes_text_input.SetValue("")
+
+    def _on_browser_report_saved(self, saved_path, notes_dict):
+        """Sync notes edited in the browser back into the Report Notes tab."""
+        if not isinstance(notes_dict, dict):
+            return
+        if self.notes_target_report_path and os.path.abspath(saved_path) == os.path.abspath(self.notes_target_report_path):
+            if hasattr(self, "notes_title_input") and notes_dict.get("title") is not None:
+                self.notes_title_input.SetValue(str(notes_dict.get("title") or ""))
+            if hasattr(self, "notes_author_input") and notes_dict.get("author") is not None:
+                self.notes_author_input.SetValue(str(notes_dict.get("author") or ""))
+            if hasattr(self, "notes_rev_input") and notes_dict.get("revision") is not None:
+                self.notes_rev_input.SetValue(str(notes_dict.get("revision") or ""))
+            if hasattr(self, "notes_text_input") and notes_dict.get("main_notes") is not None:
+                self.notes_text_input.SetValue(str(notes_dict.get("main_notes") or ""))
+            if hasattr(self, "lbl_notes_status"):
+                saved_at = notes_dict.get("saved_at") or "just now"
+                self.lbl_notes_status.SetLabel(
+                    f"Synced from browser save ({saved_at})."
+                )
+
+    def _ensure_report_edit_server(self):
+        """Start the local ReportEditServer lazily for direct browser saving."""
+        if self._report_edit_server is not None:
+            return self._report_edit_server
+        try:
+            from .thermal_report import ReportEditServer
+        except ImportError:
+            from thermal_report import ReportEditServer
+
+        def _on_saved(path, notes):
+            try:
+                wx.CallAfter(self._on_browser_report_saved, path, notes)
+            except Exception:
+                pass
+
+        srv = ReportEditServer(on_saved=_on_saved)
+        srv.start()
+        self._report_edit_server = srv
+        return srv
+
+    def _stop_report_edit_server(self):
+        """Stop the local ReportEditServer if running."""
+        srv = self._report_edit_server
+        self._report_edit_server = None
+        if srv is not None:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+
+    def open_report_in_browser(self, report_path):
+        """Open a report in the browser via localhost live-save server (with file:// fallback)."""
+        if not report_path or not os.path.isfile(report_path):
+            return False
+        import webbrowser
+        try:
+            srv = self._ensure_report_edit_server()
+            url = srv.register_report(report_path)
+            webbrowser.open(url)
+            return True
+        except Exception:
+            webbrowser.open("file://" + os.path.abspath(report_path))
+            return True
+
+    def _on_edit_report(self, event):
+        target = self.notes_target_report_path or self.last_report_path
+        if not target or not os.path.isfile(target):
+            target = self._pick_existing_report_path()
+            if not target or not os.path.isfile(target):
+                return
+            self._load_report_file_into_tab(target)
+        else:
+            self._set_notes_target_report(target)
+        self.open_report_in_browser(target)
+
     def set_run_state(self, status, message=""):
         """Render a durable running, cancelled, or failed state."""
         self.last_run_status = str(status or "idle")
@@ -2715,14 +3048,42 @@ class SettingsDialog(wx.Dialog):
         }
         title, default_message = labels.get(self.last_run_status, (self.last_run_status.title(), ""))
         self._set_footer_status(title, message or default_message)
-        self.btn_run.Enable(self.last_run_status != "running")
+        is_running = self.last_run_status == "running"
+        for tab in getattr(self, "_parameter_tabs", []):
+            try:
+                tab.Enable(not is_running)
+            except Exception:
+                pass
+        if hasattr(self, "tab_notes"):
+            try:
+                self.tab_notes.Enable(True)
+            except Exception:
+                pass
+        if hasattr(self, "btn_preview"):
+            self.btn_preview.Enable(not is_running)
+        self.btn_run.Enable(not is_running)
+        if hasattr(self, "lbl_notes_status"):
+            self.lbl_notes_status.SetLabel(
+                "Simulation running — you can edit notes now; they will be included in the final report."
+                if is_running
+                else "Notes are automatically included in the next generated HTML report."
+            )
         self._flush_ui_updates()
 
-    def set_artifacts(self, report_path, run_dir, elapsed_s=None, max_temp_c=None):
+    def set_artifacts(self, report_path, run_dir, elapsed_s=None, max_temp_c=None, key_metrics=None):
         """Expose completion summary and actions for a successful run."""
         self.last_report_path = report_path
         self.last_run_dir = run_dir
         self.last_run_status = "success"
+        metrics = dict(key_metrics or {})
+        if max_temp_c is not None and "max_temp_c" not in metrics:
+            metrics["max_temp_c"] = float(max_temp_c)
+        if elapsed_s is not None and "elapsed_s" not in metrics:
+            metrics["elapsed_s"] = float(elapsed_s)
+        self.last_run_metrics = metrics
+        if hasattr(self, "btn_insert_metrics"):
+            self.btn_insert_metrics.Enable(bool(metrics))
+        self._set_notes_target_report(report_path)
         summary = ["Completed"]
         if max_temp_c is not None:
             summary.append(f"max {float(max_temp_c):.1f} °C")
@@ -2741,8 +3102,7 @@ class SettingsDialog(wx.Dialog):
 
     def _on_open_report(self, event):
         if self.last_report_path:
-            import webbrowser
-            webbrowser.open("file://" + os.path.abspath(self.last_report_path))
+            self.open_report_in_browser(self.last_report_path)
 
     def _on_open_folder(self, event):
         if not self.last_run_dir:
@@ -2761,6 +3121,7 @@ class SettingsDialog(wx.Dialog):
         """Handle Cancel button click."""
         self._stop_preflight_timer()
         self._preflight_timer = None
+        self._stop_report_edit_server()
         if self.close_callback:
             self.close_callback()
         try:
@@ -3699,6 +4060,11 @@ class SettingsDialog(wx.Dialog):
                 'stackup_copper_um': [float(ctrl.GetValue()) for ctrl in self.stackup_copper_inputs],
                 'stackup_dielectric_gaps_um': [float(ctrl.GetValue()) for ctrl in self.stackup_gap_inputs],
                 'stackup_override_board': self.board_name if self.chk_custom_stackup.GetValue() else '',
+                'report_title': self.notes_title_input.GetValue().strip() if hasattr(self, 'notes_title_input') else '',
+                'report_author': self.notes_author_input.GetValue().strip() if hasattr(self, 'notes_author_input') else '',
+                'report_revision': self.notes_rev_input.GetValue().strip() if hasattr(self, 'notes_rev_input') else '',
+                'report_notes': self.notes_text_input.GetValue() if hasattr(self, 'notes_text_input') else '',
+                'report_notes_board': self.board_name,
             }
         except ValueError:
             return None
@@ -3966,5 +4332,17 @@ class SettingsDialog(wx.Dialog):
                 )
             ):
                 self.solver_pane.Expand()
+
+            if hasattr(self, 'notes_author_input') and 'report_author' in defaults:
+                self.notes_author_input.SetValue(str(defaults.get('report_author') or ''))
+            notes_board = str(defaults.get('report_notes_board') or '')
+            notes_board_matches = bool(from_file or not notes_board or notes_board == self.board_name)
+            if notes_board_matches:
+                if hasattr(self, 'notes_title_input') and 'report_title' in defaults:
+                    self.notes_title_input.SetValue(str(defaults.get('report_title') or ''))
+                if hasattr(self, 'notes_rev_input') and 'report_revision' in defaults:
+                    self.notes_rev_input.SetValue(str(defaults.get('report_revision') or ''))
+                if hasattr(self, 'notes_text_input') and 'report_notes' in defaults:
+                    self.notes_text_input.SetValue(str(defaults.get('report_notes') or ''))
         except Exception:
             pass

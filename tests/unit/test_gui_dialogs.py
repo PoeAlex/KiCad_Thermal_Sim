@@ -618,7 +618,7 @@ class TestCurrentGroupSettings:
         dlg = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"])
 
         page_labels = [caption for _, caption in dlg.notebook._pages]
-        assert page_labels == ["Overview", "Heat Sources", "Current Heating", "Stackup", "Advanced"]
+        assert page_labels == ["Overview", "Heat Sources", "Current Heating", "Stackup", "Advanced", "Report Notes"]
         labels = " ".join(
             list(dlg.current_flow_list._columns)
             + list(dlg.flow_from_list._columns)
@@ -1906,3 +1906,115 @@ class TestStackupTabAndBoardDetails:
         )
         assert dlg_other.chk_custom_stackup.GetValue() is False
         assert dlg_other.stackup_copper_inputs[0].GetValue() == pytest.approx(35.0)
+
+
+class TestReportNotesTabAndLiveEditing:
+    """Tests for Report Notes tab, editable-while-running behavior, and report patching."""
+
+    def test_report_notes_tab_stays_enabled_during_running_state(self):
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        dlg = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"], board_name="BoardA")
+        assert dlg.tab_notes.IsEnabled() is True
+        assert all(tab.IsEnabled() for tab in dlg._parameter_tabs)
+
+        dlg.set_run_state("running")
+        assert dlg.tab_notes.IsEnabled() is True
+        assert all(not tab.IsEnabled() for tab in dlg._parameter_tabs)
+        assert dlg.btn_run.IsEnabled() is False
+        assert dlg.btn_preview.IsEnabled() is False
+
+        dlg.set_run_state("cancelled")
+        assert dlg.tab_notes.IsEnabled() is True
+        assert all(tab.IsEnabled() for tab in dlg._parameter_tabs)
+        assert dlg.btn_run.IsEnabled() is True
+        assert dlg.btn_preview.IsEnabled() is True
+
+    def test_load_and_update_report_roundtrip(self, tmp_path):
+        from ThermalSim.gui_dialogs import SettingsDialog
+        from ThermalSim.thermal_report import write_html_report, extract_report_notes
+
+        report_path = write_html_report(
+            settings={'time': 10.0, 'amb': 25.0, 'res': 0.5},
+            stack_info={},
+            stackup_derived={
+                'total_thick_mm_used': 1.6,
+                'stack_board_thick_mm': 1.6,
+                'copper_thickness_mm_used': [0.035, 0.035],
+                'gap_mm_used': [1.53],
+                'gap_fallback_used': False,
+            },
+            pad_power=[],
+            layer_names=['F.Cu', 'B.Cu'],
+            preview_path=None,
+            heatmap_path=None,
+            out_dir=str(tmp_path),
+            report_title="Initial Title",
+            report_author="Alice",
+            report_revision="Rev A",
+            report_notes="Initial note",
+        )
+
+        dlg = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"], board_name="BoardA")
+        dlg._load_report_file_into_tab(report_path)
+        assert dlg.notes_title_input.GetValue() == "Initial Title"
+        assert dlg.notes_author_input.GetValue() == "Alice"
+        assert dlg.notes_rev_input.GetValue() == "Rev A"
+        assert dlg.notes_text_input.GetValue() == "Initial note"
+        assert dlg.btn_update_report.IsEnabled() is True
+
+        dlg.notes_title_input.SetValue("Updated Title")
+        dlg.notes_rev_input.SetValue("Rev B")
+        dlg.notes_text_input.SetValue("## Updated\n- Verified margin.")
+        dlg._on_update_report(None)
+
+        loaded = extract_report_notes(report_path)
+        assert loaded["title"] == "Updated Title"
+        assert loaded["author"] == "Alice"
+        assert loaded["revision"] == "Rev B"
+        assert "Verified margin." in loaded["main_notes"]
+        with open(report_path, "r", encoding="utf-8") as fh:
+            html_text = fh.read()
+        assert "<h2>Updated</h2>" in html_text
+        assert "<title>Updated Title</title>" in html_text
+
+    def test_insert_template_and_key_results(self, tmp_path):
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        dlg = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"], board_name="BoardA")
+        assert dlg.btn_insert_metrics.IsEnabled() is False
+
+        dlg._on_insert_template(None)
+        assert "## Setup & Assumptions" in dlg.notes_text_input.GetValue()
+        assert "## Findings" in dlg.notes_text_input.GetValue()
+
+        rep = tmp_path / "thermal_report.html"
+        rep.write_text("<!DOCTYPE html><html></html>", encoding="utf-8")
+        dlg.set_artifacts(
+            str(rep),
+            str(tmp_path),
+            elapsed_s=4.5,
+            max_temp_c=74.2,
+            key_metrics={"max_temp_c": 74.2, "pin_w": 5.0, "heatsink_temp_c": 39.1, "elapsed_s": 4.5},
+        )
+        assert dlg.btn_insert_metrics.IsEnabled() is True
+        dlg._on_insert_metrics(None)
+        txt = dlg.notes_text_input.GetValue()
+        assert "74.20 C" in txt
+        assert "5.000 W" in txt
+        assert "39.10 C" in txt
+
+    def test_notes_board_scoping_keeps_author_and_isolates_notes(self):
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        dlg_a = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"], board_name="BoardA")
+        dlg_a.notes_author_input.SetValue("Bob")
+        dlg_a.notes_title_input.SetValue("BoardA Thermal")
+        dlg_a.notes_rev_input.SetValue("Rev 1")
+        dlg_a.notes_text_input.SetValue("Notes for BoardA")
+        vals = dlg_a.get_values()
+
+        dlg_b = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"], board_name="BoardB", defaults=vals)
+        assert dlg_b.notes_author_input.GetValue() == "Bob"
+        assert dlg_b.notes_text_input.GetValue() == ""
+        assert dlg_b.notes_title_input.GetValue() == ""

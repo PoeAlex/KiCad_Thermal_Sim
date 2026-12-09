@@ -136,7 +136,7 @@ class _UiProgressReporter:
     """Cancellable wx.ProgressDialog wrapper with throttled updates and background pumping."""
 
     def __init__(self, title="ThermalSim", initial_message="Preparing...", parent=None,
-                 throttle_s=0.04, poll_interval_s=0.05):
+                 throttle_s=0.04, poll_interval_s=0.05, modal=True):
         self.cancel_token = CancellationToken()
         self.throttle_s = float(throttle_s)
         self.poll_interval_s = float(poll_interval_s)
@@ -145,16 +145,16 @@ class _UiProgressReporter:
         self._last_phase = _message_phase(self._last_message)
         self._last_percent = 0
         self._closed = False
-        self.pd = self._create_dialog(title, self._last_message, parent=parent)
+        self.pd = self._create_dialog(title, self._last_message, parent=parent, modal=modal)
 
     @staticmethod
-    def _create_dialog(title, message, parent=None):
+    def _create_dialog(title, message, parent=None, modal=True):
         pd_cls = getattr(wx, "ProgressDialog", None)
         if not callable(pd_cls):
             return None
         style = (
             getattr(wx, "PD_CAN_ABORT", 0)
-            | getattr(wx, "PD_APP_MODAL", 0)
+            | (getattr(wx, "PD_APP_MODAL", 0) if modal else 0)
             | getattr(wx, "PD_ELAPSED_TIME", 0)
             | getattr(wx, "PD_AUTO_HIDE", 0)
         )
@@ -2051,6 +2051,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             title="ThermalSim",
             initial_message="Preparing thermal simulation...",
             parent=self.settings_dialog or self.host_window,
+            modal=(self.settings_dialog is None),
         )
         cancel_token = reporter.cancel_token
         self.cancel_token = cancel_token
@@ -3198,6 +3199,26 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             except Exception:
                 board_file = None
 
+            live_notes_payload = {}
+            if self.settings_dialog is not None and hasattr(self.settings_dialog, "get_report_notes_payload"):
+                try:
+                    live_notes_payload = self.settings_dialog.get_report_notes_payload() or {}
+                except Exception:
+                    live_notes_payload = {}
+            rep_title = (live_notes_payload.get("report_title") or settings.get("report_title") or "").strip() or None
+            rep_author = (live_notes_payload.get("report_author") or settings.get("report_author") or "").strip() or None
+            rep_rev = (live_notes_payload.get("report_revision") or settings.get("report_revision") or "").strip() or None
+            rep_notes_raw = live_notes_payload.get("report_notes")
+            if rep_notes_raw is None:
+                rep_notes_raw = settings.get("report_notes")
+            rep_notes = str(rep_notes_raw) if (rep_notes_raw is not None and str(rep_notes_raw).strip()) else None
+            if rep_notes is not None:
+                try:
+                    with open(os.path.join(run_dir, "report_notes.md"), "w", encoding="utf-8") as nfh:
+                        nfh.write(rep_notes)
+                except Exception:
+                    pass
+
             report_path = reporter.run_in_background(
                 lambda: call_with_supported_kwargs(
                     write_html_report,
@@ -3219,6 +3240,10 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     optional_kwargs={
                         "pad_rth_metrics": pad_rth_metrics,
                         "board_name": board_file,
+                        "report_title": rep_title,
+                        "report_author": rep_author,
+                        "report_revision": rep_rev,
+                        "report_notes": rep_notes,
                     },
                 ),
                 97,
@@ -3249,14 +3274,26 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 elapsed_s=elapsed_s,
                 max_temp_c=max_temp_c,
             )
+            layers_info = (interactive_heatmap or {}).get("layers") or []
+            key_metrics = {
+                "max_temp_c": max_temp_c,
+                "top_peak_c": layers_info[0].get("max_c") if layers_info else None,
+                "bottom_peak_c": layers_info[-1].get("max_c") if layers_info else None,
+                "pin_w": (result.k_norm_info or {}).get("pin_w"),
+                "heatsink_temp_c": (result.k_norm_info or {}).get("heatsink_temp_c") if (result.k_norm_info or {}).get("heatsink_enabled") else None,
+                "copper_loss_w": (electrical_summary or {}).get("total_loss_w") if (electrical_summary or {}).get("nets") else None,
+                "elapsed_s": elapsed_s,
+            }
             if self.settings_dialog is not None:
                 try:
                     wx.CallAfter(
+                        call_with_supported_kwargs,
                         self.settings_dialog.set_artifacts,
                         report_path,
                         run_dir,
                         elapsed_s,
                         max_temp_c,
+                        optional_kwargs={"key_metrics": key_metrics},
                     )
                 except Exception:
                     pass
@@ -3265,8 +3302,11 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             if report_path:
                 def _open_outputs():
                     try:
-                        import webbrowser
-                        webbrowser.open("file://" + os.path.abspath(report_path))
+                        if self.settings_dialog is not None and hasattr(self.settings_dialog, "open_report_in_browser"):
+                            self.settings_dialog.open_report_in_browser(report_path)
+                        else:
+                            import webbrowser
+                            webbrowser.open("file://" + os.path.abspath(report_path))
                     except Exception:
                         pass
                 wx.CallAfter(_open_outputs)

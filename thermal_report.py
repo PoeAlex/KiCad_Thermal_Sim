@@ -9,10 +9,15 @@ documentation notes.
 """
 
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
 import json
+import mimetypes
 import os
 import re
+import secrets
+import tempfile
+import threading
 
 
 REPORT_STYLE = """
@@ -836,6 +841,32 @@ REPORT_STYLE = """
   .lightbox-head strong { font-size: 1rem; }
   .lightbox-dialog img { max-width: 90vw; max-height: 80vh; object-fit: contain; border-radius: 8px; border: 1px solid var(--line); }
 
+  /* Toast notification & Live-save status */
+  .nav-status--live { color: var(--ok); font-weight: 600; }
+  .report-toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 120;
+    max-width: 420px;
+    padding: 10px 15px;
+    border-radius: 10px;
+    font-size: .86rem;
+    font-weight: 600;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, .18);
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity .2s ease, transform .2s ease;
+  }
+  .report-toast.is-visible { opacity: 1; transform: translateY(0); }
+  .report-toast--ok { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
+  .report-toast--warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
+  .report-toast--error { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+
   @media (max-width: 1080px) {
     .details-grid, .image-grid, .notes-split, .notes-fields-row { grid-template-columns: 1fr; }
     .report-header { flex-direction: column; }
@@ -865,7 +896,7 @@ REPORT_STYLE = """
     .report-nav, .report-actions, .notes-editor, .notes-empty, .section-note-editor,
     .section-note-trigger, .viewer-controls, .viewer-help, .viewer-tooltip,
     .delete-btn, .interactive-heatmap-panel, .diagnostics-section, .print-hide-col,
-    .lightbox-backdrop {
+    .lightbox-backdrop, .report-toast {
       display: none !important;
     }
     .print-only { display: block !important; }
@@ -1049,9 +1080,24 @@ REPORT_SCRIPT = """
     const doneEditBtn = document.getElementById('notes-done-btn');
     const discardBtn = document.getElementById('notes-discard-btn');
     const saveHtmlBtn = document.getElementById('save-report-html');
+    const editorSaveBtn = document.getElementById('notes-editor-save-btn');
     const exportMdBtn = document.getElementById('export-notes-md');
     const printBtn = document.getElementById('print-report-btn');
     const draftStatus = document.getElementById('notes-draft-status');
+    const toastEl = document.getElementById('report-toast');
+
+    const liveMeta = document.querySelector('meta[name=\\'thermalsim-live-save\\']');
+    const liveSaveUrl = liveMeta ? (liveMeta.getAttribute('content') || '') : '';
+    const liveSaveToken = liveMeta ? (liveMeta.getAttribute('data-token') || '') : '';
+
+    let toastTimer = null;
+    function showToast(msg, kind) {
+      if (!toastEl) return;
+      toastEl.textContent = String(msg || '');
+      toastEl.className = 'report-toast is-visible' + (kind ? ' report-toast--' + kind : '');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toastEl.classList.remove('is-visible'); }, 2800);
+    }
 
     let isDirty = false;
     let cachedFileHandle = null;
@@ -1064,12 +1110,12 @@ REPORT_SCRIPT = """
     function markDirty() {
       setDirty(true);
       persistDraftLocally();
-      if (cachedFileHandle) {
+      if (liveSaveUrl || cachedFileHandle) {
         if (autoSaveTimer) clearTimeout(autoSaveTimer);
         if (draftStatus) draftStatus.textContent = 'Pending auto-save...';
         autoSaveTimer = setTimeout(() => {
-          if (isDirty && cachedFileHandle) saveReportHtml({ silent: true });
-        }, 1500);
+          if (isDirty && (liveSaveUrl || cachedFileHandle)) saveReportHtml({ silent: true });
+        }, 1200);
       }
     }
 
@@ -1135,6 +1181,10 @@ REPORT_SCRIPT = """
     if (revInput) revInput.value = notesState.revision || '';
     if (mainInput) mainInput.value = notesState.main_notes || '';
     syncNotesView();
+    if (liveSaveUrl && draftStatus) {
+      draftStatus.textContent = 'Live Save active (edits save directly to disk)';
+      draftStatus.classList.add('nav-status--live');
+    }
 
     function setEditMode(on) {
       document.body.classList.toggle('is-editing-notes', !!on);
@@ -1581,9 +1631,10 @@ REPORT_SCRIPT = """
     }
 
     function buildSerializedHtml(nowStr) {
-      notesState.saved_at = nowStr;
-      if (viewerState) notesState.rois = viewerState.rois.map(r => Object.assign({}, r));
-      syncNotesView();
+      const stateToSave = Object.assign({}, notesState, {
+        saved_at: nowStr,
+        rois: viewerState ? viewerState.rois.map(r => Object.assign({}, r)) : (notesState.rois || [])
+      });
 
       const clone = document.documentElement.cloneNode(true);
       const cloneBody = clone.querySelector('body');
@@ -1595,12 +1646,28 @@ REPORT_SCRIPT = """
       const cloneDirty = clone.querySelector('#notes-dirty-badge');
       if (cloneDirty) cloneDirty.classList.remove('is-visible');
       const cloneStatus = clone.querySelector('#notes-draft-status');
-      if (cloneStatus) cloneStatus.textContent = '';
+      if (cloneStatus) {
+        cloneStatus.textContent = '';
+        cloneStatus.classList.remove('nav-status--live');
+      }
+      const cloneToast = clone.querySelector('#report-toast');
+      if (cloneToast) { cloneToast.className = 'report-toast'; cloneToast.textContent = ''; }
+      const cloneLiveMeta = clone.querySelector('meta[name=\\'thermalsim-live-save\\']');
+      if (cloneLiveMeta) cloneLiveMeta.remove();
+      const cloneMetaLine = clone.querySelector('#notes-meta-line');
+      if (cloneMetaLine) {
+        const metaParts = [];
+        if (stateToSave.author) metaParts.push('<span><strong>Author:</strong> ' + esc(stateToSave.author) + '</span>');
+        if (stateToSave.revision) metaParts.push('<span><strong>Revision:</strong> ' + esc(stateToSave.revision) + '</span>');
+        if (stateToSave.saved_at) metaParts.push('<span><strong>Saved:</strong> ' + esc(stateToSave.saved_at) + '</span>');
+        cloneMetaLine.innerHTML = metaParts.join('');
+        cloneMetaLine.style.display = metaParts.length ? 'flex' : 'none';
+      }
       const cloneNotesNode = clone.querySelector('#report-notes-data');
       if (cloneNotesNode) {
-        cloneNotesNode.textContent = JSON.stringify(notesState).replace(/</g, '\\\\u003c').replace(/>/g, '\\\\u003e').replace(/&/g, '\\\\u0026');
+        cloneNotesNode.textContent = JSON.stringify(stateToSave).replace(/</g, '\\\\u003c').replace(/>/g, '\\\\u003e').replace(/&/g, '\\\\u0026');
       }
-      return '<!DOCTYPE html>\\n' + clone.outerHTML;
+      return { html: '<!DOCTYPE html>\\n' + clone.outerHTML, state: stateToSave };
     }
 
     async function writeToHandle(handle, outHtml) {
@@ -1623,18 +1690,54 @@ REPORT_SCRIPT = """
       if (autoSaveTimer) { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
       try {
         const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
-        const outHtml = buildSerializedHtml(nowStr);
+        const built = buildSerializedHtml(nowStr);
         const filename = (window.location.pathname.split('/').pop() || 'thermal_report.html');
+
+        if (liveSaveUrl && !options.forcePicker) {
+          try {
+            if (draftStatus) draftStatus.textContent = 'Saving to disk...';
+            const resp = await fetch(liveSaveUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-ThermalSim-Token': liveSaveToken
+              },
+              body: JSON.stringify({ html: built.html, notes: built.state })
+            });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            notesState.saved_at = nowStr;
+            if (viewerState) notesState.rois = built.state.rois;
+            syncNotesView();
+            setDirty(false);
+            try { localStorage.removeItem(storageKey); } catch (e) {}
+            if (draftStatus) {
+              draftStatus.textContent = (options.silent ? 'Auto-saved to disk (' : 'Saved to disk (') + nowStr + ')';
+              draftStatus.classList.add('nav-status--live');
+            }
+            if (!options.silent) showToast('Saved directly to ' + filename, 'ok');
+            return;
+          } catch (err) {
+            if (options.silent) {
+              if (draftStatus) draftStatus.textContent = 'Live save unavailable; draft kept in browser';
+              return;
+            }
+            showToast('Live save failed; falling back to file picker', 'warn');
+          }
+        }
 
         if (cachedFileHandle && !options.forcePicker) {
           try {
             if (draftStatus) draftStatus.textContent = 'Saving changes...';
-            await writeToHandle(cachedFileHandle, outHtml);
+            await writeToHandle(cachedFileHandle, built.html);
+            notesState.saved_at = nowStr;
+            if (viewerState) notesState.rois = built.state.rois;
+            syncNotesView();
             setDirty(false);
             try { localStorage.removeItem(storageKey); } catch (e) {}
             if (draftStatus) {
               draftStatus.textContent = (options.silent ? 'Auto-saved to ' : 'Saved to ') + cachedFileHandle.name + ' (' + nowStr + ')';
             }
+            if (!options.silent) showToast('Saved to ' + cachedFileHandle.name, 'ok');
             return;
           } catch (err) {
             cachedFileHandle = null;
@@ -1651,25 +1754,28 @@ REPORT_SCRIPT = """
               types: [{ description: 'HTML Report', accept: { 'text/html': ['.html'] } }]
             });
             cachedFileHandle = handle;
-            await writeToHandle(handle, outHtml);
+            await writeToHandle(handle, built.html);
+            notesState.saved_at = nowStr;
+            if (viewerState) notesState.rois = built.state.rois;
+            syncNotesView();
             setDirty(false);
             try { localStorage.removeItem(storageKey); } catch (e) {}
             if (draftStatus) draftStatus.textContent = 'Linked & saved: ' + handle.name + ' (Auto-save active)';
+            showToast('Linked & saved: ' + handle.name + ' (auto-save active)', 'ok');
             return;
           } catch (err) {
             if (err && err.name === 'AbortError') return;
           }
         }
 
-        const blob = new Blob([outHtml], { type: 'text/html;charset=utf-8' });
+        const blob = new Blob([built.html], { type: 'text/html;charset=utf-8' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = filename;
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 1500);
-        setDirty(false);
-        try { localStorage.removeItem(storageKey); } catch (e) {}
-        if (draftStatus) draftStatus.textContent = 'Downloaded updated HTML (' + nowStr + ')';
+        if (draftStatus) draftStatus.textContent = 'Downloaded copy (' + nowStr + ') — replace original file or open via ThermalSim';
+        showToast('Downloaded copy (replace original file; browser blocks silent file:// write)', 'warn');
       } finally {
         isSaving = false;
       }
@@ -1677,6 +1783,9 @@ REPORT_SCRIPT = """
 
     if (saveHtmlBtn) {
       saveHtmlBtn.addEventListener('click', evt => saveReportHtml({ forcePicker: !!evt.shiftKey, silent: false }));
+    }
+    if (editorSaveBtn) {
+      editorSaveBtn.addEventListener('click', evt => saveReportHtml({ forcePicker: !!evt.shiftKey, silent: false }));
     }
 
     window.addEventListener('keydown', evt => {
@@ -2986,6 +3095,409 @@ def _load_sidecar_notes(out_dir):
         return ""
 
 
+def _atomic_write_text(path, content):
+    """Write UTF-8 text atomically to path using a temp file and os.replace."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_report_", suffix=".html", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+        with open(abs_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+
+def _format_notes_meta_html(author, revision, saved_at):
+    """Render inner HTML for #notes-meta-line."""
+    parts = []
+    if author:
+        parts.append(f"<span><strong>Author:</strong> {_esc(author)}</span>")
+    if revision:
+        parts.append(f"<span><strong>Revision:</strong> {_esc(revision)}</span>")
+    if saved_at:
+        parts.append(f"<span><strong>Saved:</strong> {_esc(saved_at)}</span>")
+    return "".join(parts)
+
+
+def extract_report_notes(report_path):
+    """Extract embedded #report-notes-data JSON from an existing HTML report."""
+    default = {
+        "title": "",
+        "author": "",
+        "revision": "",
+        "main_notes": "",
+        "section_notes": {},
+        "rois": [],
+        "saved_at": "",
+    }
+    if not report_path or not os.path.isfile(report_path):
+        return default
+    try:
+        with open(report_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+    except Exception:
+        return default
+    match = re.search(
+        r"<script\s+id=['\"]report-notes-data['\"]\s+type=['\"]application/json['\"]>(.*?)</script>",
+        content,
+        re.DOTALL,
+    )
+    if not match:
+        return default
+    try:
+        parsed = json.loads(match.group(1))
+    except Exception:
+        return default
+    if not isinstance(parsed, dict):
+        return default
+    out = dict(default)
+    out.update({
+        "title": str(parsed.get("title") or ""),
+        "author": str(parsed.get("author") or ""),
+        "revision": str(parsed.get("revision") or ""),
+        "main_notes": str(parsed.get("main_notes") or ""),
+        "section_notes": parsed.get("section_notes") if isinstance(parsed.get("section_notes"), dict) else {},
+        "rois": parsed.get("rois") if isinstance(parsed.get("rois"), list) else [],
+        "saved_at": str(parsed.get("saved_at") or ""),
+    })
+    return out
+
+
+def patch_report_notes(
+    report_path,
+    *,
+    title=None,
+    author=None,
+    revision=None,
+    main_notes=None,
+    section_notes=None,
+    rois=None,
+    write_sidecar_md=True,
+):
+    """Patch notes/metadata in-place inside an existing HTML report without re-simulating."""
+    if not report_path or not os.path.isfile(report_path):
+        raise FileNotFoundError(f"Report file not found: {report_path}")
+    with open(report_path, "r", encoding="utf-8") as fh:
+        content = fh.read()
+
+    notes_data = extract_report_notes(report_path)
+    if title is not None:
+        notes_data["title"] = str(title).strip()
+    if author is not None:
+        notes_data["author"] = str(author).strip()
+    if revision is not None:
+        notes_data["revision"] = str(revision).strip()
+    if main_notes is not None:
+        notes_data["main_notes"] = str(main_notes)
+    if section_notes is not None and isinstance(section_notes, dict):
+        notes_data["section_notes"] = dict(section_notes)
+    if rois is not None and isinstance(rois, list):
+        notes_data["rois"] = list(rois)
+    notes_data["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    # Update JSON payload
+    json_tag = f"<script id='report-notes-data' type='application/json'>{_json_for_script(notes_data)}</script>"
+    json_pattern = r"<script\s+id=['\"]report-notes-data['\"]\s+type=['\"]application/json['\"]>.*?</script>"
+    if re.search(json_pattern, content, re.DOTALL):
+        content = re.sub(json_pattern, lambda _m: json_tag, content, count=1, flags=re.DOTALL)
+
+    # Update rendered notes view & empty state
+    rendered_html = _render_markdown_safe(notes_data["main_notes"])
+    rendered_tag = (
+        f"<div id='notes-rendered-view' class='notes-rendered' "
+        f"style='display:{'block' if rendered_html else 'none'}'>{rendered_html}</div>"
+    )
+    content = re.sub(
+        r"<div\s+id=['\"]notes-rendered-view['\"][^>]*>.*?</div>",
+        lambda _m: rendered_tag,
+        content,
+        count=1,
+        flags=re.DOTALL,
+    )
+    empty_style = f"style='display:{'none' if rendered_html else 'flex'}'"
+    content = re.sub(
+        r"(<div\s+id=['\"]notes-empty-state['\"]\s+class=['\"]notes-empty['\"])\s+style=['\"][^'\"]*['\"]",
+        lambda m: f"{m.group(1)} {empty_style}",
+        content,
+        count=1,
+    )
+
+    # Update meta line
+    meta_inner = _format_notes_meta_html(
+        notes_data["author"], notes_data["revision"], notes_data["saved_at"]
+    )
+    meta_tag = (
+        f"<div id='notes-meta-line' class='notes-meta-line' "
+        f"style='display:{'flex' if meta_inner else 'none'}'>{meta_inner}</div>"
+    )
+    content = re.sub(
+        r"<div\s+id=['\"]notes-meta-line['\"][^>]*>.*?</div>",
+        lambda _m: meta_tag,
+        content,
+        count=1,
+        flags=re.DOTALL,
+    )
+
+    # Update title and heading if non-empty
+    if notes_data["title"]:
+        esc_title = _esc(notes_data["title"])
+        content = re.sub(
+            r"<title>.*?</title>",
+            lambda _m: f"<title>{esc_title}</title>",
+            content,
+            count=1,
+            flags=re.DOTALL,
+        )
+        content = re.sub(
+            r"<h1\s+id=['\"]report-title-heading['\"][^>]*>.*?</h1>",
+            lambda _m: f"<h1 id='report-title-heading' class='report-title'>{esc_title}</h1>",
+            content,
+            count=1,
+            flags=re.DOTALL,
+        )
+
+    _atomic_write_text(report_path, content)
+
+    if write_sidecar_md and notes_data["main_notes"].strip():
+        try:
+            sidecar_path = os.path.join(os.path.dirname(os.path.abspath(report_path)), "report_notes.md")
+            with open(sidecar_path, "w", encoding="utf-8") as sfh:
+                sfh.write(notes_data["main_notes"])
+        except Exception:
+            pass
+
+    return notes_data
+
+
+class ReportEditServer:
+    """Lightweight localhost HTTP server enabling zero-dialog HTML report saving."""
+
+    def __init__(self, on_saved=None):
+        self.token = secrets.token_urlsafe(24)
+        self.on_saved = on_saved
+        self._lock = threading.Lock()
+        self._reports = {}
+        self._path_to_id = {}
+        self._server = None
+        self._thread = None
+        self.port = None
+
+    def start(self):
+        """Start the daemon HTTP server on 127.0.0.1 with an ephemeral port."""
+        with self._lock:
+            if self._server is not None:
+                return self.port
+            owner = self
+
+            class _Handler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def _send_json(self, code, payload):
+                    data = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def _resolve(self, req_path):
+                    clean_path = req_path.split("?", 1)[0].split("#", 1)[0]
+                    parts = [p for p in clean_path.split("/") if p]
+                    if len(parts) < 3 or parts[0] != "r":
+                        return None, None
+                    rid = parts[1]
+                    rel = "/".join(parts[2:])
+                    with owner._lock:
+                        report_path = owner._reports.get(rid)
+                    if not report_path:
+                        return None, None
+                    return rid, (report_path, rel)
+
+                def do_GET(self):
+                    rid, resolved = self._resolve(self.path)
+                    if not resolved:
+                        self.send_error(404)
+                        return
+                    report_path, rel = resolved
+                    base_dir = os.path.dirname(os.path.abspath(report_path))
+                    target = os.path.abspath(os.path.join(base_dir, rel))
+                    try:
+                        if os.path.commonpath([base_dir, target]) != base_dir:
+                            self.send_error(403)
+                            return
+                    except ValueError:
+                        self.send_error(403)
+                        return
+                    if not os.path.isfile(target):
+                        self.send_error(404)
+                        return
+
+                    if target == os.path.abspath(report_path):
+                        try:
+                            with open(target, "r", encoding="utf-8") as fh:
+                                text = fh.read()
+                        except Exception:
+                            self.send_error(500)
+                            return
+                        text = re.sub(
+                            r"<meta\s+name=['\"]thermalsim-live-save['\"][^>]*>\s*",
+                            "",
+                            text,
+                            flags=re.IGNORECASE,
+                        )
+                        meta_tag = (
+                            f"<meta name='thermalsim-live-save' "
+                            f"content='/r/{_esc(rid)}/save' "
+                            f"data-token='{_esc(owner.token)}'>"
+                        )
+                        if "</head>" in text:
+                            text = text.replace("</head>", f"{meta_tag}</head>", 1)
+                        else:
+                            text = meta_tag + text
+                        data = text.encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+
+                    ctype, _ = mimetypes.guess_type(target)
+                    ctype = ctype or "application/octet-stream"
+                    try:
+                        with open(target, "rb") as fh:
+                            data = fh.read()
+                    except Exception:
+                        self.send_error(500)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def do_POST(self):
+                    rid, resolved = self._resolve(self.path)
+                    if not resolved:
+                        self._send_json(404, {"ok": False, "error": "Unknown report"})
+                        return
+                    report_path, rel = resolved
+                    if rel != "save":
+                        self._send_json(404, {"ok": False, "error": "Invalid endpoint"})
+                        return
+                    req_token = self.headers.get("X-ThermalSim-Token", "")
+                    if not secrets.compare_digest(req_token, owner.token):
+                        self._send_json(403, {"ok": False, "error": "Invalid token"})
+                        return
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                        return
+                    if length <= 0 or length > 64 * 1024 * 1024:
+                        self._send_json(400, {"ok": False, "error": "Invalid payload size"})
+                        return
+                    try:
+                        body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    except Exception:
+                        self._send_json(400, {"ok": False, "error": "Malformed JSON"})
+                        return
+                    out_html = body.get("html")
+                    notes = body.get("notes") if isinstance(body.get("notes"), dict) else {}
+                    if not isinstance(out_html, str) or not out_html.lstrip().startswith("<!DOCTYPE html>"):
+                        self._send_json(400, {"ok": False, "error": "Invalid HTML payload"})
+                        return
+
+                    out_html = re.sub(
+                        r"<meta\s+name=['\"]thermalsim-live-save['\"][^>]*>\s*",
+                        "",
+                        out_html,
+                        flags=re.IGNORECASE,
+                    )
+                    try:
+                        _atomic_write_text(report_path, out_html)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
+
+                    main_notes = str(notes.get("main_notes") or "")
+                    if main_notes.strip():
+                        try:
+                            sidecar = os.path.join(
+                                os.path.dirname(os.path.abspath(report_path)),
+                                "report_notes.md",
+                            )
+                            with open(sidecar, "w", encoding="utf-8") as sfh:
+                                sfh.write(main_notes)
+                        except Exception:
+                            pass
+
+                    if callable(owner.on_saved):
+                        try:
+                            owner.on_saved(report_path, notes)
+                        except Exception:
+                            pass
+
+                    self._send_json(200, {
+                        "ok": True,
+                        "saved_at": str(notes.get("saved_at") or ""),
+                        "path": report_path,
+                    })
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            self._server.daemon_threads = True
+            self.port = self._server.server_address[1]
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                name="ThermalSimReportEditServer",
+                daemon=True,
+            )
+            self._thread.start()
+            return self.port
+
+    def register_report(self, report_path):
+        """Register an HTML report and return its localhost edit URL."""
+        abs_path = os.path.abspath(report_path)
+        if self._server is None:
+            self.start()
+        with self._lock:
+            rid = self._path_to_id.get(abs_path)
+            if not rid:
+                rid = secrets.token_urlsafe(8)
+                self._path_to_id[abs_path] = rid
+                self._reports[rid] = abs_path
+        return f"http://127.0.0.1:{self.port}/r/{rid}/{os.path.basename(abs_path)}"
+
+    def stop(self):
+        """Stop the localhost server cleanly."""
+        with self._lock:
+            srv = self._server
+            self._server = None
+            self._thread = None
+            self.port = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+
+
 def write_html_report(
     settings,
     stack_info,
@@ -3007,6 +3519,8 @@ def write_html_report(
     report_notes=None,
     board_name=None,
     software_version=None,
+    report_author=None,
+    report_revision=None,
 ):
     """Generate an HTML report for the thermal simulation."""
     out_dir = out_dir or os.path.dirname(__file__)
@@ -3174,11 +3688,14 @@ def write_html_report(
     )
 
     # Section 2: Engineering Notes
+    author_text = str(report_author or "").strip()
+    revision_text = str(report_revision or "").strip()
     rendered_notes_html = _render_markdown_safe(initial_notes)
+    meta_line_html = _format_notes_meta_html(author_text, revision_text, "")
     notes_payload = {
         "title": title_text,
-        "author": "",
-        "revision": "",
+        "author": author_text,
+        "revision": revision_text,
         "main_notes": initial_notes,
         "section_notes": {},
         "rois": [],
@@ -3187,7 +3704,7 @@ def write_html_report(
     notes_section_html = (
         "<section id='sec-notes' class='section-card'>"
         + _section_header("Engineering Notes & Documentation")
-        + "<div id='notes-meta-line' class='notes-meta-line' style='display:none'></div>"
+        + f"<div id='notes-meta-line' class='notes-meta-line' style='display:{'flex' if meta_line_html else 'none'}'>{meta_line_html}</div>"
         + f"<div id='notes-rendered-view' class='notes-rendered' style='display:{'block' if rendered_notes_html else 'none'}'>{rendered_notes_html}</div>"
         + f"<div id='notes-empty-state' class='notes-empty' style='display:{'none' if rendered_notes_html else 'flex'}'>"
         "<span>No engineering notes recorded yet. Add design rationale, measurement comparisons, or sign-off notes directly here.</span>"
@@ -3216,6 +3733,7 @@ def write_html_report(
         "<span class='small'>Edits autosave in browser storage. Press Ctrl+S or click Save HTML once to link the file for dialog-free auto-save (Shift+Click / Ctrl+Shift+S for Save As).</span>"
         "<div style='display:flex;gap:8px'>"
         "<button id='notes-discard-btn' type='button' class='btn btn--sm'>Discard Draft</button>"
+        "<button id='notes-editor-save-btn' type='button' class='btn btn--sm'>Save</button>"
         "<button id='notes-done-btn' type='button' class='btn btn--sm btn--primary'>Done Editing</button>"
         "</div></div></div>"
         f"<script id='report-notes-data' type='application/json'>{_json_for_script(notes_payload)}</script>"
@@ -3331,6 +3849,8 @@ def write_html_report(
         "</div></div>"
     )
 
+    toast_html = "<div id='report-toast' class='report-toast' role='status' aria-live='polite'></div>"
+
     html_body = (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
@@ -3339,7 +3859,7 @@ def write_html_report(
         f"{header_html}{nav_html}{summary_html}{notes_section_html}"
         f"{results_overview_html}{interactive_results_html}{thermal_html}"
         f"{electrical_html}{setup_html}{diagnostics_html}"
-        f"</div>{lightbox_html}{REPORT_SCRIPT}</body></html>"
+        f"</div>{lightbox_html}{toast_html}{REPORT_SCRIPT}</body></html>"
     )
 
     try:

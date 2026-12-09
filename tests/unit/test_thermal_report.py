@@ -1947,3 +1947,78 @@ class TestReportOverhaulAndDocumentation:
             custom_html = f.read()
         assert "<td>Custom stackup override</td><td>Yes</td>" in custom_html
         assert "Custom Stackup</span>" in custom_html
+
+    def test_extract_and_patch_report_notes_preserves_rois(self, temp_dir):
+        """extract_report_notes and patch_report_notes update notes in-place and preserve ROIs."""
+        from ThermalSim.thermal_report import extract_report_notes, patch_report_notes
+
+        base = self._base_kwargs(temp_dir)
+        out = write_html_report(
+            **base,
+            report_title="Orig Title",
+            report_author="A. Eng",
+            report_revision="v1",
+            report_notes="Initial body",
+        )
+        assert "A. Eng" in open(out, encoding="utf-8").read()
+        assert "v1" in open(out, encoding="utf-8").read()
+
+        sample_rois = [{"id": 1, "label": "IC1", "col0": 0, "row0": 0, "col1": 2, "row1": 2, "mode": "all_layers", "layerIndex": None}]
+        updated = patch_report_notes(
+            out,
+            title="Patched Title",
+            author="B. Eng",
+            revision="v2",
+            main_notes="## Patched\n- Item 1",
+            rois=sample_rois,
+        )
+        assert updated["title"] == "Patched Title"
+        assert updated["saved_at"]
+
+        # Subsequent patch without rois preserves existing rois
+        updated2 = patch_report_notes(out, main_notes="## Patched Again\n- Item 2")
+        assert updated2["rois"] == sample_rois
+        assert updated2["author"] == "B. Eng"
+
+        extracted = extract_report_notes(out)
+        assert extracted["rois"] == sample_rois
+        assert "Patched Again" in extracted["main_notes"]
+        assert os.path.isfile(os.path.join(temp_dir, "report_notes.md"))
+
+    def test_report_edit_server_get_post_auth_and_traversal(self, temp_dir):
+        """ReportEditServer injects live-save meta, validates token on POST /save, and blocks traversal."""
+        import urllib.request
+        import urllib.error
+        from ThermalSim.thermal_report import ReportEditServer
+
+        out = write_html_report(**self._base_kwargs(temp_dir), report_notes="Before edit")
+        saved_callbacks = []
+        srv = ReportEditServer(on_saved=lambda p, n: saved_callbacks.append((p, n)))
+        try:
+            url = srv.register_report(out)
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                served_html = resp.read().decode("utf-8")
+            assert "thermalsim-live-save" in served_html
+            assert srv.token in served_html
+
+            save_url = url.rsplit("/", 1)[0] + "/save"
+            new_html = "<!DOCTYPE html><html><head></head><body><p>After edit</p></body></html>"
+            body = json.dumps({"html": new_html, "notes": {"main_notes": "After edit", "saved_at": "2026-12-09 19:00"}}).encode("utf-8")
+
+            # Missing/bad token rejected with 403
+            bad_req = urllib.request.Request(save_url, data=body, method="POST", headers={"Content-Type": "application/json", "X-ThermalSim-Token": "wrong"})
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(bad_req, timeout=5)
+            assert exc_info.value.code == 403
+
+            # Valid token saves atomically and strips live-save meta
+            ok_req = urllib.request.Request(save_url, data=body, method="POST", headers={"Content-Type": "application/json", "X-ThermalSim-Token": srv.token})
+            with urllib.request.urlopen(ok_req, timeout=5) as resp:
+                res_json = json.loads(resp.read().decode("utf-8"))
+            assert res_json["ok"] is True
+            assert len(saved_callbacks) == 1
+            on_disk = open(out, encoding="utf-8").read()
+            assert "After edit" in on_disk
+            assert "thermalsim-live-save" not in on_disk
+        finally:
+            srv.stop()

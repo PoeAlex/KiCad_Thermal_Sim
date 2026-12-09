@@ -104,7 +104,14 @@ class _WxMock:
     class Panel:
         def __init__(self, parent, **kwargs):
             self._shown = True
+            self._enabled = True
             self._tooltip = ""
+
+        def Enable(self, enable=True):
+            self._enabled = bool(enable)
+
+        def IsEnabled(self):
+            return self._enabled
 
         def SetSizer(self, sizer):
             pass
@@ -139,10 +146,17 @@ class _WxMock:
     class Notebook:
         def __init__(self, parent, **kwargs):
             self._pages = []
+            self._selection = 0
             self._tooltip = ""
 
         def AddPage(self, page, caption):
             self._pages.append((page, caption))
+
+        def GetSelection(self):
+            return self._selection
+
+        def SetSelection(self, idx):
+            self._selection = int(idx)
 
         def SetToolTip(self, tip):
             self._tooltip = str(tip or "")
@@ -215,6 +229,7 @@ class _WxMock:
     class TextCtrl:
         def __init__(self, parent, value="", style=0, **kwargs):
             self._value = value
+            self._enabled = True
             self._tooltip = ""
 
         def GetValue(self):
@@ -227,7 +242,10 @@ class _WxMock:
             self._value += str(text)
 
         def Enable(self, enable=True):
-            pass
+            self._enabled = bool(enable)
+
+        def IsEnabled(self):
+            return self._enabled
 
         def SetMinSize(self, size):
             pass
