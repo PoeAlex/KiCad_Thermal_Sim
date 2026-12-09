@@ -1249,7 +1249,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             board_size_mm=(w_mm, h_mm),
             defer_initial_preflight=True,
             stackup_thickness_mm=stackup_thickness_mm,
-            optional_kwargs={"board_pads": board_pads},
+            optional_kwargs={"board_pads": board_pads, "stack_info": stack_info},
         )
         self.settings_dialog = dlg
         self._close_startup_progress()

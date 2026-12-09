@@ -2979,6 +2979,7 @@ def write_html_report(
     thickness_summary_rows = [
         ("Board thickness (stackup)", _fmt(board_thick_mm, " mm")),
         ("Total thickness used", _fmt(total_thick_mm, " mm")),
+        ("Custom stackup override", "Yes" if stackup_derived.get("custom_stackup_used") else "No"),
         ("Uniform gap fallback used", str(bool(gap_fallback_used))),
         ("Layer names", ", ".join(layer_names) if layer_names else "n/a"),
     ]

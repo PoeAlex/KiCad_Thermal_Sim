@@ -124,6 +124,18 @@ class _WxMock:
         def Layout(self):
             pass
 
+    class ScrolledWindow(Panel):
+        def __init__(self, parent, **kwargs):
+            super().__init__(parent, **kwargs)
+            self._scroll_rate = (0, 0)
+            self._fit_inside_called = False
+
+        def SetScrollRate(self, xstep, ystep):
+            self._scroll_rate = (int(xstep), int(ystep))
+
+        def FitInside(self):
+            self._fit_inside_called = True
+
     class Notebook:
         def __init__(self, parent, **kwargs):
             self._pages = []
@@ -444,6 +456,7 @@ class _WxMock:
             self._expanded = False
             self._pane = _WxMock.Panel(parent)
             self._tooltip = ""
+            self._bindings = {}
 
         def SetToolTip(self, tip):
             self._tooltip = str(tip or "")
@@ -464,7 +477,7 @@ class _WxMock:
             return self._expanded
 
         def Bind(self, event, handler):
-            pass
+            self._bindings[event] = handler
 
     class MenuItem:
         def __init__(self, label=""):
@@ -524,6 +537,11 @@ class _WxMock:
     TE_MULTILINE = 0x01
     TE_READONLY = 0x02
     TE_DONTWRAP = 0x04
+    HSCROLL = 0x40000000
+    VSCROLL = 0x80000000
+    CP_DEFAULT_STYLE = 0x01
+    CP_NO_TLW_RESIZE = 0x02
+    FONTFAMILY_TELETYPE = 75
     ALIGN_CENTER_VERTICAL = 0x08
     ALIGN_RIGHT = 0x10
     LI_HORIZONTAL = 0

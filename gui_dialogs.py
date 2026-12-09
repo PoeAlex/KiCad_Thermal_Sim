@@ -8,6 +8,7 @@ persistent board context, preflight status, and result actions.
 
 import copy
 import json
+import math
 import os
 import wx
 
@@ -26,7 +27,11 @@ except ImportError:
 
 # Tooltip text for every control, keyed by internal name
 TOOLTIP_TEXTS = {
-    'stackup': "Read-only stackup parsed from your .kicad_pcb file.",
+    'stackup': "Effective PCB layer stackup used for thermal and electrical simulation.",
+    'stackup_override': "Enable custom copper and dielectric thicknesses to override the detected board stackup.",
+    'stackup_reset': "Reset custom copper and dielectric thicknesses back to the detected board stackup.",
+    'stackup_copper': "Copper foil thickness in micrometers (um) for this layer (35 um = 1 oz).",
+    'stackup_gap': "Dielectric thickness in micrometers (um) between these adjacent copper layers.",
     'pads': "Pads selected when the dialog opened. Use Heat Sources and Current Heating to choose simulation roles.",
     'power': "Heat dissipation for power pads in Watts. Single value, comma-separated values, or PWL file path.",
     'power_pads': "Pads used for manual heat dissipation. This list is independent from current-path terminals.",
@@ -994,6 +999,152 @@ class PadPickerDialog(wx.Dialog):
         ]
 
 
+def extract_board_stackup_defaults(
+    layer_names,
+    stack_info=None,
+    stackup_thickness_mm=None,
+    fallback_thick_mm=1.6,
+):
+    """Extract per-layer copper and dielectric thicknesses in um from ``stack_info``."""
+    names = [str(n) for n in (layer_names or [])]
+    info = stack_info if isinstance(stack_info, dict) else {}
+    has_error = bool(info.get("error"))
+    stack_copper = info.get("copper", []) if not has_error else []
+    if not isinstance(stack_copper, list):
+        stack_copper = []
+    stack_gaps = info.get("dielectric_gaps_mm", []) if not has_error else []
+    if not isinstance(stack_gaps, list):
+        stack_gaps = []
+
+    raw_bt = info.get("board_thickness_mm") if not has_error else None
+    board_thickness_mm = None
+    for cand in (raw_bt, stackup_thickness_mm):
+        try:
+            val = float(cand)
+            if math.isfinite(val) and val > 0.0:
+                board_thickness_mm = val
+                break
+        except (TypeError, ValueError):
+            continue
+
+    by_name = {}
+    by_name_ci = {}
+    for entry in stack_copper:
+        if not isinstance(entry, dict):
+            continue
+        th = entry.get("thickness_mm")
+        try:
+            th_val = float(th)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(th_val) and th_val > 0.0):
+            continue
+        ename = str(entry.get("name") or "")
+        if ename:
+            by_name[ename] = th_val
+            by_name_ci[ename.upper()] = th_val
+
+    copper_um = []
+    has_copper_data = False
+    for idx, name in enumerate(names):
+        th_mm = by_name.get(name)
+        if th_mm is None:
+            th_mm = by_name_ci.get(name.upper())
+        if th_mm is None and len(stack_copper) == len(names):
+            entry = stack_copper[idx]
+            if isinstance(entry, dict):
+                try:
+                    cand = float(entry.get("thickness_mm"))
+                    if math.isfinite(cand) and cand > 0.0:
+                        th_mm = cand
+                except (TypeError, ValueError):
+                    pass
+        if th_mm is not None and math.isfinite(th_mm) and th_mm > 0.0:
+            copper_um.append(float(th_mm) * 1000.0)
+            has_copper_data = True
+        else:
+            copper_um.append(35.0)
+
+    num_gaps = max(0, len(names) - 1)
+    gaps_um = []
+    has_gap_data = False
+    if num_gaps > 0:
+        if len(stack_gaps) == num_gaps:
+            parsed = []
+            valid = True
+            for g in stack_gaps:
+                try:
+                    g_val = float(g)
+                except (TypeError, ValueError):
+                    valid = False
+                    break
+                if not (math.isfinite(g_val) and g_val > 0.0):
+                    valid = False
+                    break
+                parsed.append(g_val * 1000.0)
+            if valid:
+                gaps_um = parsed
+                has_gap_data = True
+
+        if not gaps_um:
+            total_mm = (
+                board_thickness_mm
+                if board_thickness_mm is not None
+                else float(fallback_thick_mm or 1.6)
+            )
+            fb_um = (total_mm / float(max(1, num_gaps))) * 1000.0
+            gaps_um = [fb_um] * num_gaps
+
+    has_board_stackup = bool(
+        info
+        and not has_error
+        and (has_copper_data or has_gap_data or board_thickness_mm is not None)
+    )
+    return {
+        "copper_um": copper_um,
+        "gaps_um": gaps_um,
+        "has_board_stackup": has_board_stackup,
+        "board_thickness_mm": board_thickness_mm,
+    }
+
+
+def format_effective_stackup_report(
+    layer_names,
+    copper_um,
+    gaps_um,
+    override_enabled=False,
+    base_details="",
+    fallback_thick_mm=1.6,
+):
+    """Format human-readable stackup summary reflecting any custom override."""
+    if not override_enabled and base_details:
+        return str(base_details)
+    names = [str(n) for n in (layer_names or [])]
+    cu_list = [float(v) for v in (copper_um or [])]
+    gap_list = [float(g) for g in (gaps_um or [])]
+    lines = []
+    if override_enabled:
+        lines.append("[Custom stackup override active]")
+    if gap_list:
+        total_mm = (sum(cu_list) + sum(gap_list)) * 1e-3
+    else:
+        total_mm = float(fallback_thick_mm or 1.6)
+    lines.append(f"Effective total thickness: {total_mm:.3f} mm")
+    if names and cu_list:
+        lines.append("Copper layers (top->bottom):")
+        for idx, name in enumerate(names):
+            um_val = cu_list[idx] if idx < len(cu_list) else 35.0
+            oz_val = um_val / 35.0
+            lines.append(f"  {name:<10s}  {um_val:6.1f} um  ({oz_val:.2f} oz)")
+    if names and gap_list:
+        lines.append("Dielectric gaps between copper layers:")
+        for idx, g_um in enumerate(gap_list):
+            src = names[idx] if idx < len(names) else f"L{idx}"
+            dst = names[idx + 1] if (idx + 1) < len(names) else f"L{idx + 1}"
+            lines.append(f"  {src} -> {dst}: {g_um:.1f} um")
+    return "\n".join(lines)
+
+
 class SettingsDialog(wx.Dialog):
     """
     Dialog for configuring thermal simulation parameters.
@@ -1056,6 +1207,7 @@ class SettingsDialog(wx.Dialog):
         defer_initial_preflight=False,
         stackup_thickness_mm=None,
         board_pads=None,
+        stack_info=None,
     ):
         dialog_style = (
             getattr(wx, "DEFAULT_DIALOG_STYLE", 0)
@@ -1071,6 +1223,13 @@ class SettingsDialog(wx.Dialog):
         except (TypeError, ValueError):
             stack_th = None
         self.stackup_thickness_mm = stack_th if (stack_th is not None and stack_th > 0.0) else None
+        self._base_stackup_details = str(stackup_details or "")
+        self.stack_info = stack_info if isinstance(stack_info, dict) else {}
+        self._board_stackup_defaults = extract_board_stackup_defaults(
+            layer_names,
+            stack_info=self.stack_info,
+            stackup_thickness_mm=self.stackup_thickness_mm,
+        )
         self.preview_callback = preview_callback
         self.selection_provider = selection_provider
         self.run_callback = run_callback
@@ -1126,7 +1285,7 @@ class SettingsDialog(wx.Dialog):
         self.notebook = wx.Notebook(self)
 
         # Tab 1: Simulation
-        self.tab_sim = wx.Panel(self.notebook)
+        self.tab_sim = self._create_scrolled_tab(self.notebook)
         self._build_simulation_tab(
             self.tab_sim, layer_names, stackup_details,
             pad_names, suggested_res, default_output_dir
@@ -1143,8 +1302,13 @@ class SettingsDialog(wx.Dialog):
         self._build_current_tab(self.tab_current)
         self.notebook.AddPage(self.tab_current, "Current Heating")
 
-        # Tab 4: Advanced
-        self.tab_adv = wx.Panel(self.notebook)
+        # Tab 4: Stackup
+        self.tab_stackup = self._create_scrolled_tab(self.notebook)
+        self._build_stackup_tab(self.tab_stackup)
+        self.notebook.AddPage(self.tab_stackup, "Stackup")
+
+        # Tab 5: Advanced
+        self.tab_adv = self._create_scrolled_tab(self.notebook)
         self._build_advanced_tab(self.tab_adv)
         self.notebook.AddPage(self.tab_adv, "Advanced")
 
@@ -1245,6 +1409,7 @@ class SettingsDialog(wx.Dialog):
             self.power_pads = prepare_power_pads(self.initial_power_pads, self.power_input.GetValue())
             self._render_power_pads()
             self._render_current_flows()
+            self._apply_stackup_controls(refresh_preflight=False)
         self._bind_estimate_controls()
         self._refresh_context_summary()
         if defer_initial_preflight:
@@ -1268,24 +1433,35 @@ class SettingsDialog(wx.Dialog):
         sizer = wx.BoxSizer(wx.VERTICAL)
 
         # Board detail stays available without dominating the page.
-        self.board_details = wx.CollapsiblePane(panel, label="Board details")
+        cp_style = getattr(wx, "CP_DEFAULT_STYLE", 0) | getattr(wx, "CP_NO_TLW_RESIZE", 0)
+        self.board_details = wx.CollapsiblePane(panel, label="Board details", style=cp_style)
         self.board_details.SetToolTip(TOOLTIP_TEXTS['board_details'])
+        pane_event = getattr(wx, "EVT_COLLAPSIBLEPANE_CHANGED", None)
+        if pane_event is not None:
+            self.board_details.Bind(pane_event, self._on_overview_pane_changed)
         details_panel = self.board_details.GetPane()
         details_sizer = wx.BoxSizer(wx.VERTICAL)
+        te_style = (
+            wx.TE_MULTILINE
+            | wx.TE_READONLY
+            | wx.TE_DONTWRAP
+            | getattr(wx, "HSCROLL", 0)
+        )
         self.txt_stackup = wx.TextCtrl(
             details_panel, value=stackup_details or "No stackup details available.",
-            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP
+            style=te_style,
         )
-        self.txt_stackup.SetMinSize((-1, 80))
+        self.txt_stackup.SetMinSize((-1, 140))
+        self._apply_monospace_font(self.txt_stackup)
         self.txt_stackup.SetToolTip(TOOLTIP_TEXTS['stackup'])
-        details_sizer.Add(self.txt_stackup, 0, wx.EXPAND | wx.BOTTOM, 6)
+        details_sizer.Add(self.txt_stackup, 1, wx.EXPAND | wx.BOTTOM, 6)
         pad_lines = pad_names if isinstance(pad_names, (list, tuple)) else []
         pad_text = "\n".join(str(x) for x in pad_lines)
         self.txt_pads = wx.TextCtrl(
             details_panel, value=pad_text or "No pads were selected when the dialog opened.",
-            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP
+            style=te_style,
         )
-        self.txt_pads.SetMinSize((-1, 60))
+        self.txt_pads.SetMinSize((-1, 80))
         self.txt_pads.SetToolTip(TOOLTIP_TEXTS['pads'])
         details_sizer.Add(self.txt_pads, 0, wx.EXPAND)
         details_panel.SetSizer(details_sizer)
@@ -1461,9 +1637,10 @@ class SettingsDialog(wx.Dialog):
     def _build_advanced_tab(self, panel):
         """Build the Advanced tab contents."""
         sizer = wx.BoxSizer(wx.VERTICAL)
+        cp_style = getattr(wx, "CP_DEFAULT_STYLE", 0) | getattr(wx, "CP_NO_TLW_RESIZE", 0)
 
         # --- Geometry Filters ---
-        self.geometry_pane = wx.CollapsiblePane(panel, label="Geometry")
+        self.geometry_pane = wx.CollapsiblePane(panel, label="Geometry", style=cp_style)
         self.geometry_pane.SetToolTip(TOOLTIP_TEXTS['geometry_pane'])
         self.geometry_pane.Expand()
         filter_panel = self.geometry_pane.GetPane()
@@ -1498,7 +1675,7 @@ class SettingsDialog(wx.Dialog):
         sizer.Add(self.geometry_pane, 0, wx.EXPAND | wx.ALL, 5)
 
         # --- Thermal Pad ---
-        self.thermal_pad_pane = wx.CollapsiblePane(panel, label="Thermal Pad (User.Eco1)")
+        self.thermal_pad_pane = wx.CollapsiblePane(panel, label="Thermal Pad (User.Eco1)", style=cp_style)
         self.thermal_pad_pane.SetToolTip(TOOLTIP_TEXTS['thermal_pad_pane'])
         pad_panel = self.thermal_pad_pane.GetPane()
         box_pad = wx.BoxSizer(wx.VERTICAL)
@@ -1622,7 +1799,7 @@ class SettingsDialog(wx.Dialog):
         sizer.Add(self.thermal_pad_pane, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 
         # --- Solver ---
-        self.solver_pane = wx.CollapsiblePane(panel, label="Solver")
+        self.solver_pane = wx.CollapsiblePane(panel, label="Solver", style=cp_style)
         self.solver_pane.SetToolTip(TOOLTIP_TEXTS['solver_pane'])
         solver_panel = self.solver_pane.GetPane()
         box_solver = wx.BoxSizer(wx.VERTICAL)
@@ -1897,6 +2074,237 @@ class SettingsDialog(wx.Dialog):
         }
         return side_box
 
+    def _create_scrolled_tab(self, parent):
+        """Return a vertically scrollable tab container when supported by wx."""
+        if hasattr(wx, "ScrolledWindow"):
+            win = wx.ScrolledWindow(parent, style=getattr(wx, "VSCROLL", 0))
+            if hasattr(win, "SetScrollRate"):
+                win.SetScrollRate(0, 12)
+            return win
+        return wx.Panel(parent)
+
+    @staticmethod
+    def _apply_monospace_font(ctrl):
+        """Apply a fixed-width font to a text control when available."""
+        try:
+            font = ctrl.GetFont()
+            if hasattr(wx, "FONTFAMILY_TELETYPE") and hasattr(font, "SetFamily"):
+                font.SetFamily(wx.FONTFAMILY_TELETYPE)
+                ctrl.SetFont(font)
+        except Exception:
+            pass
+
+    def _build_stackup_tab(self, panel):
+        """Build the editable PCB Stackup tab (defaults from board, optional override)."""
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        top_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.chk_custom_stackup = wx.CheckBox(
+            panel, label="Override board stackup (custom thicknesses)"
+        )
+        self.chk_custom_stackup.SetValue(False)
+        self.chk_custom_stackup.SetToolTip(TOOLTIP_TEXTS['stackup_override'])
+        self.chk_custom_stackup.Bind(wx.EVT_CHECKBOX, self._on_custom_stackup_toggle)
+        top_row.Add(self.chk_custom_stackup, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+
+        self.btn_reset_stackup = wx.Button(panel, label="Reset to board")
+        self.btn_reset_stackup.SetToolTip(TOOLTIP_TEXTS['stackup_reset'])
+        self.btn_reset_stackup.Bind(wx.EVT_BUTTON, self._on_reset_stackup)
+        self.btn_reset_stackup.Enable(False)
+        top_row.Add(self.btn_reset_stackup, 0, wx.ALIGN_CENTER_VERTICAL)
+        sizer.Add(top_row, 0, wx.EXPAND | wx.ALL, 8)
+
+        has_board = bool(self._board_stackup_defaults.get("has_board_stackup"))
+        src_msg = (
+            "Defaults loaded from the board stackup (KiCad / IPC-2581)."
+            if has_board
+            else "No detailed board stackup found; using standard PCB fallback defaults."
+        )
+        self.lbl_stackup_source = wx.StaticText(panel, label=src_msg)
+        sizer.Add(self.lbl_stackup_source, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        self.lbl_stackup_effective = wx.StaticText(panel, label="")
+        try:
+            eff_font = self.lbl_stackup_effective.GetFont()
+            eff_font.SetWeight(wx.FONTWEIGHT_BOLD)
+            self.lbl_stackup_effective.SetFont(eff_font)
+        except Exception:
+            pass
+        sizer.Add(self.lbl_stackup_effective, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+        stack_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Layer Stack (top -> bottom)")
+        stack_parent = stack_box.GetStaticBox()
+
+        self.stackup_copper_inputs = []
+        self.stackup_copper_oz_labels = []
+        self.stackup_gap_inputs = []
+
+        cu_defaults = list(self._board_stackup_defaults.get("copper_um") or [])
+        gap_defaults = list(self._board_stackup_defaults.get("gaps_um") or [])
+
+        spin_double_event = getattr(wx, "EVT_SPINCTRLDOUBLE", None)
+        focus_event = getattr(wx, "EVT_KILL_FOCUS", None)
+
+        for idx, lname in enumerate(self.layer_names):
+            cu_val = cu_defaults[idx] if idx < len(cu_defaults) else 35.0
+            cu_row = wx.BoxSizer(wx.HORIZONTAL)
+            cu_lbl = wx.StaticText(
+                stack_parent, label=f"Copper: {lname}", size=(190, -1)
+            )
+            cu_spin = wx.SpinCtrlDouble(
+                stack_parent,
+                value=f"{cu_val:.1f}",
+                min=1.0,
+                max=2000.0,
+                inc=17.5,
+            )
+            cu_spin.SetDigits(1)
+            cu_spin.SetToolTip(TOOLTIP_TEXTS['stackup_copper'])
+            cu_spin.Enable(False)
+            if spin_double_event is not None and hasattr(cu_spin, "Bind"):
+                cu_spin.Bind(spin_double_event, self._on_stackup_value_changed)
+            if focus_event is not None and hasattr(cu_spin, "Bind"):
+                cu_spin.Bind(focus_event, self._on_stackup_value_changed)
+            oz_lbl = wx.StaticText(
+                stack_parent, label=f"({cu_val / 35.0:.2f} oz)", size=(72, -1)
+            )
+            cu_row.Add(cu_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            cu_row.Add(cu_spin, 1, wx.EXPAND | wx.RIGHT, 6)
+            cu_row.Add(
+                wx.StaticText(stack_parent, label="um"),
+                0,
+                wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+                6,
+            )
+            cu_row.Add(oz_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+            stack_box.Add(cu_row, 0, wx.EXPAND | wx.ALL, 3)
+            self.stackup_copper_inputs.append(cu_spin)
+            self.stackup_copper_oz_labels.append(oz_lbl)
+
+            if idx < len(self.layer_names) - 1:
+                next_name = self.layer_names[idx + 1]
+                gap_val = gap_defaults[idx] if idx < len(gap_defaults) else 1530.0
+                gap_row = wx.BoxSizer(wx.HORIZONTAL)
+                gap_lbl = wx.StaticText(
+                    stack_parent,
+                    label=f"Dielectric: {lname} -> {next_name}",
+                    size=(190, -1),
+                )
+                gap_spin = wx.SpinCtrlDouble(
+                    stack_parent,
+                    value=f"{gap_val:.1f}",
+                    min=1.0,
+                    max=20000.0,
+                    inc=50.0,
+                )
+                gap_spin.SetDigits(1)
+                gap_spin.SetToolTip(TOOLTIP_TEXTS['stackup_gap'])
+                gap_spin.Enable(False)
+                if spin_double_event is not None and hasattr(gap_spin, "Bind"):
+                    gap_spin.Bind(spin_double_event, self._on_stackup_value_changed)
+                if focus_event is not None and hasattr(gap_spin, "Bind"):
+                    gap_spin.Bind(focus_event, self._on_stackup_value_changed)
+                gap_row.Add(gap_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+                gap_row.Add(gap_spin, 1, wx.EXPAND | wx.RIGHT, 6)
+                gap_row.Add(
+                    wx.StaticText(stack_parent, label="um"),
+                    0,
+                    wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+                    78,
+                )
+                stack_box.Add(gap_row, 0, wx.EXPAND | wx.ALL, 3)
+                self.stackup_gap_inputs.append(gap_spin)
+
+        sizer.Add(stack_box, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        panel.SetSizer(sizer)
+        if hasattr(panel, "FitInside"):
+            panel.FitInside()
+
+    def _apply_stackup_controls(self, refresh_preflight=False):
+        """Sync stackup input enablement, readouts, thick_input, and summary text."""
+        enabled = bool(self.chk_custom_stackup.GetValue())
+        cu_vals = []
+        for idx, ctrl in enumerate(self.stackup_copper_inputs):
+            ctrl.Enable(enabled)
+            val = float(ctrl.GetValue())
+            cu_vals.append(val)
+            if idx < len(self.stackup_copper_oz_labels):
+                self.stackup_copper_oz_labels[idx].SetLabel(f"({val / 35.0:.2f} oz)")
+
+        gap_vals = []
+        for ctrl in self.stackup_gap_inputs:
+            ctrl.Enable(enabled)
+            gap_vals.append(float(ctrl.GetValue()))
+
+        if hasattr(self, "btn_reset_stackup"):
+            self.btn_reset_stackup.Enable(enabled)
+
+        cu_sum_um = sum(cu_vals)
+        gap_sum_um = sum(gap_vals)
+        if gap_vals:
+            effective_total_mm = (cu_sum_um + gap_sum_um) * 1e-3
+        elif self.stackup_thickness_mm is not None:
+            effective_total_mm = float(self.stackup_thickness_mm)
+        else:
+            effective_total_mm = float(self.thick_input.GetValue())
+
+        mode_tag = "[Custom override]" if enabled else "[Board default]"
+        if hasattr(self, "lbl_stackup_effective"):
+            self.lbl_stackup_effective.SetLabel(
+                f"Effective total: {effective_total_mm:.3f} mm "
+                f"(Cu: {cu_sum_um:.1f} um, Dielectric: {gap_sum_um:.1f} um) {mode_tag}"
+            )
+
+        if hasattr(self, "thick_input"):
+            if enabled:
+                self.thick_input.SetValue(effective_total_mm)
+                self.thick_input.Enable(False)
+            elif self.stackup_thickness_mm is not None:
+                self.thick_input.SetValue(self.stackup_thickness_mm)
+                self.thick_input.Enable(False)
+            else:
+                self.thick_input.Enable(True)
+
+        if hasattr(self, "txt_stackup"):
+            self.txt_stackup.SetValue(
+                format_effective_stackup_report(
+                    self.layer_names,
+                    cu_vals,
+                    gap_vals,
+                    override_enabled=enabled,
+                    base_details=self._base_stackup_details,
+                    fallback_thick_mm=effective_total_mm,
+                )
+            )
+
+        self._refresh_context_summary()
+        if refresh_preflight:
+            self._schedule_preflight_refresh()
+
+    def _on_custom_stackup_toggle(self, event):
+        """Handle toggling of the custom stackup override checkbox."""
+        _ = event
+        self._apply_stackup_controls(refresh_preflight=True)
+
+    def _on_reset_stackup(self, event):
+        """Reset custom stackup controls back to detected board defaults."""
+        _ = event
+        cu_defaults = list(self._board_stackup_defaults.get("copper_um") or [])
+        gap_defaults = list(self._board_stackup_defaults.get("gaps_um") or [])
+        for idx, ctrl in enumerate(self.stackup_copper_inputs):
+            ctrl.SetValue(cu_defaults[idx] if idx < len(cu_defaults) else 35.0)
+        for idx, ctrl in enumerate(self.stackup_gap_inputs):
+            ctrl.SetValue(gap_defaults[idx] if idx < len(gap_defaults) else 1530.0)
+        self._apply_stackup_controls(refresh_preflight=True)
+
+    def _on_stackup_value_changed(self, event):
+        """Update live stackup totals and preflight when a thickness spinner changes."""
+        self._apply_stackup_controls(refresh_preflight=True)
+        try:
+            event.Skip()
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     # Helper: add spinner fields
     # ------------------------------------------------------------------
@@ -2057,7 +2465,7 @@ class SettingsDialog(wx.Dialog):
             wx.MessageBox("No valid ThermalSim settings found in this file.", "ThermalSim")
             return
 
-        self._apply_defaults(settings)
+        self._apply_defaults(settings, from_file=True)
         wx.MessageBox("Settings loaded.", "ThermalSim")
 
     def _on_save_settings(self, event):
@@ -2471,10 +2879,29 @@ class SettingsDialog(wx.Dialog):
         except Exception:
             pass
 
+    def _on_overview_pane_changed(self, event):
+        """Relayout the Overview tab when Board details is expanded or collapsed."""
+        _ = event
+        try:
+            self.board_details.GetPane().Layout()
+        except Exception:
+            pass
+        try:
+            if hasattr(self.tab_sim, "FitInside"):
+                self.tab_sim.FitInside()
+            self.tab_sim.Layout()
+            self.Layout()
+        except Exception:
+            pass
+
     def _on_advanced_pane_changed(self, event):
         """Relayout the Advanced tab when a native pane is expanded."""
+        _ = event
         try:
+            if hasattr(self.tab_adv, "FitInside"):
+                self.tab_adv.FitInside()
             self.tab_adv.Layout()
+            self.Layout()
         except Exception:
             pass
 
@@ -2816,7 +3243,12 @@ class SettingsDialog(wx.Dialog):
                 current_text = "Current heating on / balanced"
         else:
             current_text = "Current heating on / no flows"
-        self.lbl_context.SetLabel(f"{power_text} / {current_text}")
+        stackup_suffix = (
+            " / Custom stackup"
+            if hasattr(self, "chk_custom_stackup") and self.chk_custom_stackup.GetValue()
+            else ""
+        )
+        self.lbl_context.SetLabel(f"{power_text} / {current_text}{stackup_suffix}")
         if hasattr(self, "lbl_heat_summary"):
             self.lbl_heat_summary.SetLabel(power_text)
 
@@ -3263,11 +3695,15 @@ class SettingsDialog(wx.Dialog):
                 'current_enabled': self.chk_current_enabled.GetValue(),
                 'current_flows': current_flows,
                 'current_groups': current_groups,
+                'stackup_override_enabled': bool(self.chk_custom_stackup.GetValue()),
+                'stackup_copper_um': [float(ctrl.GetValue()) for ctrl in self.stackup_copper_inputs],
+                'stackup_dielectric_gaps_um': [float(ctrl.GetValue()) for ctrl in self.stackup_gap_inputs],
+                'stackup_override_board': self.board_name if self.chk_custom_stackup.GetValue() else '',
             }
         except ValueError:
             return None
 
-    def _apply_defaults(self, defaults):
+    def _apply_defaults(self, defaults, from_file=False):
         """
         Apply default values to dialog controls.
 
@@ -3450,6 +3886,52 @@ class SettingsDialog(wx.Dialog):
             self.current_flow_index = 0 if self.current_flows else -1
             self.current_group_index = 0 if self.current_groups else -1
             self._render_current_flows()
+
+            cu_defaults = list(self._board_stackup_defaults.get("copper_um") or [])
+            gap_defaults = list(self._board_stackup_defaults.get("gaps_um") or [])
+            for idx, ctrl in enumerate(self.stackup_copper_inputs):
+                ctrl.SetValue(cu_defaults[idx] if idx < len(cu_defaults) else 35.0)
+            for idx, ctrl in enumerate(self.stackup_gap_inputs):
+                ctrl.SetValue(gap_defaults[idx] if idx < len(gap_defaults) else 1530.0)
+
+            override_board = str(defaults.get("stackup_override_board") or "")
+            board_matches = bool(from_file or not override_board or override_board == self.board_name)
+            raw_cu_um = defaults.get("stackup_copper_um")
+            raw_gaps_um = defaults.get("stackup_dielectric_gaps_um")
+            cu_valid = (
+                isinstance(raw_cu_um, (list, tuple))
+                and len(raw_cu_um) == len(self.stackup_copper_inputs)
+                and all(
+                    isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0
+                    for v in raw_cu_um
+                )
+            )
+            gaps_valid = (
+                len(self.stackup_gap_inputs) == 0
+                or (
+                    isinstance(raw_gaps_um, (list, tuple))
+                    and len(raw_gaps_um) == len(self.stackup_gap_inputs)
+                    and all(
+                        isinstance(g, (int, float)) and math.isfinite(float(g)) and float(g) > 0.0
+                        for g in raw_gaps_um
+                    )
+                )
+            )
+            if (
+                bool(defaults.get("stackup_override_enabled", False))
+                and board_matches
+                and cu_valid
+                and gaps_valid
+            ):
+                for idx, val in enumerate(raw_cu_um):
+                    self.stackup_copper_inputs[idx].SetValue(float(val))
+                if isinstance(raw_gaps_um, (list, tuple)):
+                    for idx, val in enumerate(raw_gaps_um):
+                        self.stackup_gap_inputs[idx].SetValue(float(val))
+                self.chk_custom_stackup.SetValue(True)
+            else:
+                self.chk_custom_stackup.SetValue(False)
+            self._apply_stackup_controls(refresh_preflight=False)
             if self.chk_heatsink.GetValue():
                 self.thermal_pad_pane.Expand()
             h_conv_val = float(
@@ -3479,6 +3961,7 @@ class SettingsDialog(wx.Dialog):
                 or via_fill_norm in {'copper', 'copper_filled'}
                 or (
                     self.stackup_thickness_mm is None
+                    and not self.chk_custom_stackup.GetValue()
                     and float(defaults.get('thick', 1.6)) != 1.6
                 )
             ):
