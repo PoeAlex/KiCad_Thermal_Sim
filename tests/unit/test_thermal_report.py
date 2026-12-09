@@ -1877,6 +1877,11 @@ class TestReportOverhaulAndDocumentation:
         assert "Save HTML" in content
         assert "Export Notes (.md)" in content
         assert "showSaveFilePicker" in content
+        assert "cachedFileHandle" in content
+        assert "saveReportHtml" in content
+        assert "autoSaveTimer" in content
+        assert "beforeunload" in content
+        assert "evt.ctrlKey || evt.metaKey" in content
         assert "report-notes-data" in content
         assert "&quot;" not in content
 

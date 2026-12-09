@@ -1054,9 +1054,23 @@ REPORT_SCRIPT = """
     const draftStatus = document.getElementById('notes-draft-status');
 
     let isDirty = false;
+    let cachedFileHandle = null;
+    let isSaving = false;
+    let autoSaveTimer = null;
     function setDirty(flag) {
       isDirty = !!flag;
       if (dirtyBadge) dirtyBadge.classList.toggle('is-visible', isDirty);
+    }
+    function markDirty() {
+      setDirty(true);
+      persistDraftLocally();
+      if (cachedFileHandle) {
+        if (autoSaveTimer) clearTimeout(autoSaveTimer);
+        if (draftStatus) draftStatus.textContent = 'Pending auto-save...';
+        autoSaveTimer = setTimeout(() => {
+          if (isDirty && cachedFileHandle) saveReportHtml({ silent: true });
+        }, 1500);
+      }
     }
 
     function syncNotesView() {
@@ -1132,19 +1146,19 @@ REPORT_SCRIPT = """
 
     if (titleInput) titleInput.addEventListener('input', () => {
       notesState.title = titleInput.value.trim();
-      setDirty(true); syncNotesView(); persistDraftLocally();
+      syncNotesView(); markDirty();
     });
     if (authorInput) authorInput.addEventListener('input', () => {
       notesState.author = authorInput.value.trim();
-      setDirty(true); syncNotesView(); persistDraftLocally();
+      syncNotesView(); markDirty();
     });
     if (revInput) revInput.addEventListener('input', () => {
       notesState.revision = revInput.value.trim();
-      setDirty(true); syncNotesView(); persistDraftLocally();
+      syncNotesView(); markDirty();
     });
     if (mainInput) mainInput.addEventListener('input', () => {
       notesState.main_notes = mainInput.value;
-      setDirty(true); syncNotesView(); persistDraftLocally();
+      syncNotesView(); markDirty();
     });
 
     document.querySelectorAll('.md-btn').forEach(btn => {
@@ -1161,7 +1175,7 @@ REPORT_SCRIPT = """
         mainInput.selectionStart = start + prefix.length;
         mainInput.selectionEnd = start + prefix.length + selected.length;
         notesState.main_notes = mainInput.value;
-        setDirty(true); syncNotesView(); persistDraftLocally();
+        syncNotesView(); markDirty();
       });
     });
 
@@ -1182,7 +1196,7 @@ REPORT_SCRIPT = """
         if (!box) return;
         const key = box.getAttribute('data-section-note');
         notesState.section_notes[key] = ta.value;
-        setDirty(true); syncNotesView(); persistDraftLocally();
+        syncNotesView(); markDirty();
       });
     });
 
@@ -1478,8 +1492,7 @@ REPORT_SCRIPT = """
         }
         function syncRoisToNotes() {
           notesState.rois = state.rois.map(r => Object.assign({}, r));
-          setDirty(true);
-          persistDraftLocally();
+          markDirty();
         }
         function finishDrag() {
           if (!state.dragStart || !state.dragCurrent) {
@@ -1567,46 +1580,87 @@ REPORT_SCRIPT = """
       });
     }
 
-    if (saveHtmlBtn) {
-      saveHtmlBtn.addEventListener('click', async () => {
-        const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
-        notesState.saved_at = nowStr;
-        if (viewerState) notesState.rois = viewerState.rois.map(r => Object.assign({}, r));
-        syncNotesView();
+    function buildSerializedHtml(nowStr) {
+      notesState.saved_at = nowStr;
+      if (viewerState) notesState.rois = viewerState.rois.map(r => Object.assign({}, r));
+      syncNotesView();
 
-        const clone = document.documentElement.cloneNode(true);
-        const cloneBody = clone.querySelector('body');
-        if (cloneBody) cloneBody.classList.remove('is-editing-notes');
-        const cloneLb = clone.querySelector('#image-lightbox');
-        if (cloneLb) cloneLb.classList.remove('is-open');
-        const cloneTip = clone.querySelector('#heatmap-tooltip');
-        if (cloneTip) cloneTip.style.display = 'none';
-        const cloneDirty = clone.querySelector('#notes-dirty-badge');
-        if (cloneDirty) cloneDirty.classList.remove('is-visible');
-        const cloneNotesNode = clone.querySelector('#report-notes-data');
-        if (cloneNotesNode) {
-          cloneNotesNode.textContent = JSON.stringify(notesState).replace(/</g, '\\\\u003c').replace(/>/g, '\\\\u003e').replace(/&/g, '\\\\u0026');
+      const clone = document.documentElement.cloneNode(true);
+      const cloneBody = clone.querySelector('body');
+      if (cloneBody) cloneBody.classList.remove('is-editing-notes');
+      const cloneLb = clone.querySelector('#image-lightbox');
+      if (cloneLb) cloneLb.classList.remove('is-open');
+      const cloneTip = clone.querySelector('#heatmap-tooltip');
+      if (cloneTip) cloneTip.style.display = 'none';
+      const cloneDirty = clone.querySelector('#notes-dirty-badge');
+      if (cloneDirty) cloneDirty.classList.remove('is-visible');
+      const cloneStatus = clone.querySelector('#notes-draft-status');
+      if (cloneStatus) cloneStatus.textContent = '';
+      const cloneNotesNode = clone.querySelector('#report-notes-data');
+      if (cloneNotesNode) {
+        cloneNotesNode.textContent = JSON.stringify(notesState).replace(/</g, '\\\\u003c').replace(/>/g, '\\\\u003e').replace(/&/g, '\\\\u0026');
+      }
+      return '<!DOCTYPE html>\\n' + clone.outerHTML;
+    }
+
+    async function writeToHandle(handle, outHtml) {
+      if (handle.queryPermission && handle.requestPermission) {
+        const perm = await handle.queryPermission({ mode: 'readwrite' });
+        if (perm !== 'granted') {
+          const req = await handle.requestPermission({ mode: 'readwrite' });
+          if (req !== 'granted') throw new Error('Write permission denied');
+        }
+      }
+      const writable = await handle.createWritable();
+      await writable.write(outHtml);
+      await writable.close();
+    }
+
+    async function saveReportHtml(opts) {
+      const options = opts || {};
+      if (isSaving) return;
+      isSaving = true;
+      if (autoSaveTimer) { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
+      try {
+        const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+        const outHtml = buildSerializedHtml(nowStr);
+        const filename = (window.location.pathname.split('/').pop() || 'thermal_report.html');
+
+        if (cachedFileHandle && !options.forcePicker) {
+          try {
+            if (draftStatus) draftStatus.textContent = 'Saving changes...';
+            await writeToHandle(cachedFileHandle, outHtml);
+            setDirty(false);
+            try { localStorage.removeItem(storageKey); } catch (e) {}
+            if (draftStatus) {
+              draftStatus.textContent = (options.silent ? 'Auto-saved to ' : 'Saved to ') + cachedFileHandle.name + ' (' + nowStr + ')';
+            }
+            return;
+          } catch (err) {
+            cachedFileHandle = null;
+            if (options.silent) return;
+          }
         }
 
-        const outHtml = '<!DOCTYPE html>\\n' + clone.outerHTML;
-        const filename = (window.location.pathname.split('/').pop() || 'thermal_report.html');
+        if (options.silent) return;
+
         if (window.showSaveFilePicker) {
           try {
             const handle = await window.showSaveFilePicker({
               suggestedName: filename,
               types: [{ description: 'HTML Report', accept: { 'text/html': ['.html'] } }]
             });
-            const writable = await handle.createWritable();
-            await writable.write(outHtml);
-            await writable.close();
+            cachedFileHandle = handle;
+            await writeToHandle(handle, outHtml);
             setDirty(false);
             try { localStorage.removeItem(storageKey); } catch (e) {}
-            if (draftStatus) draftStatus.textContent = 'Saved to disk (' + nowStr + ')';
+            if (draftStatus) draftStatus.textContent = 'Linked & saved: ' + handle.name + ' (Auto-save active)';
             return;
           } catch (err) {
             if (err && err.name === 'AbortError') return;
           }
         }
+
         const blob = new Blob([outHtml], { type: 'text/html;charset=utf-8' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
@@ -1616,8 +1670,28 @@ REPORT_SCRIPT = """
         setDirty(false);
         try { localStorage.removeItem(storageKey); } catch (e) {}
         if (draftStatus) draftStatus.textContent = 'Downloaded updated HTML (' + nowStr + ')';
-      });
+      } finally {
+        isSaving = false;
+      }
     }
+
+    if (saveHtmlBtn) {
+      saveHtmlBtn.addEventListener('click', evt => saveReportHtml({ forcePicker: !!evt.shiftKey, silent: false }));
+    }
+
+    window.addEventListener('keydown', evt => {
+      if ((evt.ctrlKey || evt.metaKey) && String(evt.key || '').toLowerCase() === 's') {
+        evt.preventDefault();
+        saveReportHtml({ forcePicker: !!evt.shiftKey, silent: false });
+      }
+    });
+
+    window.addEventListener('beforeunload', evt => {
+      if (isDirty) {
+        evt.preventDefault();
+        evt.returnValue = '';
+      }
+    });
   });
 })();
 </script>
@@ -3058,7 +3132,7 @@ def write_html_report(
         f"<div class='report-meta'>{''.join(meta_lines)}</div>"
         "<div class='report-actions'>"
         "<button id='toggle-notes-edit' type='button' class='btn'>Edit Notes</button>"
-        "<button id='save-report-html' type='button' class='btn btn--primary'>Save HTML "
+        "<button id='save-report-html' type='button' class='btn btn--primary' title='Save report HTML (Ctrl+S; Shift+Click for Save As)'>Save HTML "
         "<span id='notes-dirty-badge' class='dirty-badge'>Unsaved</span></button>"
         "<button id='export-notes-md' type='button' class='btn'>Export Notes (.md)</button>"
         "<button id='print-report-btn' type='button' class='btn'>Print / PDF</button>"
@@ -3139,7 +3213,7 @@ def write_html_report(
         "<div id='notes-live-preview' class='notes-preview-box notes-rendered'></div>"
         "</div>"
         "<div class='notes-editor-footer'>"
-        "<span class='small'>Edits autosave in browser storage. Click Save HTML in the header to embed notes permanently into the .html file.</span>"
+        "<span class='small'>Edits autosave in browser storage. Press Ctrl+S or click Save HTML once to link the file for dialog-free auto-save (Shift+Click / Ctrl+Shift+S for Save As).</span>"
         "<div style='display:flex;gap:8px'>"
         "<button id='notes-discard-btn' type='button' class='btn btn--sm'>Discard Draft</button>"
         "<button id='notes-done-btn' type='button' class='btn btn--sm btn--primary'>Done Editing</button>"
