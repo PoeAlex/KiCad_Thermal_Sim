@@ -2055,6 +2055,8 @@ class TestReportOverhaulAndDocumentation:
         assert "Average (Avg)" in content
         assert "id='pad-legend-all'" in content
         assert "id='pad-legend-none'" in content
+        assert "id='pad-export-csv'" in content
+        assert "Export CSV" in content
         assert "id='pad-transient-legend'" in content
         assert "&quot;" not in content
 

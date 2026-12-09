@@ -1904,6 +1904,7 @@ REPORT_SCRIPT = """
       const padTip = document.getElementById('pad-chart-tooltip');
       const padAllBtn = document.getElementById('pad-legend-all');
       const padNoneBtn = document.getElementById('pad-legend-none');
+      const padCsvBtn = document.getElementById('pad-export-csv');
       const metricBtns = document.querySelectorAll('.seg-btn[data-pad-metric]');
 
       if (padPayload && Array.isArray(padPayload.times_s) && padPayload.times_s.length >= 2 && Array.isArray(padPayload.pads) && padPayload.pads.length && padSvg && padLegend) {
@@ -2030,6 +2031,37 @@ REPORT_SCRIPT = """
           padNoneBtn.addEventListener('click', () => {
             padState.visible = pads.map(() => false);
             renderPadChart();
+          });
+        }
+        if (padCsvBtn) {
+          padCsvBtn.addEventListener('click', () => {
+            const visiblePads = pads.filter((_, idx) => padState.visible[idx]);
+            const exportPads = visiblePads.length ? visiblePads : pads;
+            function csvCell(v) {
+              const s = String(v == null ? '' : v);
+              return /[",\\n\\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+            }
+            const headers = ['time_s'];
+            exportPads.forEach(p => {
+              headers.push(p.name + '_hotspot_C', p.name + '_avg_C');
+            });
+            const lines = [headers.map(csvCell).join(',')];
+            for (let i = 0; i < times.length; i++) {
+              const row = [times[i]];
+              exportPads.forEach(p => {
+                const mx = p.max_c && i < p.max_c.length ? p.max_c[i] : '';
+                const av = p.avg_c && i < p.avg_c.length ? p.avg_c[i] : '';
+                row.push(mx, av);
+              });
+              lines.push(row.map(csvCell).join(','));
+            }
+            const blob = new Blob([lines.join('\\n')], { type: 'text/csv;charset=utf-8' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'pad_transient_temperatures.csv';
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+            showToast('Exported CSV (' + exportPads.length + ' pad(s))', 'ok');
           });
         }
 
@@ -3007,6 +3039,7 @@ def _build_pad_transient_chart(pad_transient_history):
         "</div>"
         "<button id='pad-legend-all' type='button' class='btn btn--sm btn--ghost'>All</button>"
         "<button id='pad-legend-none' type='button' class='btn btn--sm btn--ghost'>None</button>"
+        "<button id='pad-export-csv' type='button' class='btn btn--sm'>Export CSV</button>"
         "</div></div>"
         "<div class='pad-chart-stage'>"
         f"<svg id='pad-transient-svg' viewBox='0 0 {w} {h}' role='img' aria-label='Per-Pad Transient Temperature'>"
