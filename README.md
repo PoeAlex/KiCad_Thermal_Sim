@@ -22,7 +22,7 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - **Direct Steady-State (final temperature)** with Full-Multigrid (FMG) warm start and live PCG convergence progress, solving $K \cdot T = Q + b$ directly in a single solve for constant heat sources.
 - **Geometric multi-phase transient time integration** (5-phase geometrically growing BDF2 stepping — 5–8x faster on long transients — with linear PCG warm-start extrapolation, PWL breakpoint alignment and step-averaged power integration, and lossless early steady-state stop).
 - **Native C++/OpenMP v6 Compact Low-RAM & Electrical CSR Core** (`thermalsim_core.dll`, `libthermalsim_core.so`, `libthermalsim_core.dylib`) solving **6M-node steady-state boards in ~5 s at ~725 MB Peak RSS**, with on-the-fly Level-0 mask+LUT evaluation, fused single-pass stencil loops, mixed-precision `float32` multigrid V-cycles with a symmetric Red-Black Z-line Thomas smoother, OpenMP CSR electrical kernels, 64-thread OpenMP cap, x86-64 AVX2/FMA optimization, and automatic pure-NumPy fallback (zero runtime SciPy dependency).
-- **Manual power injection** from explicitly configured **Heat Sources** (constant power or time-varying **PWL power profiles**) with **exact KiCad 9/10 pad rasterization** (`GetLayerSet()` `B.Cu` SMD pads, multi-layer PTH power injection across spanned copper layers, rotated & offset pads, and zero FR4 power bleed).
+- **Manual power injection** from explicitly configured **Heat Sources** (single pads or multi-pad **heat-source groups** with `Area`-weighted or `Equal` distribution, constant power or time-varying **PWL power profiles**, and optional **`R_th,jc`** coupled as a 0D junction node in the solver for physically consistent **`T_j`** and **`R_th,ja`** estimation) with **exact KiCad 9/10 pad rasterization** (`GetLayerSet()` `B.Cu` SMD pads, multi-layer PTH power injection across spanned copper layers, rotated & offset pads, and zero FR4 power bleed).
 - Optional **DC current-flow heating** with Pad-to-Pad flows (`1->1`, `1->N`, `N->M`), **Equipotential** natural copper current sharing, sub-grid narrow trace resistance correction, and **2-pass electro-thermal coupling** ($\rho_{\text{Cu}}(T)$), accelerated by Geometric-Aggregation Multigrid PCG, per-net tight 2D bounding-box cropping, parallel multi-net solving, and coupling-pass geometry bundle reuse with potential warm-start.
 - **Convection** to ambient on top and bottom outer surfaces.
 - Optional **Thermal Pad (`User.Eco1`)** geometry with **Fixed temperature** (exact energy balance against `pad_sink_temp_c`) or **Dynamic heatsink (0D)** ($R_{\text{th}}$, mass/material presets, live $C_{\text{hs}}$ & $\tau$, plus **Heatsink Temp** and **Heat Removal Split** in reports).
@@ -32,6 +32,20 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - Per-pad **Thermal Resistance (`R_th` / `Z_th(t)`)** reporting in both HTML reports and `summary.json` (`R_th,eff`, `R_th,peak`, `R_th,pad->sink`, housing-cooled `R_th,Top->Bot` / `R_th,TIM` split, and exact isolated `R_th,self` + `Coupling ΔT` thermal crosstalk).
 - Persistent compressed `.npz` disk geometry cache and hotspot-preserving downsampled HTML interactive heatmaps for million-node grids.
 - **Headless CLI & AI Agent JSON API** (`inspect`, `validate`, `run`, `sweep`, `compare`, `summary.json`, `schema/*.json`).
+
+### What's New in v0.6.0
+
+- **Multi-Pad Heat-Source Groups & Coupled 0D Junction Nodes (`R_th,jc` / `T_j`)**:
+  - Group multiple pads of a component into a single heat source (**Area-weighted** or **Equal** power distribution, **Group / Ungroup**, and **Pick Pads...**).
+  - Optional **`R_th,jc`** (K/W) couples a lumped **0D junction node** directly in the solver matrix across the source's pad(s), distributing heat according to local thermal resistance so `T_j > T_pad,max` holds physically without uniform-flux hotspot artifacts (`R_th,jc` remains completely optional; leaving it blank preserves standard uniform-flux heating).
+  - Reports **`T_j`**, **`R_th,ja`**, **`Max Junction (T_j)`**, transient **`T_j(t)`** curves, and enforces **`limits.max_tj_c`** in CLI/headless runs.
+- **HTML Report Overhaul & Editable Notes**:
+  - Visual stackup diagram, **Custom Stackup** header pill, interactive per-pad transient temperature chart (**Hotspot / Average / Junction (`T_j`)** toggle, legend filtering, and CSV export), and editable self-saving report notes (`Ctrl+S`, file-handle caching, auto-save).
+  - In-dialog **Report Notes** tab (stays editable while a simulation runs via the inline footer progress bar) and **Edit Report** live-save server.
+- **Custom Stackup Override**:
+  - Dedicated **Stackup** tab to inspect and override per-layer copper and dielectric thicknesses when board stackup metadata is missing or needs what-if adjustment.
+- **Wave 1 Physics & CLI/API Fixes**:
+  - Prefer `GetBoardEdgesBoundingBox()` over `GetBoundingBox()`, track transient `T_peak` across all time steps for `limits_check`, lower minimum TIM thickness to `1 µm`, and enforce strict `schema/job.schema.json` validation.
 
 ### What's New in v0.5.7
 
@@ -110,11 +124,13 @@ Run the plugin in PCB Editor via **Tools -> External Plugins -> 2.5D Thermal Sim
 
 ## GUI Settings
 
-The resizable dialog keeps board context and live preflight status visible above and below four compact tabs:
+The resizable dialog keeps board context and live preflight status visible above and below compact tabs:
 
 - **Overview** - steady-state toggle, duration, ambient temperature, target cell size, compute budget, live cost estimate, output, and collapsible board details.
-- **Heat Sources** - manual heat sources selected independently from current terminals.
+- **Heat Sources** - single-pad or grouped multi-pad heat sources (`Area` / `Equal` distribution) with constant W, PWL profiles, and optional `R_th,jc` (K/W) for coupled 0D junction temperature (`T_j`) estimation.
 - **Current Heating** - DC current source/sink terminals for Joule heating.
+- **Stackup** - detected copper/dielectric stackup with optional custom thickness overrides.
+- **Report Notes** - live-editable simulation notes (remains editable while solving via the inline footer progress bar) synced with the HTML report.
 - **Advanced** - collapsible simulation-area, thermal-pad, and solver settings.
 
 The header summarizes the board, copper-layer count, heat sources, and current-balance state. The fixed footer shows the requested versus actual grid, readiness warnings, and the main **Preview** and **Run Simulation** actions. Help and settings import/export are available from **More**. After a successful run, the dialog retains maximum temperature, elapsed time, and shortcuts to the report and output folder.
@@ -257,7 +273,7 @@ The preflight status shows the effective dimensions and percentage of the board.
 
 The **Balanced** compute budget (3M nodes) is the default. Presets use total solver nodes, so a four-layer board automatically receives fewer 2D cells than a two-layer board at the same budget. When auto-coarsening is needed, ThermalSim targets 85% of the budget so headroom is preserved without sacrificing unnecessary resolution.
 
-The fast engine applies the finite-volume operator on the uniform multilayer grid without constructing a large global COO/CSR matrix. Native runs use the **Native C++/OpenMP v5 Compact Low-RAM & Fused PCG Core** — evaluating Level-0 stencil conductances and capacities on the fly from compact `bool`/`float32` masks and per-layer lookup tables (LUTs), running a fused single-pass stencil loop and mixed-precision `float32` multigrid V-cycle preconditioners (symmetric Red-Black Z-line Thomas smoother) inside a fused `float64` outer PCG loop (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS; `25M+` nodes in ~2 GB RAM; `93.7M` nodes with −240 MiB Peak RAM reduction), and releasing solver scratch/operator caches automatically after each run (and in-memory caches when the dialog closes). Reports show the total grid nodes, PCG iterations, and residual.
+The fast engine applies the finite-volume operator on the uniform multilayer grid without constructing a large global COO/CSR matrix. Native runs use the **Native C++/OpenMP v6 Compact Low-RAM & Fused PCG Core** — evaluating Level-0 stencil conductances and capacities on the fly from compact `bool`/`float32` masks and per-layer lookup tables (LUTs), running a fused single-pass stencil loop and mixed-precision `float32` multigrid V-cycle preconditioners (symmetric Red-Black Z-line Thomas smoother) inside a fused `float64` outer PCG loop (`6M` nodes steady-state in ~5 s at ~725 MB Peak RSS; `25M+` nodes in ~2 GB RAM; `93.7M` nodes with −240 MiB Peak RAM reduction), and releasing solver scratch/operator caches automatically after each run (and in-memory caches when the dialog closes). Reports show the total grid nodes, PCG iterations, and residual.
 
 ---
 
@@ -279,7 +295,7 @@ Each run creates a timestamped result folder, for example `Thermalsim_20260426_1
 
 Typical files:
 
-- `thermal_report.html` - main report with summary cards (including **Heatsink Temp** & **Heat Removal Split**), per-pad **`R_th` / `Z_th(t)`** thermal resistance table, settings, stackup, diagnostics, images, and an interactive ROI viewer switching cleanly between **Temperature (°C)**, **Current Density (A/mm²)**, and **Joule Loss (mW/mm²)**.
+- `thermal_report.html` - main report with summary cards (including **Max Junction (T_j)**, **Heatsink Temp** & **Heat Removal Split**), **Custom Stackup** header pill, visual stackup diagram, per-pad **`R_th` / `Z_th(t)`** thermal resistance table, interactive per-pad transient chart (**Hotspot / Average / Junction (`T_j`)** toggle, legend filtering, CSV export), editable self-saving notes (`Ctrl+S`), settings, diagnostics, images, and an interactive ROI viewer switching cleanly between **Temperature (°C)**, **Current Density (A/mm²)**, and **Joule Loss (mW/mm²)**.
 - `thermal_preview.png` - mapped geometry preview.
 - `thermal_stackup.png` or `thermal_final.png` - final temperature heatmap.
 - `joule_loss_map.png` - masked, auto-cropped, P99-scaled current-induced copper loss map (with copper underlay) when current heating is active.
@@ -420,7 +436,7 @@ The plugin is split into focused modules:
 
 ## Limitations
 
-- No explicit component/package thermal model; junction-to-case-to-pad behavior is not modeled.
+- Package thermal behavior is optional and simplified: setting `R_th,jc` couples a lumped 0D junction node across the configured pad(s) for steady-state and quasi-static transient `T_j` estimation, rather than modeling full 3D package geometry, bond-wire/die-attach capacitances, or top-of-case heat paths.
 - Convection is simplified as uniform top and bottom ambient coupling (`h_conv` and `h_conv_bottom`, lumping linearized radiation).
 - Nonlinear $T^4$ radiation is not modeled explicitly.
 - Current-flow heating is static DC only; copper resistivity (`alpha_Cu = 0.00393 /K`) is coupled iteratively to the solved 3D temperature field (`electro_thermal_coupling = true`), while AC effects and skin effect are not modeled.

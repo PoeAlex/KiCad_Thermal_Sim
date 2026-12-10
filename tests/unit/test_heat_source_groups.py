@@ -500,3 +500,272 @@ class TestReportAndPluginGroups:
         assert len(entries) == 2
         assert entries[0][1] == [pad_large]
         assert entries[1][1] == [pad_small, pad_large]
+
+
+class TestCoupledZeroDJunctionNodes:
+    """Physics and regression tests for solver-level 0D junction coupling."""
+
+    @staticmethod
+    def _build_small_board_operators():
+        from ThermalSim import thermal_solver as ts
+
+        L, R, C = 2, 16, 16
+        copper = np.zeros((L, R, C), dtype=bool)
+        copper[0, 2:10, 2:10] = True
+        copper[1, :, :] = True
+        t_cu = np.array([35e-6, 35e-6])
+        t_fr4 = np.array([0.8e-3, 0.8e-3])
+        V_map = np.ones((R, C), dtype=np.float32)
+        V_map[2:5, 2:5] = 15.0  # asymmetric vias on one corner
+        H_map = np.zeros((R, C), dtype=bool)
+        H_map[2:12, 2:12] = True
+        settings = {"use_heatsink": False, "h_top": 12.0, "h_bot": 12.0}
+        op_compact = ts.build_compact_structured_operator(
+            L, R, C, copper, t_cu, t_fr4, 380.0, 0.3, 0.5e-3, 0.5e-3,
+            V_map, [1.5e-3], H_map, settings, 25.0,
+        )
+        op_struct, b_struct, ha_struct, _ = ts.build_structured_operator(
+            L, R, C, copper, t_cu, t_fr4, 380.0, 0.3, 0.5e-3, 0.5e-3,
+            V_map, [1.5e-3], H_map, settings, 25.0,
+        )
+        cap_struct = simulation_core.build_dense_capacity(
+            L, R, C, copper, t_cu, t_fr4, 0.5e-3 * 0.5e-3,
+            8960.0, 385.0, 1850.0, 1100.0, 0.0, H_map,
+        )
+        return ts, op_compact, op_struct, cap_struct, b_struct, ha_struct, H_map, settings
+
+    def test_exactness_against_dense_augmented_system_both_operators(self):
+        ts, op_compact, op_struct, _, b_struct, ha_struct, _, _ = self._build_small_board_operators()
+        N = op_struct.shape[0]
+        C_cols = op_struct.cols
+
+        # Source 1: asymmetric pad with vias on one corner
+        rr1, cc1 = np.meshgrid(np.arange(2, 8), np.arange(2, 8), indexing="ij")
+        idx1 = (rr1 * C_cols + cc1).ravel().astype(np.int64)
+        w1 = np.full(idx1.size, 1.0 / idx1.size, dtype=np.float64)
+        p1, rth1 = 3.5, 1.2
+
+        # Source 2: multi-pad split across copper and FR4
+        rr2a, cc2a = np.meshgrid(np.arange(10, 13), np.arange(3, 6), indexing="ij")
+        rr2b, cc2b = np.meshgrid(np.arange(10, 13), np.arange(11, 14), indexing="ij")
+        idx2 = np.concatenate([(rr2a * C_cols + cc2a).ravel(), (rr2b * C_cols + cc2b).ravel()]).astype(np.int64)
+        w2 = np.full(idx2.size, 1.0 / idx2.size, dtype=np.float64)
+        p2, rth2 = 1.8, 0.5
+
+        couplings = [
+            ts.JunctionCoupling(indices=idx1, weights=w1, rth_jc_k_w=rth1, name="S1"),
+            ts.JunctionCoupling(indices=idx2, weights=w2, rth_jc_k_w=rth2, name="S2"),
+        ]
+        Q = np.zeros(N, dtype=np.float64)
+        Q[idx1] += p1 * w1
+        Q[idx2] += p2 * w2
+
+        # Assemble exact (N+2) x (N+2) augmented dense system
+        K_dense = op_struct.toarray()
+        A_aug = np.zeros((N + 2, N + 2), dtype=np.float64)
+        A_aug[:N, :N] = K_dense
+        rhs_aug = np.zeros(N + 2, dtype=np.float64)
+        rhs_aug[:N] = b_struct
+        for m, (idx, w, p, rth) in enumerate([(idx1, w1, p1, rth1), (idx2, w2, p2, rth2)]):
+            g = (1.0 / rth) * w
+            j_row = N + m
+            A_aug[idx, idx] += g
+            A_aug[idx, j_row] -= g
+            A_aug[j_row, idx] -= g
+            A_aug[j_row, j_row] = 1.0 / rth
+            rhs_aug[j_row] = p
+        sol_aug = np.linalg.solve(A_aug, rhs_aug)
+        T_ref = sol_aug[:N]
+        tj1_ref, tj2_ref = sol_aug[N], sol_aug[N + 1]
+
+        cfg = ts.SolverConfig(
+            sim_time=1.0, amb=25.0, dt_base=0.1, steps_target=10,
+            use_multi_phase=False, time_stepping="steady_state",
+            snapshots_enabled=False, snap_times=[], steady_state=True,
+        )
+        res_struct = ts.run_steady_state_matrix_free(
+            cfg, op_struct, None, Q, b_struct, ha_struct, junction_couplings=couplings,
+        )
+        res_compact = ts.run_steady_state_matrix_free(
+            cfg, op_compact, None, Q, None, None, junction_couplings=couplings,
+        )
+
+        for res in (res_struct, res_compact):
+            T_sol = res.T.reshape(-1)
+            np.testing.assert_allclose(T_sol, T_ref, atol=1e-4, rtol=1e-5)
+            tj1 = float(np.dot(w1, T_sol[idx1])) + p1 * rth1
+            tj2 = float(np.dot(w2, T_sol[idx2])) + p2 * rth2
+            assert tj1 == pytest.approx(tj1_ref, abs=1e-4)
+            assert tj2 == pytest.approx(tj2_ref, abs=1e-4)
+            assert res.k_norm_info["junction_coupled_sources"] == 2
+            assert res.k_norm_info["pout_final_w"] == pytest.approx(p1 + p2, rel=1e-5)
+
+    def test_eliminates_tj_below_pad_max_across_rth_range(self):
+        ts, op_compact, _, _, _, _, _, _ = self._build_small_board_operators()
+        N = op_compact.shape[0]
+        C_cols = op_compact.cols
+
+        rr1, cc1 = np.meshgrid(np.arange(2, 8), np.arange(2, 8), indexing="ij")
+        idx1 = (rr1 * C_cols + cc1).ravel().astype(np.int64)
+        w1 = np.full(idx1.size, 1.0 / idx1.size, dtype=np.float64)
+
+        rr2a, cc2a = np.meshgrid(np.arange(10, 13), np.arange(3, 6), indexing="ij")
+        rr2b, cc2b = np.meshgrid(np.arange(10, 13), np.arange(11, 14), indexing="ij")
+        idx2 = np.concatenate([(rr2a * C_cols + cc2a).ravel(), (rr2b * C_cols + cc2b).ravel()]).astype(np.int64)
+        w2 = np.full(idx2.size, 1.0 / idx2.size, dtype=np.float64)
+
+        p1, p2 = 4.0, 2.0
+        Q = np.zeros(N, dtype=np.float64)
+        Q[idx1] += p1 * w1
+        Q[idx2] += p2 * w2
+        cfg = ts.SolverConfig(
+            sim_time=1.0, amb=25.0, dt_base=0.1, steps_target=10,
+            use_multi_phase=False, time_stepping="steady_state",
+            snapshots_enabled=False, snap_times=[], steady_state=True,
+        )
+
+        # Uncoupled baseline: Pad2 has huge gradient because one pad is on FR4 and one on Cu
+        res_uncoupled = ts.run_steady_state_matrix_free(cfg, op_compact, None, Q, None, None)
+        T_unc = res_uncoupled.T.reshape(-1)
+        assert float(np.dot(w2, T_unc[idx2])) + p2 * 0.5 < float(np.max(T_unc[idx2]))
+
+        for rth in (10.0, 2.0, 0.5, 0.05, 0.0):
+            couplings = [
+                ts.JunctionCoupling(indices=idx1, weights=w1, rth_jc_k_w=rth, name="S1"),
+                ts.JunctionCoupling(indices=idx2, weights=w2, rth_jc_k_w=rth, name="S2"),
+            ]
+            res = ts.run_steady_state_matrix_free(
+                cfg, op_compact, None, Q, None, None, junction_couplings=couplings,
+            )
+            T_sol = res.T.reshape(-1)
+            rth_eff = max(rth, ts.MIN_JUNCTION_COUPLING_RTH_K_W)
+            for idx, w, p in ((idx1, w1, p1), (idx2, w2, p2)):
+                t_avg = float(np.dot(w, T_sol[idx]))
+                t_max = float(np.max(T_sol[idx]))
+                t_j = t_avg + p * rth_eff
+                assert t_j > t_max
+
+    def test_optional_and_mixed_sources_preserve_uncoupled_behavior(self):
+        ts, op_compact, _, _, _, _, _, _ = self._build_small_board_operators()
+        N = op_compact.shape[0]
+        C_cols = op_compact.cols
+
+        rr1, cc1 = np.meshgrid(np.arange(2, 6), np.arange(2, 6), indexing="ij")
+        idx1 = (rr1 * C_cols + cc1).ravel().astype(np.int64)
+        w1 = np.full(idx1.size, 1.0 / idx1.size, dtype=np.float64)
+        Q = np.zeros(N, dtype=np.float64)
+        Q[idx1] += 2.0 * w1
+
+        cfg = ts.SolverConfig(
+            sim_time=1.0, amb=25.0, dt_base=0.1, steps_target=10,
+            use_multi_phase=False, time_stepping="steady_state",
+            snapshots_enabled=False, snap_times=[], steady_state=True,
+        )
+        res_none = ts.run_steady_state_matrix_free(cfg, op_compact, None, Q, None, None)
+        res_empty = ts.run_steady_state_matrix_free(
+            cfg, op_compact, None, Q, None, None, junction_couplings=[],
+        )
+        np.testing.assert_array_equal(res_none.T, res_empty.T)
+        assert "junction_coupled_sources" not in res_none.k_norm_info
+        assert "junction_coupled_sources" not in res_empty.k_norm_info
+
+        # build_junction_couplings skips None entries
+        contribs = [
+            simulation_core.SparsePadContribution(indices=idx1, weights=w1),
+            simulation_core.SparsePadContribution(indices=idx1 + 6, weights=w1),
+        ]
+        built = simulation_core.build_junction_couplings(contribs, [None, 1.5], names=["A", "B"])
+        assert len(built) == 1
+        assert built[0].name == "B"
+        assert built[0].rth_jc_k_w == pytest.approx(1.5)
+
+    def test_compatible_with_heatsink_and_transient_bdf2(self):
+        ts, _, op_struct, cap_struct, b_struct, ha_struct, H_map, settings = self._build_small_board_operators()
+        N = op_struct.shape[0]
+        C_cols = op_struct.cols
+        hs_settings = {
+            **settings,
+            "use_heatsink": True,
+            "pad_sink_mode": "heatsink",
+            "heatsink_rth_kw": 4.0,
+            "heatsink_mass_g": 2.0,
+        }
+        op_hs, b_hs, ha_hs, _ = ts.build_structured_operator(
+            2, 16, 16,
+            np.ones((2, 16, 16), dtype=bool),
+            np.array([35e-6, 35e-6]), np.array([0.8e-3, 0.8e-3]),
+            380.0, 0.3, 0.5e-3, 0.5e-3,
+            np.ones((16, 16), dtype=np.float32), [1.5e-3], H_map, hs_settings, 25.0,
+        )
+        cap_hs = simulation_core.build_dense_capacity(
+            2, 16, 16, np.ones((2, 16, 16), dtype=bool),
+            np.array([35e-6, 35e-6]), np.array([0.8e-3, 0.8e-3]), 0.5e-3 * 0.5e-3,
+            8960.0, 385.0, 1850.0, 1100.0, 0.0, H_map,
+        )
+        hs_model = ts.build_heatsink_model(2, 16, 16, 0.5e-3, 0.5e-3, H_map.astype(np.float64), hs_settings, 25.0)
+
+        rr1, cc1 = np.meshgrid(np.arange(3, 9), np.arange(3, 9), indexing="ij")
+        idx1 = (rr1 * C_cols + cc1).ravel().astype(np.int64)
+        w1 = np.full(idx1.size, 1.0 / idx1.size, dtype=np.float64)
+        p1, rth1 = 3.0, 0.8
+        Q = np.zeros(N, dtype=np.float64)
+        Q[idx1] += p1 * w1
+        couplings = [ts.JunctionCoupling(indices=idx1, weights=w1, rth_jc_k_w=rth1, name="U1")]
+
+        cfg_ss = ts.SolverConfig(
+            sim_time=1.0, amb=25.0, dt_base=0.1, steps_target=10,
+            use_multi_phase=False, time_stepping="steady_state",
+            snapshots_enabled=False, snap_times=[], steady_state=True,
+        )
+        res_ss = ts.run_steady_state_matrix_free(
+            cfg_ss, op_hs, None, Q, b_hs, ha_hs,
+            heatsink_model=hs_model, junction_couplings=couplings,
+        )
+        assert res_ss.k_norm_info["pout_final_w"] == pytest.approx(p1, rel=1e-4)
+        assert res_ss.k_norm_info["junction_coupled_sources"] == 1
+        T_ss = res_ss.T.reshape(-1)
+        assert float(np.dot(w1, T_ss[idx1])) + p1 * rth1 > float(np.max(T_ss[idx1]))
+
+        cfg_tr = ts.SolverConfig(
+            sim_time=2.0, amb=25.0, dt_base=0.25, steps_target=8,
+            use_multi_phase=False, time_stepping="uniform",
+            snapshots_enabled=False, snap_times=[], steady_state=False,
+        )
+        res_tr = ts.run_simulation_matrix_free(
+            cfg_tr, op_hs, cap_hs, Q, b_hs, ha_hs,
+            heatsink_model=hs_model,
+            pad_probes=[("U1", simulation_core.SparsePadContribution(indices=idx1, weights=w1))],
+            junction_couplings=couplings,
+        )
+        assert not res_tr.aborted
+        assert res_tr.k_norm_info["junction_coupled_sources"] == 1
+        hist = simulation_core.attach_junction_transient_series(
+            res_tr.pad_transient_history, [("U1", ("const", p1), rth1)],
+        )
+        for t_max, t_j in zip(hist["pads"][0]["max_c"][1:], hist["pads"][0]["tj_c"][1:]):
+            assert t_j > t_max
+
+    def test_headless_end_to_end_with_self_rth_superposition(self):
+        board, *_ = _make_group_board()
+        summary = headless_api.run_headless_simulation(
+            board,
+            {
+                "power_pads": [{
+                    "name": "U1",
+                    "ref": "U1",
+                    "pads": ["1", "EP"],
+                    "power_w": 3.0,
+                    "distribution": "area",
+                    "rth_jc_k_w": 1.0,
+                }],
+                "steady_state": True,
+                "res": 1.0,
+                "compute_self_rth": True,
+            },
+        )
+        assert summary["status"] == "ok"
+        entry = summary["pad_rth"][0]
+        assert entry["t_j_c"] > entry["t_max_c"]
+        assert entry["t_j_c"] == pytest.approx(entry["t_avg_c"] + 3.0 * 1.0, rel=1e-4)
+        assert entry["rth_self_k_w"] == pytest.approx(entry["rth_eff_k_w"], rel=1e-4)
+        assert entry["coupling_delta_t_c"] == pytest.approx(0.0, abs=1e-4)

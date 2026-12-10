@@ -385,6 +385,7 @@ from .simulation_core import (
     bbox_bounds_mm as _bbox_bounds_mm,
     build_compact_heatsink_model,
     build_dense_capacity as _build_dense_capacity,
+    build_junction_couplings,
     build_power_vector as _build_power_vector,
     build_sparse_pad_contributions as _build_sparse_pad_contributions,
     build_sparse_power_vector,
@@ -2885,6 +2886,11 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 operator_key, config, steady_state, settings
             )
 
+            junction_couplings = build_junction_couplings(
+                pad_contributions,
+                [sdesc.get("rth_jc_k_w") for sdesc in power_source_descs],
+                names=[str(sname) for sname, _ in pad_power],
+            )
             worker_result = {}
 
             def solver_worker():
@@ -2893,6 +2899,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     mf_kwargs = {}
                     if solver_heatsink_model is not None:
                         mf_kwargs["heatsink_model"] = solver_heatsink_model
+                    if junction_couplings and _supports_kwarg(run_simulation_matrix_free, "junction_couplings"):
+                        mf_kwargs["junction_couplings"] = junction_couplings
                     if (
                         steady_state
                         and Q_func is None
@@ -3132,6 +3140,12 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         pad_contributions,
                         heatsink_model=solver_heatsink_model,
                         joule_loss_w=joule_loss_w,
+                        **(
+                            {"junction_couplings": junction_couplings}
+                            if junction_couplings
+                            and _supports_kwarg(compute_self_rth_by_pad_matrix_free, "junction_couplings")
+                            else {}
+                        ),
                     )
             finally:
                 if K_matrix is not None and hasattr(K_matrix, "clear_caches"):

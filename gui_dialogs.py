@@ -110,7 +110,7 @@ TOOLTIP_TEXTS = {
     'power_pick_pads': "Open the Pad Picker dialog to add one pad or a grouped multi-pad heat source from any footprint or net.",
     'power_group': "Merge two or more selected heat-source rows into a single multi-pad heat source.",
     'power_ungroup': "Split selected multi-pad heat-source group(s) back into individual pad rows.",
-    'power_rth_jc': "Optional Junction-to-Case (bottom) or Junction-to-Board (R_th,jb) thermal resistance in K/W for estimating junction temperature T_j = T_pad,avg + P * R_th,jc. Leave blank to omit; do not use R_th,jc(top).",
+    'power_rth_jc': "Optional Junction-to-Case (bottom) or Junction-to-Board (R_th,jb) thermal resistance in K/W. When set, couples a 0D junction node across the pad(s) for physically consistent T_j = T_pad,avg + P * R_th,jc; leave blank for standard uniform-flux heating. Do not use R_th,jc(top).",
     'power_apply_rth_jc': "Apply the R_th,jc value (or leave blank to clear) to selected heat-source rows, or to all rows if none is selected.",
     'power_distribution': "Power distribution across pads within a multi-pad heat source: Area-weighted applies uniform heat flux (W/mm^2); Equal per pad splits total power evenly across pads.",
     'power_remove': "Remove the selected rows from the heat-source list.",

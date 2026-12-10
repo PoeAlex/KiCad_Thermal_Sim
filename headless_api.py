@@ -56,6 +56,7 @@ from .stackup_parser import parse_stackup_from_board_file
 from .thermal_solver import (
     HEATSINK_MATERIAL_CP,
     HeatsinkModel,
+    JunctionCoupling,
     SolverConfig,
     build_heatsink_model,
     build_stiffness_matrix,
@@ -96,6 +97,7 @@ from .simulation_core import (
     bbox_bounds_mm as _bbox_bounds_mm,
     build_compact_heatsink_model,
     build_dense_capacity as _build_dense_capacity,
+    build_junction_couplings,
     build_power_vector as _build_power_vector,
     build_sparse_pad_contributions as _build_sparse_pad_contributions,
     build_sparse_power_vector,
@@ -122,7 +124,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.5.9"
+PLUGIN_VERSION = "0.6.0"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -2590,6 +2592,7 @@ def compute_self_rth_by_pad_sparse(
     *,
     heatsink_model: Optional[HeatsinkModel] = None,
     joule_loss_w: float = 0.0,
+    junction_couplings: Optional[Sequence[JunctionCoupling]] = None,
 ) -> Optional[Dict[int, float]]:
     """Compatibility alias computing exact isolated per-pad self R_th (K/W) matrix-free."""
     if K_matrix is None or not hasattr(K_matrix, "shape"):
@@ -2632,6 +2635,7 @@ def compute_self_rth_by_pad_sparse(
         pad_contributions,
         heatsink_model=heatsink_model,
         joule_loss_w=joule_loss_w,
+        junction_couplings=junction_couplings,
     )
 
 
@@ -2646,6 +2650,7 @@ def compute_self_rth_by_pad_matrix_free(
     *,
     heatsink_model: Optional[HeatsinkModel] = None,
     joule_loss_w: float = 0.0,
+    junction_couplings: Optional[Sequence[JunctionCoupling]] = None,
 ) -> Optional[Dict[int, float]]:
     """Compute exact isolated per-pad self R_th (K/W) via matrix-free steady-state unit solves."""
     if K_matrix is None or node_count <= 0:
@@ -2698,6 +2703,8 @@ def compute_self_rth_by_pad_matrix_free(
             q_unit = np.zeros(node_count, dtype=np.float64)
             q_unit[contrib.indices] = w_norm
         unit_kwargs = {"heatsink_model": hs_zero} if hs_zero is not None else {}
+        if junction_couplings and _supports_kwarg(run_simulation_matrix_free, "junction_couplings"):
+            unit_kwargs["junction_couplings"] = junction_couplings
         unit_res = run_simulation_matrix_free(
             unit_config,
             K_matrix,
@@ -3479,11 +3486,20 @@ def run_headless_simulation(
             steady_state=steady_state,
         )
 
+        resolved_power_pads_list = vctx.get("resolved_power_pads") or []
+        junction_couplings = build_junction_couplings(
+            pad_contributions,
+            [p_item.get("rth_jc_k_w") for p_item in resolved_power_pads_list],
+            names=[str(p_item.get("name", "")) for p_item in resolved_power_pads_list],
+        )
+
         def _solve_thermal_once():
             solver_power = Q_sparse if Q_sparse is not None else Q
             mf_kwargs = {}
             if solver_heatsink_model is not None:
                 mf_kwargs["heatsink_model"] = solver_heatsink_model
+            if junction_couplings and _supports_kwarg(run_simulation_matrix_free, "junction_couplings"):
+                mf_kwargs["junction_couplings"] = junction_couplings
             if (
                 steady_state
                 and Q_func is None
@@ -3628,6 +3644,12 @@ def run_headless_simulation(
                     pad_contributions,
                     heatsink_model=solver_heatsink_model,
                     joule_loss_w=joule_loss_w,
+                    **(
+                        {"junction_couplings": junction_couplings}
+                        if junction_couplings
+                        and _supports_kwarg(compute_self_rth_by_pad_matrix_free, "junction_couplings")
+                        else {}
+                    ),
                 )
     except MemoryError as mem_exc:
         return _json_clean({

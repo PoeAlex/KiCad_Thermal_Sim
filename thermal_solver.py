@@ -15,7 +15,7 @@ import sys
 import time
 import weakref
 from dataclasses import dataclass
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Sequence
 
 import numpy as np
 
@@ -178,6 +178,34 @@ class SparsePowerVector:
         dense = np.zeros(self.size, dtype=np.float64)
         self.add_to(dense)
         return dense
+
+
+MIN_JUNCTION_COUPLING_RTH_K_W = 0.01
+
+
+@dataclass
+class JunctionCoupling:
+    """Lumped 0D junction node coupled to a heat source's PCB pad cells."""
+
+    indices: np.ndarray
+    weights: np.ndarray
+    rth_jc_k_w: float
+    name: str = ""
+
+    def __post_init__(self):
+        self.indices = np.ascontiguousarray(self.indices, dtype=np.int64).reshape(-1)
+        self.weights = np.ascontiguousarray(self.weights, dtype=np.float64).reshape(-1)
+        self.rth_jc_k_w = float(self.rth_jc_k_w)
+
+    @property
+    def effective_rth_k_w(self) -> float:
+        """Effective coupling resistance (K/W), clamped to numerical floor."""
+        return max(float(self.rth_jc_k_w), MIN_JUNCTION_COUPLING_RTH_K_W)
+
+    @property
+    def conductance_w_k(self) -> float:
+        """Total junction-to-pad thermal conductance (W/K)."""
+        return 1.0 / self.effective_rth_k_w
 
 
 @dataclass
@@ -3375,6 +3403,204 @@ def _build_pwl_phase_plan(config: SolverConfig, node_count: int, Q_func):
     return "pwl_breakpoints", plan
 
 
+def _normalize_junction_couplings(
+    junction_couplings: Optional[Sequence[Any]],
+    node_count: int,
+) -> List[Tuple[np.ndarray, np.ndarray, float]]:
+    """Validate and normalize 0D junction couplings to ``(indices, weights, G_w_k)``."""
+    if not junction_couplings:
+        return []
+    normalized: List[Tuple[np.ndarray, np.ndarray, float]] = []
+    for item in junction_couplings:
+        if isinstance(item, dict):
+            raw_idx = item.get("indices")
+            raw_w = item.get("weights")
+            raw_rth = item.get("rth_jc_k_w")
+        else:
+            raw_idx = getattr(item, "indices", None)
+            raw_w = getattr(item, "weights", None)
+            raw_rth = getattr(item, "rth_jc_k_w", None)
+        if raw_idx is None or raw_w is None or raw_rth is None:
+            continue
+        rth_val = float(raw_rth)
+        if not math.isfinite(rth_val) or rth_val < 0.0:
+            raise ValueError(f"JunctionCoupling rth_jc_k_w must be finite and >= 0, got {raw_rth!r}.")
+        idx_arr = np.asarray(raw_idx, dtype=np.int64).reshape(-1)
+        w_arr = np.asarray(raw_w, dtype=np.float64).reshape(-1)
+        if idx_arr.size != w_arr.size or idx_arr.size <= 1:
+            continue
+        valid = (idx_arr >= 0) & (idx_arr < node_count) & np.isfinite(w_arr) & (w_arr > 0.0)
+        if not np.all(valid):
+            idx_arr = idx_arr[valid]
+            w_arr = w_arr[valid]
+        if idx_arr.size <= 1:
+            continue
+        uniq_idx, inv = np.unique(idx_arr, return_inverse=True)
+        if uniq_idx.size != idx_arr.size:
+            merged_w = np.zeros(uniq_idx.size, dtype=np.float64)
+            np.add.at(merged_w, inv, w_arr)
+            idx_arr = uniq_idx
+            w_arr = merged_w
+        if idx_arr.size <= 1:
+            continue
+        w_sum = float(np.sum(w_arr))
+        if w_sum <= 0.0:
+            continue
+        w_norm = np.ascontiguousarray(w_arr / w_sum, dtype=np.float64)
+        g_total = 1.0 / max(rth_val, MIN_JUNCTION_COUPLING_RTH_K_W)
+        normalized.append((np.ascontiguousarray(idx_arr, dtype=np.int64), w_norm, float(g_total)))
+    return normalized
+
+
+def _extract_operator_diagonal_subset(
+    operator: Any,
+    capacity: Optional[np.ndarray],
+    scale: float,
+    indices: np.ndarray,
+) -> np.ndarray:
+    """Extract Level-0 diagonal entries of ``K + scale * C`` only at ``indices``."""
+    idx_arr = np.asarray(indices, dtype=np.int64).reshape(-1)
+    if idx_arr.size == 0:
+        return np.empty(0, dtype=np.float64)
+    scale_f = float(scale)
+    if isinstance(operator, CompactStructuredThermalOperator):
+        plane_size = operator.rows * operator.cols
+        layers = idx_arr // plane_size
+        pos_2d = idx_arr % plane_size
+        hs_bool = operator.heatsink_mask.astype(bool, copy=False)
+        diag_out = np.empty(idx_arr.size, dtype=np.float64)
+        for layer_idx in np.unique(layers):
+            mask = layers == layer_idx
+            layer_diag = _compact_layer_full_diag(
+                operator, int(layer_idx), scale_f, hs_bool
+            ).reshape(-1)
+            diag_out[mask] = layer_diag[pos_2d[mask]]
+        return diag_out
+    if hasattr(operator, "stiffness_diag"):
+        diag_out = np.asarray(operator.stiffness_diag, dtype=np.float64)[idx_arr].copy()
+        if capacity is not None and scale_f != 0.0:
+            diag_out += scale_f * np.asarray(capacity, dtype=np.float64)[idx_arr]
+        return diag_out
+    return np.ones(idx_arr.size, dtype=np.float64)
+
+
+class _JunctionPreconditioner:
+    """Unconditionally-SPD mode-preserving congruence preconditioner ``T * M0 * T^T``."""
+
+    def __init__(
+        self,
+        base_precond: Any,
+        all_idx: np.ndarray,
+        pad_transforms: List[Tuple[np.ndarray, np.ndarray]],
+    ) -> None:
+        self._base = base_precond
+        self._all_idx = np.ascontiguousarray(all_idx, dtype=np.int64)
+        self._pad_transforms = pad_transforms
+        self._saved_buf = np.empty(self._all_idx.size, dtype=np.float64)
+
+    def _apply_transform(self, vec: np.ndarray, *, reverse: bool) -> None:
+        seq = reversed(self._pad_transforms) if reverse else self._pad_transforms
+        for idx, s_m in seq:
+            sub = vec[idx]
+            mean_v = float(np.mean(sub))
+            diff = sub - mean_v
+            s_diff = s_m * diff
+            vec[idx] = mean_v + (s_diff - float(np.mean(s_diff)))
+
+    def matvec(self, vec: np.ndarray) -> np.ndarray:
+        r_tmp = np.array(vec, dtype=np.float64, copy=True).reshape(-1)
+        self._apply_transform(r_tmp, reverse=True)
+        z = np.asarray(self._base.matvec(r_tmp), dtype=np.float64).reshape(-1)
+        self._apply_transform(z, reverse=False)
+        return z
+
+    def _solve_into(self, vec: np.ndarray, dst: np.ndarray) -> np.ndarray:
+        base_solve_into = getattr(self._base, "_solve_into", None)
+        if vec is dst:
+            self._apply_transform(vec, reverse=True)
+            if base_solve_into is not None:
+                base_solve_into(vec, dst)
+            else:
+                np.copyto(dst, self._base.matvec(vec))
+            self._apply_transform(dst, reverse=False)
+            return dst
+
+        np.take(vec, self._all_idx, out=self._saved_buf)
+        try:
+            self._apply_transform(vec, reverse=True)
+            if base_solve_into is not None:
+                base_solve_into(vec, dst)
+            else:
+                np.copyto(dst, self._base.matvec(vec))
+        finally:
+            vec[self._all_idx] = self._saved_buf
+        self._apply_transform(dst, reverse=False)
+        return dst
+
+    def _bind_level0_workspaces(self, buf_ap: np.ndarray, buf_z: np.ndarray) -> None:
+        bind_fn = getattr(self._base, "_bind_level0_workspaces", None)
+        if bind_fn is not None:
+            bind_fn(buf_ap, buf_z)
+
+    def _unbind_level0_workspaces(self) -> None:
+        unbind_fn = getattr(self._base, "_unbind_level0_workspaces", None)
+        if unbind_fn is not None:
+            unbind_fn()
+
+
+def _wrap_with_junction_couplings(
+    operator: Any,
+    capacity: Optional[np.ndarray],
+    scale: float,
+    base_op: Any,
+    base_precond: Any,
+    normalized_couplings: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+):
+    """Wrap ``(base_op, base_precond)`` with exact 0D junction Schur-complement coupling."""
+    if not normalized_couplings:
+        return base_op, base_precond
+
+    def matvec(vec: np.ndarray) -> np.ndarray:
+        y = base_op.matvec(vec)
+        for idx, w, g_total in normalized_couplings:
+            sub = vec[idx]
+            y[idx] += g_total * w * (sub - float(np.dot(w, sub)))
+        return y
+
+    base_matvec_into = getattr(base_op, "_matvec_into", None)
+    matvec_into = None
+    if base_matvec_into is not None:
+
+        def matvec_into(vec: np.ndarray, out: np.ndarray) -> np.ndarray:
+            base_matvec_into(vec, out)
+            for idx, w, g_total in normalized_couplings:
+                sub = vec[idx]
+                out[idx] += g_total * w * (sub - float(np.dot(w, sub)))
+            return out
+
+    wrapped_op = _LinearOperator(base_op.shape, matvec, matvec_into=matvec_into)
+
+    all_idx = np.unique(np.concatenate([idx for idx, _, _ in normalized_couplings]))
+    d_base_all = _extract_operator_diagonal_subset(operator, capacity, scale, all_idx)
+    d_base_all = np.maximum(d_base_all, 1e-30)
+
+    dj_all = np.zeros(all_idx.size, dtype=np.float64)
+    pad_transforms: List[Tuple[np.ndarray, np.ndarray]] = []
+    pos_list: List[np.ndarray] = []
+    for idx, w, g_total in normalized_couplings:
+        pos = np.searchsorted(all_idx, idx)
+        pos_list.append(pos)
+        dj_all[pos] += g_total * w
+
+    for (idx, _, _), pos in zip(normalized_couplings, pos_list):
+        d_b = d_base_all[pos]
+        s_m = np.sqrt(d_b / (d_b + dj_all[pos]))
+        pad_transforms.append((idx, np.ascontiguousarray(s_m, dtype=np.float64)))
+
+    wrapped_precond = _JunctionPreconditioner(base_precond, all_idx, pad_transforms)
+    return wrapped_op, wrapped_precond
+
+
 def run_steady_state(
     config: SolverConfig,
     K: Any,
@@ -3387,6 +3613,7 @@ def run_steady_state(
     progress_callback: Optional[Callable[[int, int], bool]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
+    junction_couplings: Optional[Sequence[JunctionCoupling]] = None,
 ) -> SolverResult:
     """Solve the steady-state thermal system ``K * T = Q + b`` via unified matrix-free PCG."""
     if isinstance(K, (StructuredThermalOperator, CompactStructuredThermalOperator)):
@@ -3400,6 +3627,7 @@ def run_steady_state(
             progress_callback=progress_callback,
             cancel_check=cancel_check,
             heatsink_model=heatsink_model,
+            junction_couplings=junction_couplings,
         )
     raise TypeError(
         "K must be a StructuredThermalOperator or CompactStructuredThermalOperator."
@@ -3436,6 +3664,7 @@ def run_steady_state_matrix_free(
     heatsink_model: Optional[HeatsinkModel] = None,
     consume_q: bool = False,
     pad_probes: Optional[List[Any]] = None,
+    junction_couplings: Optional[Sequence[JunctionCoupling]] = None,
 ) -> SolverResult:
     """Solve ``K * T = Q + b`` directly using a matrix-free operator."""
     layer_count = operator.layer_count
@@ -3445,6 +3674,7 @@ def run_steady_state_matrix_free(
     is_compact = isinstance(operator, CompactStructuredThermalOperator)
     amb = config.amb
     pin = _power_sum(Q)
+    active_junction_couplings = _normalize_junction_couplings(junction_couplings, node_count)
     hs_active = _validate_heatsink_model(
         heatsink_model, node_count, plane_size=rows * cols
     )
@@ -3617,6 +3847,14 @@ def run_steady_state_matrix_free(
         steady_operator, steady_preconditioner = operator.implicit_linear_operator(
             capacity, 0.0
         )
+        steady_operator, steady_preconditioner = _wrap_with_junction_couplings(
+            operator,
+            capacity,
+            0.0,
+            steady_operator,
+            steady_preconditioner,
+            active_junction_couplings,
+        )
         bind_fn = getattr(steady_preconditioner, "_bind_level0_workspaces", None)
         unbind_fn = getattr(steady_preconditioner, "_unbind_level0_workspaces", None)
         if bind_fn is not None:
@@ -3751,6 +3989,8 @@ def run_steady_state_matrix_free(
         "steady_state": True,
         "early_steady_state_stop": False,
     }
+    if active_junction_couplings:
+        k_norm_info["junction_coupled_sources"] = len(active_junction_couplings)
     k_norm_info.update(hs_info)
     return SolverResult(
         T=final_view,
@@ -3781,6 +4021,7 @@ def run_simulation_matrix_free(
     heatsink_model: Optional[HeatsinkModel] = None,
     consume_q: bool = False,
     pad_probes: Optional[List[Any]] = None,
+    junction_couplings: Optional[Sequence[JunctionCoupling]] = None,
 ) -> SolverResult:
     """Run BDF2 using a matrix-free structured operator and iterative solves."""
     if config.steady_state and Q_func is None:
@@ -3795,12 +4036,14 @@ def run_simulation_matrix_free(
             cancel_check=cancel_check,
             heatsink_model=heatsink_model,
             consume_q=consume_q,
+            junction_couplings=junction_couplings,
         )
 
     layer_count = operator.layer_count
     rows = operator.rows
     cols = operator.cols
     node_count = operator.shape[0]
+    active_junction_couplings = _normalize_junction_couplings(junction_couplings, node_count)
     is_compact = isinstance(operator, CompactStructuredThermalOperator)
     if C is None and not is_compact:
         raise ValueError("C cannot be None unless operator is CompactStructuredThermalOperator.")
@@ -4137,6 +4380,14 @@ def run_simulation_matrix_free(
                 be_operator, be_preconditioner = operator.implicit_linear_operator(
                     C, 1.0 / phase_dt
                 )
+                be_operator, be_preconditioner = _wrap_with_junction_couplings(
+                    operator,
+                    C,
+                    1.0 / phase_dt,
+                    be_operator,
+                    be_preconditioner,
+                    active_junction_couplings,
+                )
                 active_preconditioner = be_preconditioner
                 bind_be = getattr(be_preconditioner, "_bind_level0_workspaces", None)
                 if bind_be is not None:
@@ -4198,6 +4449,14 @@ def run_simulation_matrix_free(
                 if phase_steps > 1 and not aborted and not early_stopped:
                     bdf_operator, bdf_preconditioner = operator.implicit_linear_operator(
                         C, 1.5 / phase_dt
+                    )
+                    bdf_operator, bdf_preconditioner = _wrap_with_junction_couplings(
+                        operator,
+                        C,
+                        1.5 / phase_dt,
+                        bdf_operator,
+                        bdf_preconditioner,
+                        active_junction_couplings,
                     )
                     active_preconditioner = bdf_preconditioner
                     bind_bdf = getattr(bdf_preconditioner, "_bind_level0_workspaces", None)
@@ -4319,6 +4578,8 @@ def run_simulation_matrix_free(
         "peak_board_c": peak_board_c,
         "peak_board_time_s": peak_board_time_s,
     }
+    if active_junction_couplings:
+        k_norm_info["junction_coupled_sources"] = len(active_junction_couplings)
     k_norm_info.update(hs_info)
     if hs_active:
         k_norm_info["peak_heatsink_c"] = peak_heatsink_c
@@ -4383,6 +4644,7 @@ def run_simulation(
     factorization_cache: Optional[Any] = None,
     factorization_cache_key: Optional[str] = None,
     heatsink_model: Optional[HeatsinkModel] = None,
+    junction_couplings: Optional[Sequence[JunctionCoupling]] = None,
 ) -> SolverResult:
     """Run thermal simulation via the unified matrix-free solver."""
     _ = (factorization_cache, factorization_cache_key)
@@ -4399,6 +4661,7 @@ def run_simulation(
             progress_callback=progress_callback,
             cancel_check=cancel_check,
             heatsink_model=heatsink_model,
+            junction_couplings=junction_couplings,
         )
     if isinstance(K, (StructuredThermalOperator, CompactStructuredThermalOperator)):
         return run_simulation_matrix_free(
@@ -4413,6 +4676,7 @@ def run_simulation(
             Q_func=Q_func,
             cancel_check=cancel_check,
             heatsink_model=heatsink_model,
+            junction_couplings=junction_couplings,
         )
     raise TypeError(
         "K must be a StructuredThermalOperator or CompactStructuredThermalOperator."

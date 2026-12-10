@@ -28,6 +28,7 @@ from .geometry_mapper import (
 )
 from .thermal_solver import (
     HeatsinkModel,
+    JunctionCoupling,
     SparsePowerVector,
     compute_heatsink_capacity_j_k,
 )
@@ -929,6 +930,31 @@ def build_sparse_pad_contributions(
     return contributions
 
 
+def build_junction_couplings(
+    pad_contributions: Sequence[SparsePadContribution],
+    rth_jc_values: Sequence[Optional[float]],
+    names: Optional[Sequence[str]] = None,
+) -> List[JunctionCoupling]:
+    """Build 0D junction couplings for heat sources that specify ``rth_jc_k_w``."""
+    couplings: List[JunctionCoupling] = []
+    for idx, contrib in enumerate(pad_contributions):
+        if idx >= len(rth_jc_values):
+            break
+        rth_val = parse_optional_rth_jc(rth_jc_values[idx])
+        if rth_val is None or contrib.indices.size <= 1:
+            continue
+        name = str(names[idx]) if (names is not None and idx < len(names)) else f"source_{idx}"
+        couplings.append(
+            JunctionCoupling(
+                indices=contrib.indices,
+                weights=contrib.weights,
+                rth_jc_k_w=rth_val,
+                name=name,
+            )
+        )
+    return couplings
+
+
 def build_sparse_source_contributions(
     board: Any,
     copper_ids: List[int],
@@ -1026,6 +1052,31 @@ def build_sparse_source_contributions(
         contributions.append(SparsePadContribution(indices=uniq_idx, weights=merged_w))
 
     return contributions
+
+
+def build_junction_couplings(
+    pad_contributions: Sequence[SparsePadContribution],
+    rth_jc_values: Sequence[Optional[float]],
+    names: Optional[Sequence[str]] = None,
+) -> List[JunctionCoupling]:
+    """Build 0D junction couplings for heat sources that specify ``rth_jc_k_w``."""
+    couplings: List[JunctionCoupling] = []
+    for idx, contrib in enumerate(pad_contributions):
+        if idx >= len(rth_jc_values):
+            break
+        rth_val = parse_optional_rth_jc(rth_jc_values[idx])
+        if rth_val is None or contrib.indices.size <= 1:
+            continue
+        name = str(names[idx]) if (names is not None and idx < len(names)) else f"source_{idx}"
+        couplings.append(
+            JunctionCoupling(
+                indices=contrib.indices,
+                weights=contrib.weights,
+                rth_jc_k_w=rth_val,
+                name=name,
+            )
+        )
+    return couplings
 
 
 def _pwl_interval_average(

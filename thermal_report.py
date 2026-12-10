@@ -3299,8 +3299,8 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
         )
     if has_junction:
         note_text += (
-            " T_j = T_avg + P * R_th,jc estimates junction temperature using the specified "
-            "Junction-to-Case (bottom) or Junction-to-Board thermal resistance, and "
+            " Sources with R_th,jc use a coupled 0D junction node distributing heat across the pad(s) "
+            "according to local thermal resistance, yielding T_j = T_avg + P * R_th,jc and "
             "R_th,ja = R_th,eff + R_th,jc (quasi-static in transient mode)."
         )
     note = f"<p class='section-note' style='margin:10px 0 0'>{_esc(note_text)}</p>"
