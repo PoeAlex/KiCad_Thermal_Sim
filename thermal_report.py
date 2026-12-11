@@ -205,7 +205,7 @@ REPORT_STYLE = """
     border-radius: 8px;
     transition: background .15s, color .15s;
   }
-  .report-nav a:hover { background: var(--accent-soft); color: var(--accent); }
+  .report-nav a[aria-current], .report-nav a:hover { background: var(--accent-soft); color: var(--accent); }
   .nav-status { margin-left: auto; font-size: .78rem; color: var(--muted); }
 
   /* Section Cards */
@@ -2458,7 +2458,8 @@ def _build_summary_metrics(
     top_layer = layers[0] if layers else None
     bottom_layer = layers[-1] if layers else None
     layer_max_values = [layer.get("max_c") for layer in layers if layer.get("max_c") is not None]
-    overall_peak = max(layer_max_values) if layer_max_values else None
+    final_max = max(layer_max_values) if layer_max_values else None
+    overall_peak = k_norm_info.get("peak_board_c", final_max)
 
     actual_res, res_detail, _grid_label, _limit_mode = _resolve_grid_summary(
         settings, interactive_heatmap, k_norm_info
@@ -2468,6 +2469,11 @@ def _build_summary_metrics(
 
     # Tier 1: Hero KPI cards
     peak_parts = []
+    if "peak_board_time_s" in k_norm_info:
+        peak_parts.append(f"at {k_norm_info['peak_board_time_s']:.6g} s")
+        if final_max is not None:
+            peak_parts.append(f"Final maximum {final_max:.2f} C")
+        peak_parts.append("Final layers")
     if top_layer and top_layer.get("max_c") is not None:
         peak_parts.append(f"Top ({top_layer.get('name', 'Top')}): {float(top_layer.get('max_c')):.2f} C")
     if bottom_layer and bottom_layer.get("max_c") is not None and bottom_layer is not top_layer:
@@ -2500,13 +2506,15 @@ def _build_summary_metrics(
         if isinstance(item, dict) and item.get("t_j_c") is not None
     ]
     if tj_candidates:
-        max_tj_item = max(tj_candidates, key=lambda item: float(item["t_j_c"]))
+        max_tj_item = max(tj_candidates, key=lambda item: float(item.get("peak_t_j_c", item["t_j_c"])))
         tj_detail_parts = [str(max_tj_item.get("name", ""))]
+        if "peak_t_j_time_s" in max_tj_item:
+            tj_detail_parts.append(f"Peak at {max_tj_item['peak_t_j_time_s']:.6g} s, final {max_tj_item['t_j_c']:.2f} C")
         if max_tj_item.get("rth_jc_k_w") is not None:
             tj_detail_parts.append(f"R_th,jc {float(max_tj_item['rth_jc_k_w']):.2f} K/W")
         hero_cards.append((
             "Max Junction (T_j)",
-            _fmt_num(max_tj_item["t_j_c"], 2, " C"),
+            _fmt_num(max_tj_item.get("peak_t_j_c", max_tj_item["t_j_c"]), 2, " C"),
             " · ".join(part for part in tj_detail_parts if part) or None,
             "metric-card metric-card--thermal",
         ))
@@ -3274,7 +3282,9 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
     headers = ["Source", "Pads"] if has_groups else ["Pad"]
     headers.extend(["Power", "T_avg", "T_max", "ΔT_avg", eff_header, peak_header])
     if has_junction:
-        headers.extend(["R_th,jc", "T_j", f"{rth_prefix},ja"])
+        headers.extend(["R_th,jc", "T_j final" if is_transient else "T_j", f"{rth_prefix},ja"])
+        if is_transient:
+            headers.extend(["T_j peak", "Peak time", "C junction"])
     if has_to_sink:
         headers.append("R_th,pad->sink")
     if has_tim_split:
@@ -3310,6 +3320,10 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
             row.append(_fmt_num(rth_jc_v, 2, " K/W") if rth_jc_v is not None else "—")
             row.append(_fmt_num(tj_v, 2, " C") if tj_v is not None else "—")
             row.append(_fmt_num(rth_ja_v, 2, " K/W") if rth_ja_v is not None else "—")
+            if is_transient:
+                row.extend([_fmt_num(item.get("peak_t_j_c"), 2, " C"),
+                            _fmt_num(item.get("peak_t_j_time_s"), 6, " s"),
+                            _fmt_num(item.get("junction_capacity_j_k"), 6, " J/K")])
         if has_to_sink:
             row.append(_fmt_num(item.get("rth_to_sink_k_w"), 2, " K/W"))
         if has_tim_split:
@@ -3323,10 +3337,12 @@ def _build_pad_rth_section(pad_power, pad_rth_metrics=None):
         rows.append(row)
 
     note_text = (
-        "R_th,eff = (T_avg - T_amb) / P equals exact isolated board R_th for a single heat source "
-        "and reflects loaded operating R_th (including thermal crosstalk) when multiple heat sources "
-        "or Joule heating are active."
+        "R_th,eff = (T_avg - T_amb) / P includes other sources and fixed sink offsets. "
     )
+    if has_self:
+        note_text += " R_th,self isolates the response to the source alone. Coupling ΔT includes any sink offset."
+    if is_transient:
+        note_text += " Pad temperatures and layer maps show the final step. Peaks use all solved time steps."
     if has_tim_split:
         note_text += (
             " R_th,Top→Bot = (T_pad − T_bot) / P is the through-PCB resistance under the pad "
@@ -3619,7 +3635,7 @@ def _build_curated_setup_rows(settings, k_norm_info, interactive_heatmap):
         settings, interactive_heatmap, k_norm_info
     )
     requested_res = k_norm_info.get("grid_requested_res_mm", settings.get("res"))
-    mode_str = "Steady-State" if settings.get("steady_state") else (
+    mode_str = "Steady-State" if settings.get("steady_state") and "peak_board_time_s" not in k_norm_info else (
         f"Transient ({_fmt_num(settings.get('time'), 2, ' s')})" if "time" in settings else "n/a"
     )
     uniform_nodes = k_norm_info.get("equivalent_uniform_nodes") or k_norm_info.get("N")
@@ -3635,6 +3651,9 @@ def _build_curated_setup_rows(settings, k_norm_info, interactive_heatmap):
         ("Solver Backend", str(k_norm_info.get("backend") or "n/a")),
         ("Snapshots", f"enabled (target {settings.get('snap_count', 0)})" if settings.get("snapshots") else "disabled"),
     ]
+    for key, value in (settings.get("materials") or {}).items():
+        units = {"k": "W/(m·K)", "rho": "kg/m³", "cp": "J/(kg·K)"}
+        rows.append((key, f"{value} {units.get(key.split('_')[0], '')}"))
     return rows
 
 
@@ -4243,6 +4262,20 @@ def write_html_report(
         + "".join(nav_links)
         + "<span id='notes-draft-status' class='nav-status'></span>"
         + "</nav>"
+        + """<script>
+        document.addEventListener('DOMContentLoaded', () => {
+          const links = Array.from(document.querySelectorAll('.report-nav a'));
+          function highlight() {
+            const active = links.filter(a => document.querySelector(a.hash)?.getBoundingClientRect().top <= 100).pop() || links[0];
+            links.forEach(a => {
+              if (a === active) a.setAttribute('aria-current','location');
+              else a.removeAttribute('aria-current');
+            });
+          }
+          window.addEventListener('scroll', highlight, {passive:true});
+          highlight();
+        });
+        </script>"""
     )
 
     # Section 1: Summary

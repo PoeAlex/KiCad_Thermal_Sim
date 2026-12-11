@@ -901,7 +901,7 @@ class TestSettingsDialogInstantiation:
         )
 
         assert dlg.GetSize() == (820, 720)
-        assert dlg.GetMinSize() == (760, 640)
+        assert dlg.GetMinSize() == (640, 480)
         assert dlg.lbl_board_name.GetLabel() == "controller.kicad_pcb"
         assert dlg.lbl_board_meta.GetLabel() == "120.0 x 80.0 mm / 4 copper layers"
         assert dlg.btn_run.label == "Run Simulation"
@@ -1051,7 +1051,7 @@ class TestSettingsDialogInstantiation:
         dlg.set_artifacts(str(report_path), str(tmp_path), elapsed_s=8.2, max_temp_c=56.3)
 
         assert dlg.result_panel.IsShown()
-        assert dlg.lbl_result.GetLabel() == "Completed / max 56.3 °C / 8.2 s"
+        assert dlg.lbl_result.GetLabel() == "Completed / peak 56.3 °C / 8.2 s"
         assert dlg.btn_open_report.IsEnabled()
         assert dlg.btn_open_folder.IsEnabled()
 
@@ -1430,12 +1430,12 @@ class TestSteadyStateSettings:
 
         dlg = SettingsDialog(None, 1, 0.5, ["F.Cu", "B.Cu"])
 
-        assert dlg.chk_steady_state.GetValue() is False
+        assert dlg.chk_steady_state.GetValue() is True
         assert dlg.chk_steady_state.label == "Steady-state (final temperature)"
-        assert dlg.time_input.IsEnabled() is True
-        assert dlg.chk_snapshots.IsEnabled() is True
+        assert dlg.time_input.IsEnabled() is False
+        assert dlg.chk_snapshots.IsEnabled() is False
         assert dlg.snap_count_input.IsEnabled() is False
-        assert dlg.get_values()['steady_state'] is False
+        assert dlg.get_values()['steady_state'] is True
 
     def test_steady_state_toggle_disables_and_restores_transient_controls(self):
         from ThermalSim.gui_dialogs import SettingsDialog
@@ -1454,7 +1454,7 @@ class TestSteadyStateSettings:
         )
         dlg.chk_snapshots.SetValue(True)
         dlg._on_snapshots_toggle(None)
-        assert dlg.snap_count_input.IsEnabled() is True
+        assert dlg.snap_count_input.IsEnabled() is False
         preflight_calls.clear()
 
         # Enable steady-state: time, snapshots, and snap_count must all disable

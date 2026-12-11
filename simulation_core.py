@@ -222,7 +222,7 @@ def estimate_solver_cost(
         return (nodes * mb_per_million + 999_999) // 1_000_000
 
     current_enabled = bool(settings.get("current_enabled", False))
-    if compact_enabled and mg_enabled:
+    if compact_enabled and mg_enabled and not settings.get("materials") and not settings.get("_outline_grid"):
         # Calibrated against real-world v0.5.5 measurements:
         # - Thermal-only 93.7M nodes -> 5.0 GiB Peak RSS (~54 MB/M)
         # - Coupled Current Heating 21.1M nodes -> 1.79 GiB Peak RSS (~87 MB/M)
@@ -606,7 +606,7 @@ def derive_stackup_thicknesses(
     if isinstance(stack_board_thick, (int, float)) and stack_board_thick > 0:
         total_thick_mm_used = float(stack_board_thick)
 
-    fallback_gap_mm = total_thick_mm_used / max(1, len(copper_ids) - 1)
+    fallback_gap_mm = max(0.001, total_thick_mm_used - sum(copper_thickness_mm_used)) / max(1, len(copper_ids) - 1)
     use_uniform_gap = len(stack_gaps) != max(0, len(copper_ids) - 1)
     if not use_uniform_gap:
         for g in stack_gaps:
@@ -718,8 +718,7 @@ def build_dense_capacity(
         V_cu = pixel_area * t_cu[layer_idx]
         V_fr4 = pixel_area * t_fr4_eff[layer_idx]
         mask = copper_mask[layer_idx]
-        C_layer = np.where(mask, rho_cu * cp_cu * V_cu, rho_fr4 * cp_fr4 * V_fr4)
-        C_layer += mask * (rho_fr4 * cp_fr4 * V_fr4)
+        C_layer = rho_fr4 * cp_fr4 * V_fr4 + np.asarray(mask, dtype=np.float64) * (rho_cu * cp_cu * V_cu)
         C_layers[layer_idx] = C_layer
     if pad_cap_areal > 0.0 and np.any(heatsink_mask):
         pad_cap_per_cell = pad_cap_areal * pixel_area
@@ -958,31 +957,6 @@ def build_sparse_pad_contributions(
         contributions.append(SparsePadContribution(indices=indices, weights=weights))
 
     return contributions
-
-
-def build_junction_couplings(
-    pad_contributions: Sequence[SparsePadContribution],
-    rth_jc_values: Sequence[Optional[float]],
-    names: Optional[Sequence[str]] = None,
-) -> List[JunctionCoupling]:
-    """Build 0D junction couplings for heat sources that specify ``rth_jc_k_w``."""
-    couplings: List[JunctionCoupling] = []
-    for idx, contrib in enumerate(pad_contributions):
-        if idx >= len(rth_jc_values):
-            break
-        rth_val = parse_optional_rth_jc(rth_jc_values[idx])
-        if rth_val is None or contrib.indices.size <= 1:
-            continue
-        name = str(names[idx]) if (names is not None and idx < len(names)) else f"source_{idx}"
-        couplings.append(
-            JunctionCoupling(
-                indices=contrib.indices,
-                weights=contrib.weights,
-                rth_jc_k_w=rth_val,
-                name=name,
-            )
-        )
-    return couplings
 
 
 def build_sparse_source_contributions(
@@ -1270,6 +1244,13 @@ def _parse_pad_power_entry(pwr: Any) -> Tuple[Optional[float], bool, str]:
     return None, True, str(pwr)
 
 
+def has_fixed_offset(settings, contact, amb):
+    """A fixed sink at a different temperature adds an independent forcing term."""
+    return bool(settings.get("use_heatsink") and settings.get("pad_sink_mode", "fixed") == "fixed"
+                and not settings.get("pad_sink_temp_use_ambient", True)
+                and settings.get("pad_sink_temp_c") != amb and np.any(contact))
+
+
 def compute_pad_rth_metrics(
     T_final: np.ndarray,
     pad_contributions: Sequence[SparsePadContribution],
@@ -1278,6 +1259,7 @@ def compute_pad_rth_metrics(
     *,
     steady_state: bool = False,
     heatsink_temp_c: Optional[float] = None,
+    fixed_offset: bool = False,
     joule_loss_w: float = 0.0,
     self_rth_by_pad: Optional[Dict[int, float]] = None,
     heatsink_mask: Optional[np.ndarray] = None,
@@ -1295,7 +1277,7 @@ def compute_pad_rth_metrics(
     rc = 0
     n_layers = 0
     if heatsink_mask is not None and sink_f is not None:
-        hs_2d = np.asarray(heatsink_mask, dtype=bool)
+        hs_2d = np.asarray(heatsink_mask, dtype=float)
         if hs_2d.ndim == 2 and np.any(hs_2d):
             rc = int(hs_2d.size)
             hs_flat = hs_2d.reshape(-1)
@@ -1323,7 +1305,7 @@ def compute_pad_rth_metrics(
         parsed_entries.append((idx, str(name), contribution, power_val, power_label))
 
     is_isolated = (
-        n_active_const == 1
+        n_active_const == 1 and not fixed_offset
         and n_pwl == 0
         and float(joule_loss_w or 0.0) <= 1e-9
     )
@@ -1372,7 +1354,7 @@ def compute_pad_rth_metrics(
             pos_2d = indices % rc
             in_hs = hs_flat[pos_2d]
             tim_overlap = (
-                float(np.sum(weights[in_hs]) / w_sum)
+                float(np.dot(weights, in_hs) / w_sum)
                 if w_sum > 0.0
                 else float(np.mean(in_hs))
             )
@@ -1486,6 +1468,8 @@ def attach_junction_transient_series(
                 continue
             if rth_jc is None:
                 continue
+            if pad_entry.get("tj_c"):
+                continue
             avg_c = pad_entry.get("avg_c") or []
             if not avg_c:
                 continue
@@ -1509,3 +1493,53 @@ def attach_junction_transient_series(
                 pad_entry["rth_jc_k_w"] = float(rth_jc)
 
     return pad_transient_history
+
+
+def material_properties(settings):
+    """Thermal SI values in the same order for dialog and batch simulations."""
+    overrides = settings.get("materials", {})
+    return (
+        overrides.get("k_cu", 390.), overrides.get("k_fr4_z", .3),
+        overrides.get("rho_cu", 8960.), overrides.get("cp_cu", 385.),
+        overrides.get("rho_fr4", 1850.), overrides.get("cp_fr4", 1100.),
+    )
+
+
+def physical_grid(state, settings):
+    """Private operator inputs. Never serialize large geometry arrays in job settings."""
+    cfg = dict(settings)
+    cfg["_board"] = getattr(state, "board_fraction", None)
+    cfg["_barrels"] = getattr(state, "barrels", None)
+    fractions = getattr(state, "trace_fraction", None)
+    copper = state.copper_mask
+    if fractions is not None:
+        copper = np.where(fractions > 0, fractions, copper)
+    simple = (fractions is None and cfg["_barrels"] is None and cfg["_board"] is None
+              and (state.heatsink_mask.dtype == bool or not np.any(state.heatsink_mask))
+              and not settings.get("materials"))
+    return cfg, copper, simple
+
+
+def correct_capacity(C, cfg, gaps, t_cu, rho_cu, cp_cu, rho_fr4, cp_fr4, area, tim):
+    """Partition board and via volumes equally between adjoining layer nodes."""
+    frac = cfg["_board"]
+    barrels = cfg["_barrels"]
+    if frac is None and barrels is None:
+        return
+    layers = C.reshape(len(t_cu), -1)
+    if frac is not None:
+        extra = tim.ravel() * float(cfg.get("pad_cap_areal", 0)) * area
+        layers[-1] -= extra
+        layers *= frac.ravel()
+        layers[-1] += extra
+    if barrels is not None:
+        for i, gap in enumerate(gaps):
+            active = barrels[(barrels[:, 1] <= i) & (barrels[:, 2] > i)]
+            pixels = active[:, 0].astype(np.intp)
+            # Copper foil already belongs to the plane. Only replace dielectric
+            # in the gap and subtract the hollow bore from both half foils.
+            cu, hole = active[:, 3], active[:, 4]
+            excess = (cu*rho_cu*cp_cu - hole*rho_fr4*cp_fr4) * gap
+            for j in (i, i+1):
+                np.add.at(layers[j], pixels, .5*(excess - (hole-cu)*rho_cu*cp_cu*t_cu[j]))
+        np.maximum(C, 0., out=C)

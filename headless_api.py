@@ -22,6 +22,8 @@ import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from .simulation_core import physical_grid, correct_capacity, has_fixed_offset, material_properties
+from .transient import prepare_transient, with_joule, apply_junction_metrics
 import pcbnew
 
 from .capabilities import (
@@ -890,6 +892,8 @@ def _normalize_power_pads_input(raw_pads: Any, fallback_power: str = "1.0") -> L
                 entry["_invalid_distribution"] = str(raw_dist)
             if not isinstance(raw_members, list) or len(members) == 0:
                 entry["_empty_group"] = True
+            if "junction_capacity_j_k" in item:
+                entry["junction_capacity_j_k"] = item["junction_capacity_j_k"]
             if rth_jc_val is not None:
                 entry["rth_jc_k_w"] = rth_jc_val
             if rth_jc_error is not None:
@@ -914,6 +918,8 @@ def _normalize_power_pads_input(raw_pads: Any, fallback_power: str = "1.0") -> L
         }
         if item.get("pad_key"):
             entry["pad_key"] = str(item["pad_key"])
+        if "junction_capacity_j_k" in item:
+            entry["junction_capacity_j_k"] = item["junction_capacity_j_k"]
         if rth_jc_val is not None:
             entry["rth_jc_k_w"] = rth_jc_val
         if rth_jc_error is not None:
@@ -1220,6 +1226,7 @@ def normalize_job_config(
         "thick": thick,
         "h_conv": h_conv,
         "h_conv_bottom": h_conv_bottom,
+        "materials": dict(raw["materials"]) if isinstance(raw.get("materials"), dict) else {},
         "environment_mode": environment_mode,
         "via_plating_um": via_plating_um,
         "via_fill": via_fill,
@@ -1588,6 +1595,13 @@ def _validate_with_context(
             "target": "time",
             "message": f"Simulation time must be > 0 in transient mode (got {norm['time']}).",
         })
+    if "materials" in job_config and not isinstance(job_config["materials"], dict):
+        errors.append({"code": "INVALID_MATERIAL", "message": "materials must be an object."})
+    material_keys = {"k_cu", "k_fr4_z", "k_fr4_xy", "rho_cu", "cp_cu", "rho_fr4", "cp_fr4"}
+    for key, value in norm["materials"].items():
+        if (key not in material_keys or type(value) not in (int, float)
+                or not math.isfinite(value) or value <= 0):
+            errors.append({"code":"INVALID_MATERIAL", "message":f"Invalid material property {key}: {value!r}."})
     if norm["h_conv"] < 0.0:
         errors.append({
             "code": "INVALID_PARAMETER",
@@ -1786,6 +1800,13 @@ def _validate_with_context(
 
     for pspec in norm["power_pads"]:
         source_label = pspec.get("name") or f"{pspec.get('ref', '')}.{pspec.get('pad', '')}"
+        try:
+            cj = float(pspec.get("junction_capacity_j_k", 0.))
+            if not math.isfinite(cj) or cj < 0 or (cj and not pspec.get("rth_jc_k_w")):
+                raise ValueError
+        except (ValueError, TypeError):
+            errors.append({"code":"INVALID_JUNCTION_CAPACITY", "message":f"{source_label}: Cj requires positive RθJC and finite C ≥ 0."})
+            continue
         if pspec.get("_rth_jc_error"):
             errors.append({
                 "code": "INVALID_RTH_JC",
@@ -1876,6 +1897,7 @@ def _validate_with_context(
             }
             if pspec.get("rth_jc_k_w") is not None:
                 group_out["rth_jc_k_w"] = float(pspec["rth_jc_k_w"])
+                if cj: group_out["junction_capacity_j_k"] = cj
             resolved_power_pads.append(group_out)
             continue
 
@@ -1910,6 +1932,7 @@ def _validate_with_context(
         }
         if pspec.get("rth_jc_k_w") is not None:
             single_out["rth_jc_k_w"] = float(pspec["rth_jc_k_w"])
+            if cj: single_out["junction_capacity_j_k"] = cj
         resolved_power_pads.append(single_out)
 
     if isinstance(job_config, dict):
@@ -2039,7 +2062,7 @@ def _validate_with_context(
     grid = _estimate_solver_grid(
         bbox,
         max(1e-4, float(norm["res"])),
-        norm,
+        dict(norm, _outline_grid=hasattr(board, "GetBoardPolygonOutlines")),
         len(copper_ids),
         area=area,
     )
@@ -2507,7 +2530,7 @@ def _evaluate_limits(
             })
         else:
             for item in tj_items:
-                actual_c = float(item["t_j_c"])
+                actual_c = float(item.get("peak_t_j_c", item["t_j_c"]))
                 if actual_c > limit_f:
                     violations.append({
                         "rule": "max_tj_c",
@@ -2694,7 +2717,7 @@ def compute_self_rth_by_pad_matrix_free(
     has_joule = float(joule_loss_w or 0.0) > 1e-9
     if not active_indices or len(active_indices) > 12:
         return None
-    if len(active_indices) == 1 and not has_joule:
+    if len(active_indices) == 1 and not has_joule and not config.fixed_offset:
         return None
 
     unit_config = SolverConfig(
@@ -2815,20 +2838,22 @@ def build_semantic_summary(
     """
     T_arr = np.asarray(T, dtype=np.float64)
     amb = float(settings.get("amb", 25.0))
-    board_min_c = float(np.min(T_arr))
-    board_max_c = float(np.max(T_arr))
-    board_mean_c = float(np.mean(T_arr))
+    surface = getattr(result, "board_fraction", None)
+    active = T_arr if surface is None else T_arr[:, surface>0]
+    board_min_c = float(np.min(active))
+    board_max_c = float(np.max(active))
+    board_mean_c = float(np.mean(active) if surface is None else np.mean([np.average(t, weights=surface) for t in T_arr]))
 
     layers_summary = []
     for idx in range(T_arr.shape[0]):
         lname = layer_names[idx] if idx < len(layer_names) else f"Layer {idx}"
-        layer_slice = T_arr[idx]
+        layer_slice = T_arr[idx] if surface is None else active[idx]
         layers_summary.append({
             "index": idx,
             "name": lname,
             "min_c": float(np.min(layer_slice)),
             "max_c": float(np.max(layer_slice)),
-            "mean_c": float(np.mean(layer_slice)),
+            "mean_c": float(np.mean(layer_slice) if surface is None else np.average(T_arr[idx], weights=surface)),
         })
 
     k_norm = getattr(result, "k_norm_info", None) or {}
@@ -3002,6 +3027,7 @@ def _build_geometry_context_key(grid: GridEstimate, settings: Dict[str, Any]) ->
         str(settings.get("area_mode", "full")),
         round(float(settings.get("pad_dist_mm", 0.0) or 0.0), 6),
         bool(settings.get("use_heatsink", False)),
+        tuple(sorted(settings.get("materials", {}).items())),
         round(float(via_plating_um), 4),
         via_fill,
     )
@@ -3130,10 +3156,7 @@ def run_headless_simulation(
         "area_active_nets": list(area.active_net_names),
     }
 
-    k_cu = 390.0
-    k_fr4 = 0.3
-    rho_cu, cp_cu = 8960.0, 385.0
-    rho_fr4, cp_fr4 = 1850.0, 1100.0
+    k_cu, k_fr4, rho_cu, cp_cu, rho_fr4, cp_fr4 = material_properties(settings)
     via_plating_um, via_fill = resolve_via_settings(settings)
     h_top, h_bottom = resolve_convection_settings(settings)
 
@@ -3204,7 +3227,7 @@ def run_headless_simulation(
             cached_context["geometry_state"] = geometry_state
             cached_context["geometry_key"] = geom_key
 
-    copper_mask = geometry_state.copper_mask
+    physics, copper_mask, simple_grid = physical_grid(geometry_state, settings)
     via_map_3d = getattr(geometry_state, "via_map_3d", None)
     has_via_map_3d = via_map_3d is not None
     V_map = via_map_3d if has_via_map_3d else geometry_state.via_map
@@ -3227,7 +3250,7 @@ def run_headless_simulation(
 
     use_compact_uniform = (
         use_fast_engine
-        and not has_via_map_3d
+        and simple_grid and not has_via_map_3d
         and build_compact_structured_operator is not None
         and build_structured_operator is _ORIG_BUILD_STRUCTURED_OPERATOR
     )
@@ -3252,6 +3275,8 @@ def run_headless_simulation(
             H_map,
         )
 
+    if C is not None:
+        correct_capacity(C, physics, gap_m, t_cu, rho_cu, cp_cu, rho_fr4, cp_fr4, pixel_area, H_map)
     RC = rows * cols
     N = RC * layer_count
     power_source_specs = vctx.get("resolved_power_sources")
@@ -3337,9 +3362,7 @@ def run_headless_simulation(
             q_base, base_q_func = _build_power_vector(pad_sources, pad_contributions, N)
         Q = q_base + q_j
         if base_q_func is not None:
-            def q_func_with_joule(t, _base=base_q_func, _q_joule=q_j):
-                return _base(t) + _q_joule
-            Q_func = q_func_with_joule
+            Q_func = with_joule(base_q_func, q_j)
 
     try:
         if settings.get("current_enabled"):
@@ -3360,6 +3383,7 @@ def run_headless_simulation(
                         "ambient_c": amb,
                         "gap_m": gap_m,
                         "equipotential_pads": True,
+                        "board_mask": getattr(geometry_state, "area_mask", None) if physics["_board"] is not None else None,
                     },
                 )
                 electrical_result = call_with_supported_kwargs(
@@ -3391,7 +3415,7 @@ def run_headless_simulation(
                 electro_thermal_passes = 1
                 initial_loss_w = float(electrical_result.total_loss_w)
                 coupled_loss_w = initial_loss_w
-                can_consume_qj = N >= 5_000_000
+                can_consume_qj = N >= 5_000_000 and settings.get("steady_state") and not has_pwl_sources
                 if q_joule is not None and np.any(q_joule):
                     _apply_joule_heating(q_joule, can_consume_qj=can_consume_qj)
                     if can_consume_qj and not has_pwl_sources:
@@ -3481,7 +3505,7 @@ def run_headless_simulation(
                 V_map,
                 gap_m,
                 H_map_float,
-                settings,
+                physics,
                 amb,
             )
 
@@ -3493,7 +3517,7 @@ def run_headless_simulation(
         if build_heatsink_model is not _ORIG_BUILD_HEATSINK_MODEL or not use_compact_path:
             H_map_float = H_map.astype(np.float64, copy=False)
             heatsink_model = build_heatsink_model(
-                layer_count, rows, cols, dx, dy, H_map_float, settings, amb
+                layer_count, rows, cols, dx, dy, H_map_float, physics, amb
             )
         elif use_compact_uniform:
             heatsink_model = K_matrix.build_heatsink_model(settings, amb)
@@ -3537,6 +3561,9 @@ def run_headless_simulation(
         )
 
         resolved_power_pads_list = vctx.get("resolved_power_pads") or []
+        config.fixed_offset = has_fixed_offset(settings, H_map, amb)
+        prepare_transient(config, resolved_power_pads_list, pad_contributions, pad_sources, settings,
+                          electrical_result, solve_electrical_heating, board, terminals, electrical_config, buses)
         junction_couplings = build_junction_couplings(
             pad_contributions,
             [p_item.get("rth_jc_k_w") for p_item in resolved_power_pads_list],
@@ -3587,9 +3614,20 @@ def run_headless_simulation(
 
         result = _solve_thermal_once()
 
-        # 2-pass (up to 3-pass) electro-thermal coupling: update rho_cu(T)
+        feedback = getattr(config, "feedback", None)
+        if feedback:
+            feedback.update(result.T)
+            electrical_result = feedback.last
+            q_joule_vis = electrical_result.q_joule
+            electrical_summary.update(
+                total_loss_w=electrical_result.total_loss_w,
+                coupled_loss_w=electrical_result.total_loss_w,
+                electro_thermal_passes=feedback.passes,
+                warnings=list(electrical_result.warnings),
+                nets=[_serialize_net_summary(item) for item in electrical_result.net_summaries],
+            )
         if (
-            settings.get("current_enabled")
+            steady_state and settings.get("current_enabled")
             and settings.get("electro_thermal_coupling", True)
             and electrical_result is not None
             and electrical_result.valid
@@ -3637,7 +3675,7 @@ def run_headless_simulation(
                 coupled_loss_w = loss_new
                 electro_thermal_passes = pass_idx
                 q_joule = electrical_result.q_joule
-                can_consume_qj = N >= 5_000_000
+                can_consume_qj = N >= 5_000_000 and settings.get("steady_state") and not has_pwl_sources
                 _apply_joule_heating(q_joule, can_consume_qj=can_consume_qj)
                 if can_consume_qj and not has_pwl_sources:
                     electrical_result.q_joule = None
@@ -3683,7 +3721,7 @@ def run_headless_simulation(
             else 0.0
         )
         if steady_state and not getattr(result, "aborted", False):
-            if settings.get("compute_self_rth", False):
+            if config.fixed_offset or settings.get("compute_self_rth", False):
                 self_rth_by_pad = compute_self_rth_by_pad_matrix_free(
                     config,
                     K_matrix,
@@ -3771,6 +3809,8 @@ def run_headless_simulation(
                     "heatsink_inactive_reason": "No thermal coupling to enclosure (enable TIM pad or set internal convection h > 0)",
                 })
 
+    if physics["_board"] is not None:
+        result.board_fraction = physics["_board"]
     pad_power_rows = []
     source_metadata = []
     probe_sources = []
@@ -3832,9 +3872,11 @@ def run_headless_simulation(
             ),
             "layer_count": layer_count,
             "source_metadata": source_metadata,
+            "fixed_offset": config.fixed_offset,
         },
     )
 
+    apply_junction_metrics(pad_rth_metrics, getattr(result, "pad_transient_history", None), amb)
     artifacts = {
         "run_dir": str(out_dir) if out_dir is not None else None,
         "summary_json": None,

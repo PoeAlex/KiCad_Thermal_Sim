@@ -419,6 +419,7 @@ class GeometryCache:
                     x_centers_iu=archive["x_centers_iu"],
                     y_centers_iu=archive["y_centers_iu"],
                     via_map_3d=via_map_3d,
+                    **{key: archive[key] for key in ("board_fraction","trace_fraction","barrels") if key in archive},
                 )
             if fmt == "dict_v1":
                 result = _decode_json_safe(meta.get("json_items", {}))
@@ -440,6 +441,9 @@ class GeometryCache:
                 "x_centers_iu": np_mod.asarray(value.x_centers_iu),
                 "y_centers_iu": np_mod.asarray(value.y_centers_iu),
             }
+            for key in ("board_fraction", "trace_fraction", "barrels"):
+                if getattr(value, key, None) is not None:
+                    arrays[key] = getattr(value, key)
             has_area_mask = value.area_mask is not None
             if has_area_mask:
                 arrays["area_mask"] = np_mod.asarray(value.area_mask)
@@ -650,7 +654,8 @@ def geometry_cache_key(snapshot: BoardSnapshot, grid: GridEstimate, settings, pa
         if raw_area_mode is not None else None
     )
     payload = {
-        "geometry_cache_version": 4,
+        "geometry_cache_version": 6,
+        "materials": settings.get("materials", {}),
         "board": snapshot.fingerprint,
         "grid": {
             "res": grid.actual_res_mm,

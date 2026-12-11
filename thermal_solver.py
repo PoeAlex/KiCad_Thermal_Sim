@@ -232,6 +232,8 @@ class HeatsinkModel:
     environment_mode: str = "open_air"
     bot_air_conductance_scalar: float = 0.0
     pad_mask_flat: Optional[np.ndarray] = None
+    surface_fraction: Optional[np.ndarray] = None
+    contact_fraction: Optional[np.ndarray] = None
 
     def __post_init__(self):
         if self.pad_conductance is not None:
@@ -292,18 +294,14 @@ def build_heatsink_coupling_vector(
 
     plane_cells = rows * cols
     g = np.zeros(layer_count * plane_cells, dtype=np.float64)
-    h_map_bool = (
-        np.asarray(H_map, dtype=bool).reshape(-1)
-        if use_heatsink
-        else np.zeros(plane_cells, dtype=bool)
-    )
-    bot_slice = g[(layer_count - 1) * plane_cells :]
-    if use_heatsink and np.any(h_map_bool):
-        bot_slice += h_map_bool.astype(np.float64) * (h_sink * pixel_area)
-    if closed_enclosure and h_air_bot > 0.0:
-        bot_slice += (~h_map_bool).astype(np.float64) * (h_air_bot * pixel_area)
-    if closed_enclosure and h_top > 0.0:
-        g[:plane_cells] += h_top * pixel_area
+    contact = np.asarray(H_map, dtype=float).ravel() if use_heatsink else np.zeros(plane_cells)
+    frac = settings.get("_board")
+    surface = 1. if frac is None else frac.ravel()
+    bot_slice = g[-plane_cells:]
+    bot_slice += contact * (h_sink * pixel_area)
+    if closed_enclosure:
+        bot_slice += (surface-contact) * (h_air_bot * pixel_area)
+        g[:plane_cells] += surface * (h_top * pixel_area)
     return g
 
 
@@ -352,6 +350,8 @@ def build_heatsink_model(
         environment_mode=env_mode,
         bot_air_conductance_scalar=(h_air_bot * pixel_area if closed_enclosure else 0.0),
         pad_mask_flat=(h_map_bool.reshape(-1).astype(np.uint8) if closed_enclosure else None),
+        surface_fraction=settings.get("_board"),
+        contact_fraction=np.asarray(H_map).ravel() if use_heatsink else None,
     )
 
 
@@ -393,6 +393,10 @@ class SolverConfig:
     time_stepping: str = "multi_phase"
     steady_state: bool = False
     early_stop: bool = True
+    track_component_peaks: bool = False
+    fixed_offset: bool = False
+    junctions: Optional[list] = None
+    feedback: Optional[Any] = None
 
     def __post_init__(self):
         if self.snap_times is None:
@@ -1531,7 +1535,7 @@ def _layer_sheet_conductance(
     """Compute per-cell sheet conductance ``s = k * t`` (Cu cells include parallel FR4)."""
     s_fr4 = float(k_fr4) * float(t_fr4_l)
     s_cu = float(k_cu) * float(t_cu_l) + s_fr4
-    return np.where(mask, s_cu, s_fr4)
+    return s_fr4 + np.asarray(mask, dtype=np.float64) * (s_cu - s_fr4)
 
 
 def _compute_layer_luts(
@@ -2744,7 +2748,8 @@ def _compute_bottom_boundary_terms(
     h_map_arr = np.asarray(H_map, dtype=np.float64)
     if not use_heatsink:
         h_map_arr = np.zeros_like(h_map_arr)
-    g_air_bot = ((1.0 - h_map_arr) * h_air_bot * pixel_area).ravel()
+    surface = settings.get("_board")
+    g_air_bot = (((1.0 if surface is None else surface) - h_map_arr) * h_air_bot * pixel_area).ravel()
     g_pad_bot = (h_map_arr * h_sink * pixel_area).ravel()
     diag_add_bot = g_air_bot + g_pad_bot
 
@@ -2800,7 +2805,7 @@ def build_structured_operator(
 
     for layer_idx in range(layer_count):
         s_layer = _layer_sheet_conductance(
-            copper_mask[layer_idx], k_cu, k_fr4, t_cu[layer_idx], t_fr4_eff[layer_idx]
+            copper_mask[layer_idx], k_cu, settings.get("materials", {}).get("k_fr4_xy", k_fr4), t_cu[layer_idx], t_fr4_eff[layer_idx]
         )
         if cols > 1:
             gx[layer_idx] = _harmonic_sheet_conductance(s_layer[:, :-1], s_layer[:, 1:]) * (dy / dx)
@@ -2841,7 +2846,25 @@ def build_structured_operator(
     env_mode = normalize_environment_mode(settings.get("environment_mode"))
     closed_enclosure = env_mode == "closed_enclosure"
     h_top, h_air_bot = _resolve_convection_coefficients(settings)
+    surface = settings.get("_board")
+    barrels = settings.get("_barrels")
+    if surface is not None:
+        gx *= np.minimum(surface[:, 1:], surface[:, :-1])
+        gy *= np.minimum(surface[1:, :], surface[:-1, :])
+        gz *= surface
+    if barrels is not None:
+        for i, gap in enumerate(gap_m):
+            active = barrels[(barrels[:, 1] <= i) & (barrels[:, 2] > i)]
+            pixels = active[:, 0].astype(np.intp)
+            cu, hole = active[:, 3], active[:, 4]
+            height = gap + .5*(t_cu[i]+t_cu[i+1])
+            base = pixel_area*k_fr4/gap
+            dst = gz[i].ravel()
+            dst[pixels] = base if surface is None else base*surface.ravel()[pixels]
+            np.add.at(dst, pixels, cu*k_cu/height + ((hole-cu)*.026-hole*k_fr4)/gap)
     top_addition = h_top * pixel_area
+    if surface is not None:
+        top_addition = top_addition * surface.ravel()
     boundary_diag[plane_indices] += top_addition
     if not closed_enclosure:
         boundary_rhs[plane_indices] += top_addition * amb
@@ -2871,6 +2894,13 @@ def build_structured_operator(
     boundary_rhs[bottom_indices] += b_add_bot
     h_area[bottom_indices] += hA_add_bot
 
+    if surface is not None:
+        # Keep a rectangular SPD system. Void rows have no incident edges or
+        # storage, and a zero-flux algebraic constraint T = ambient.
+        void = surface == 0
+        anchor = 1e-5
+        for array, value in ((boundary_diag, anchor), (boundary_rhs, anchor*amb), (h_area, anchor)):
+            array.reshape(layer_count,rows,cols)[:, void] = value
     diagonal_view = boundary_diag.reshape(layer_count, rows, cols).copy()
     if cols > 1:
         diagonal_view[:, :, :-1] += gx
@@ -3499,11 +3529,13 @@ def _heatsink_diagnostics(
             plane_size = pad_mask_flat.size
             t_top = T_flat[:plane_size]
             t_bot = T_flat[-plane_size:]
-            if top_g_scalar > 0.0:
-                p_top_to_hs = float(top_g_scalar * np.sum(t_top - t_hs))
-            hs_bool = pad_mask_flat.astype(bool, copy=False)
-            if bot_air_g_scalar > 0.0:
-                p_bot_air_to_hs = float(bot_air_g_scalar * np.sum((t_bot - t_hs)[~hs_bool]))
+            surface = heatsink_model.surface_fraction
+            surface = 1. if surface is None else surface.ravel()
+            contact = heatsink_model.contact_fraction
+            if contact is None:
+                contact = pad_mask_flat.astype(float)
+            p_top_to_hs = float(top_g_scalar * np.sum((t_top-t_hs)*surface))
+            p_bot_air_to_hs = float(bot_air_g_scalar * np.sum((t_bot-t_hs)*(surface-contact)))
             p_pad_to_hs = p_pcb_to_hs - p_top_to_hs - p_bot_air_to_hs
         else:
             p_pad_to_hs = p_pcb_to_hs
@@ -3586,12 +3618,6 @@ def _build_pwl_phase_plan(config: SolverConfig, node_count: int, Q_func):
         return _build_phase_plan(config, node_count)
 
     dt_base = max(float(config.dt_base), 1e-12)
-    if len(merged_bps) > 64:
-        step_count = max(int(config.steps_target), int(math.ceil(sim_time / dt_base)))
-        phase_dt = sim_time / step_count
-        pdef = {"name": "pwl_uniform", "frac": 1.0, "dt_scale": phase_dt / dt_base}
-        return "uniform", [(pdef, sim_time, step_count, phase_dt)]
-
     edges = [0.0] + merged_bps + [sim_time]
     plan = []
     for idx, (t_start, t_end) in enumerate(zip(edges[:-1], edges[1:])):
@@ -4285,12 +4311,29 @@ def run_simulation_matrix_free(
         else 0.0
     )
 
+    junctions = config.junctions or []
+    dynamic = [j for j in junctions if j.c]
+
+    def with_die_mass(base, scale):
+        # Eliminating Tj adds a positive rank-one term to the static junction.
+        if not dynamic:
+            return base
+        terms = [(j, scale*j.c / (1 + scale*j.c*j.r)) for j in dynamic]
+
+        def apply(vec):
+            out = base.matvec(vec)
+            for j, g in terms:
+                out[j.idx] += (g * np.dot(j.w, vec[j.idx])) * j.w
+            return out
+        return _LinearOperator(base.shape, apply)
+
     def compute_energy(temp_vec: np.ndarray) -> float:
         if C is None and is_compact:
             pcb_energy = operator.thermal_energy(temp_vec, ambient)
         else:
             np.subtract(temp_vec, ambient, out=pcg_workspaces[0])
             pcb_energy = float(np.dot(C, pcg_workspaces[0]))
+        pcb_energy += sum(j.c * (j.t - ambient) for j in dynamic)
         return pcb_energy + (c_hs * (t_hs - ambient) if hs_active else 0.0)
 
     def compute_pout(temp_vec: np.ndarray) -> float:
@@ -4328,6 +4371,7 @@ def run_simulation_matrix_free(
     previous_snapshot_time = 0.0
     previous_snapshot_energy = initial_energy
     energy_in_j = 0.0
+    interval_out = 0.0
     energy_out_j = 0.0
     balance_integral = 0.0
     pout_step = compute_pout(temperature)
@@ -4339,7 +4383,7 @@ def run_simulation_matrix_free(
     peak_board_time_s = 0.0
     peak_heatsink_c = float(t_hs) if hs_active else None
     peak_heatsink_time_s = 0.0 if hs_active else None
-    t_peak = temperature.copy() if node_count <= 5_000_000 else None
+    t_peak = temperature.copy() if node_count <= 5_000_000 or config.track_component_peaks else None
     backend_name = "Native-MatrixFree-PCG" if HAS_NATIVE_CORE else "MatrixFree-PCG"
 
     normalized_probes = []
@@ -4390,6 +4434,8 @@ def run_simulation_matrix_free(
             pad_probe_max[p_i].append(float(np.max(vals)))
             t_avg = float(np.dot(vals, p_w) / p_wsum) if p_wsum > 0.0 else float(np.mean(vals))
             pad_probe_avg[p_i].append(t_avg)
+            if p_i < len(junctions):
+                junctions[p_i].record(t_val, t_avg)
 
     record_pad_probes(0.0)
 
@@ -4537,7 +4583,9 @@ def run_simulation_matrix_free(
         max_relative_residual = max(max_relative_residual, relative_residual)
         pout_step = compute_pout(temperature)
         energy_in_j += dt_value * pin
-        energy_out_j += dt_value * pout_step
+        nonlocal interval_out
+        interval_out = (pout_step + .5 * interval_out) / 1.5 if bdf2_hs else pout_step
+        energy_out_j += dt_value * interval_out
         balance_integral = energy_in_j - energy_out_j
         record_pad_probes(current_time)
         return elapsed, iterations
@@ -4597,6 +4645,7 @@ def run_simulation_matrix_free(
                     be_preconditioner,
                     active_junction_couplings,
                 )
+                be_operator = with_die_mass(be_operator, inv_dt)
                 active_preconditioner = be_preconditioner
                 bind_be = getattr(be_preconditioner, "_bind_level0_workspaces", None)
                 if bind_be is not None:
@@ -4618,7 +4667,14 @@ def run_simulation_matrix_free(
                         Q_func, Q, current_time, current_time + phase_dt
                     )
                     pin = _power_sum(source)
+                elif config.feedback:
+                    source = Q
+                if config.feedback:
+                    source = source + config.feedback.update(temperature.reshape(layer_count, rows, cols))
+                    pin = _power_sum(source)
                 rhs = build_be_rhs(source)
+                for j in dynamic:
+                    j.prepare(rhs, current_time, phase_dt, False)
                 elapsed, iterations = advance(
                     rhs,
                     be_operator,
@@ -4667,6 +4723,7 @@ def run_simulation_matrix_free(
                         bdf_preconditioner,
                         active_junction_couplings,
                     )
+                    bdf_operator = with_die_mass(bdf_operator, 1.5 * inv_dt)
                     active_preconditioner = bdf_preconditioner
                     bind_bdf = getattr(bdf_preconditioner, "_bind_level0_workspaces", None)
                     if bind_bdf is not None:
@@ -4687,12 +4744,22 @@ def run_simulation_matrix_free(
                     if cancel_check and cancel_check():
                         aborted = True
                         break
+                    previous_source = source
                     if Q_func is not None:
                         source = _evaluate_step_power(
                             Q_func, Q, current_time, current_time + phase_dt
                         )
                         pin = _power_sum(source)
+                    if config.feedback:
+                        base_heat = Q if Q_func is None else source
+                        source = base_heat + config.feedback.update(temperature.reshape(layer_count, rows, cols))
+                        pin = _power_sum(source)
+                    # Apply the BDF2 derivative to the cumulative injected energy.
                     rhs = build_bdf2_rhs(source)
+                    if Q_func is not None or config.feedback:
+                        rhs += .5 * (source - previous_source)
+                    for j in dynamic:
+                        j.prepare(rhs, current_time, phase_dt, True)
                     elapsed, iterations = advance(
                         rhs,
                         bdf_operator,
@@ -4804,11 +4871,14 @@ def run_simulation_matrix_free(
             for p_max in pad_probe_max:
                 if p_max:
                     keep.add(int(np.argmax(p_max)))
+            for j in junctions:
+                if j.history:
+                    keep.add(int(np.argmax(j.history)))
             keep_indices = sorted(keep)
         else:
             keep_indices = list(range(n_pts))
         pad_transient_history = {
-            "times_s": [round(float(pad_probe_times[k]), 4) for k in keep_indices],
+            "times_s": [float(pad_probe_times[k]) for k in keep_indices],
             "pads": [
                 {
                     "name": p_name,
@@ -4819,6 +4889,11 @@ def run_simulation_matrix_free(
             ],
         }
 
+    if pad_transient_history:
+        for probe, j in zip(pad_transient_history["pads"], junctions):
+            if j.history:
+                probe.update(tj_c=[j.history[k] for k in keep_indices],
+                             junction_capacity_j_k=j.c, rth_jc_k_w=j.r)
     return SolverResult(
         T=final_view,
         aborted=aborted,

@@ -19,6 +19,8 @@ from dataclasses import asdict
 
 import pcbnew
 import numpy as np
+from .simulation_core import physical_grid, correct_capacity, has_fixed_offset, material_properties
+from .transient import prepare_transient, with_joule, apply_junction_metrics
 import wx
 
 from .capabilities import HAS_LIBS
@@ -481,6 +483,17 @@ def _estimate_solver_grid(
     )
 
 
+def _outline_key(poly):
+    """Include internal vertices and cutouts even if the bounding box is unchanged."""
+    rings = []
+    for i in range(poly.OutlineCount()):
+        chains = [poly.Outline(i)] + [poly.Hole(i, h) for h in range(poly.HoleCount(i))]
+        for chain in chains:
+            points = (chain.CPoint(j) for j in range(chain.PointCount()))
+            rings.append([(point.x, point.y) for point in points])
+    return stable_fingerprint(rings)
+
+
 def _build_operator_cache_key(
     cache_key,
     resolved_engine,
@@ -930,14 +943,14 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             except Exception:
                 continue
         if eco1_layer_id is not None:
-            drawing_getters = ("GetShape", "GetStart", "GetEnd", "GetCenter", "GetPosition")
+            drawing_getters = ("GetShape", "GetStart", "GetEnd", "GetCenter", "GetPosition", "GetWidth", "GetArcMid")
             for drawing in drawings:
                 done_items += 1
                 if progress_callback is not None and (done_items & 63) == 0:
                     _emit_snapshot_progress("Scanning board drawings...")
                 try:
                     layer = int(drawing.GetLayer())
-                    if layer != eco1_layer_id:
+                    if layer not in (eco1_layer_id, getattr(pcbnew,"Edge_Cuts", None)):
                         continue
                     rect = drawing.GetBoundingBox()
                     drawing_row = [
@@ -960,6 +973,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                                     drawing_row.extend((getter, str(value)))
                             except Exception:
                                 continue
+                    if hasattr(drawing, "GetPolyShape") and drawing.GetShape() == getattr(pcbnew, "SHAPE_T_POLY", None):
+                        drawing_row.append(_outline_key(drawing.GetPolyShape()))
                     primitive_rows.append(tuple(drawing_row))
                 except Exception:
                     continue
@@ -989,6 +1004,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                             zone_row.extend((getter, str(fn())))
                         except Exception:
                             continue
+                if hasattr(zone, "Outline"):
+                    zone_row.append(_outline_key(zone.Outline()))
                 primitive_rows.append(tuple(zone_row))
             except Exception:
                 continue
@@ -1084,6 +1101,15 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         except Exception:
             base_dir = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
         return os.path.join(base_dir, "ThermalSim", "thermal_sim_last_settings.json")
+
+    def _project_settings_path(self, board_path):
+        """Keep settings separate even for equal filenames in different projects."""
+        import hashlib
+        if not board_path:
+            return None
+        filename = os.path.normcase(os.path.realpath(board_path))
+        key = hashlib.sha256(os.fsencode(filename)).hexdigest()
+        return os.path.join(os.path.dirname(self._settings_path()), "boards", key + ".json")
 
     def _load_settings(self, path=None):
         """Load settings from a JSON file."""
@@ -1225,7 +1251,13 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             os.path.join(board_dir, "ThermalSim_results")
             if board_dir else os.path.join(os.path.expanduser("~"), "Documents", "ThermalSim_results")
         )
-        last_settings = self._load_settings()
+        project_path = self._project_settings_path(board_path)
+        last_settings = self._load_settings(path=project_path) if project_path else {}
+
+        def remember(settings):
+            if project_path:
+                self._save_settings(settings, path=project_path)
+
         if last_settings.get("output_dir") and os.path.isdir(last_settings.get("output_dir")):
             default_output_dir = last_settings.get("output_dir")
 
@@ -1241,7 +1273,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             return self._get_selected_pad_descriptors(board)
 
         def run_callback(settings):
-            self._save_settings(settings)
+            remember(settings)
             pad_lookup = self._maybe_build_pad_lookup(board, settings)
             power_pads = self._resolve_power_pad_objects(
                 board, settings, legacy_pads=pads_list, pad_lookup=pad_lookup
@@ -1316,7 +1348,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 if dlg.ShowModal() == wx.ID_OK:
                     settings = dlg.get_values()
                     if settings:
-                        self._save_settings(settings)
+                        remember(settings)
                         pad_lookup = self._maybe_build_pad_lookup(board, settings)
                         power_pads = self._resolve_power_pad_objects(
                             board, settings, legacy_pads=pads_list, pad_lookup=pad_lookup
@@ -1630,6 +1662,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             merged["power"] = str(pad_info.get("power", "0.0")).strip()
             if pad_info.get("rth_jc_k_w") is not None:
                 merged["rth_jc_k_w"] = pad_info["rth_jc_k_w"]
+            if pad_info.get("junction_capacity_j_k"):
+                merged["junction_capacity_j_k"] = pad_info["junction_capacity_j_k"]
             entries.append((merged, [pad], merged["power"]))
         return entries, missing
 
@@ -1928,7 +1962,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             terminals=_area_terminals_with_buses(terminals, buses),
         )
         result.grid = _estimate_solver_grid(
-            bbox, float(settings.get("res", 0.5)), settings, len(copper_ids),
+            bbox, float(settings.get("res", 0.5)),
+            dict(settings, _outline_grid=hasattr(board, "GetBoardPolygonOutlines")), len(copper_ids),
             focus_pads, area=result.area,
         )
         result.warnings.extend(result.area.warnings)
@@ -1953,11 +1988,16 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             if not value:
                 continue
             try:
-                has_power = has_power or abs(float(value)) > 0.0
+                watts = float(value)
+                if not np.isfinite(watts):
+                    result.errors.append(f"Heat Sources: {desc.get('name', 'source')} needs a finite power.")
+                has_power = has_power or abs(watts) > 0.0
             except ValueError:
                 has_pwl = True
                 try:
-                    _, pwl_values = parse_pwl_file(value)
+                    pwl_times, pwl_values = parse_pwl_file(value)
+                    if float(settings.get("time", 1e30)) < pwl_times[-1]:
+                        result.warnings.append(f"Simulation ends before {os.path.basename(value)} ({pwl_times[-1]:g} s).")
                     has_power = has_power or bool(np.any(np.asarray(pwl_values) != 0.0))
                 except Exception as exc:
                     result.errors.append(
@@ -1966,8 +2006,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
 
         if settings.get("steady_state") and has_pwl:
             result.warnings.append(
-                "Steady-state mode ignores PWL time variation; "
-                "disable Steady-state for time-varying PWL profiles."
+                "PWL profile detected. Simulation will run in transient mode."
             )
 
         has_current = False
@@ -2001,7 +2040,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     f"Current Heating: unbalanced current on net(s): {_format_preflight_items(unbalanced_parts, limit=3)}."
                 )
 
-        if not has_power and not has_current:
+        if not settings.get("_preview_only") and not has_power and not has_current:
             result.errors.append(
                 "Heat Sources / Current Heating: configure at least one non-zero heat source or balanced current path."
             )
@@ -2133,8 +2172,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     optional_kwargs={
                         "via_plating_um": via_plating_um,
                         "via_fill": via_fill,
-                        "k_cu": 390.0,
-                        "k_fr4": 0.3,
+                        "k_cu": settings.get("materials", {}).get("k_cu", 390.),
+                        "k_fr4": settings.get("materials", {}).get("k_fr4_z", .3),
                     },
                 )
                 if reporter.cancelled:
@@ -2252,7 +2291,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             requested_res = float(settings['res'])
             layer_count = len(copper_ids)
             grid = _estimate_solver_grid(
-                bbox, requested_res, settings, layer_count, focus_pads, area=area
+                bbox, requested_res, dict(settings, _outline_grid=hasattr(board, "GetBoardPolygonOutlines")),
+                layer_count, focus_pads, area=area
             )
             res = grid.actual_res_mm
             x_min = grid.x_min_mm
@@ -2286,10 +2326,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
 
             # Physical parameters
             k_fr4_rel = 1.0
-            k_cu = 390.0
-            k_fr4 = 0.3
-            rho_cu, cp_cu = 8960.0, 385.0
-            rho_fr4, cp_fr4 = 1850.0, 1100.0
+            k_cu, k_fr4, rho_cu, cp_cu, rho_fr4, cp_fr4 = material_properties(settings)
             via_plating_um, via_fill = resolve_via_settings(settings)
             h_top, h_bottom = resolve_convection_settings(settings)
 
@@ -2389,7 +2426,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 return
             init_timings["geometry_maps_s"] = time.perf_counter() - geometry_start
             init_timings["geometry_cache_hit"] = geometry_cache_hit
-            copper_mask = geometry_state.copper_mask
+            physics, copper_mask, simple_grid = physical_grid(geometry_state, settings)
             via_map_3d = getattr(geometry_state, "via_map_3d", None)
             has_via_map_3d = via_map_3d is not None
             V_map = via_map_3d if has_via_map_3d else geometry_state.via_map
@@ -2421,7 +2458,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
 
             use_compact_uniform = (
                 use_fast_engine
-                and not has_via_map_3d
+                and simple_grid and not has_via_map_3d
                 and build_compact_structured_operator is not None
                 and build_structured_operator is _ORIG_BUILD_STRUCTURED_OPERATOR
             )
@@ -2476,6 +2513,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 )
                 if reporter.cancelled:
                     raise GeometryCancelledError("Simulation cancelled.")
+            if C is not None and not operator_cache_hit:
+                correct_capacity(C, physics, gap_m, t_cu, rho_cu, cp_cu, rho_fr4, cp_fr4, pixel_area, H_map)
             init_timings["capacity_build_s"] = time.perf_counter() - capacity_start
             init_timings["operator_cache_hit"] = operator_cache_hit
 
@@ -2618,9 +2657,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     q_base, base_q_func = _build_power_vector(pad_sources, pad_contributions, N)
                 Q = q_base + q_j
                 if base_q_func is not None:
-                    def q_func_with_joule(t, _base=base_q_func, _q_joule=q_j):
-                        return _base(t) + _q_joule
-                    Q_func = q_func_with_joule
+                    Q_func = with_joule(base_q_func, q_j)
 
             terminals = []
             buses = []
@@ -2666,6 +2703,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                             "ambient_c": float(amb),
                             "gap_m": gap_m,
                             "equipotential_pads": True,
+                        "board_mask": getattr(geometry_state, "area_mask", None) if physics["_board"] is not None else None,
                         },
                     )
                     electrical_key = stable_fingerprint({
@@ -2759,7 +2797,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     electro_thermal_passes = 1
                     initial_loss_w = float(electrical_result.total_loss_w)
                     coupled_loss_w = initial_loss_w
-                    can_consume_qj = (N >= 5_000_000 and not electrical_cache_hit)
+                    can_consume_qj = N >= 5_000_000 and settings.get("steady_state") and not has_pwl_sources and not electrical_cache_hit
                     if q_joule is not None and np.any(q_joule):
                         _apply_joule_heating(q_joule, can_consume_qj=can_consume_qj)
                         if can_consume_qj and not has_pwl_sources:
@@ -2832,7 +2870,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         K_matrix, b, hA, _ = reporter.run_in_background(
                             lambda: build_structured_operator(
                                 layer_count, rows, cols, copper_mask, t_cu, t_fr4_eff,
-                                k_cu, k_fr4, dx, dy, V_map, gap_m, H_map_float, settings, amb
+                                k_cu, k_fr4, dx, dy, V_map, gap_m, H_map_float, physics, amb
                             ),
                             46,
                             54,
@@ -2866,7 +2904,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             if build_heatsink_model is not _ORIG_BUILD_HEATSINK_MODEL or not use_compact_path:
                 H_map_float = H_map.astype(np.float64, copy=False)
                 heatsink_model = build_heatsink_model(
-                    layer_count, rows, cols, dx, dy, H_map_float, settings, amb
+                    layer_count, rows, cols, dx, dy, H_map_float, physics, amb
                 )
             elif use_compact_uniform:
                 heatsink_model = K_matrix.build_heatsink_model(settings, amb)
@@ -2934,6 +2972,9 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 operator_key, config, steady_state, settings
             )
 
+            config.fixed_offset = has_fixed_offset(settings, H_map, amb)
+            prepare_transient(config, power_source_descs, pad_contributions, pad_sources, settings,
+                              electrical_result, solve_electrical_heating, board, terminals, electrical_config, buses)
             junction_couplings = build_junction_couplings(
                 pad_contributions,
                 [sdesc.get("rth_jc_k_w") for sdesc in power_source_descs],
@@ -3048,9 +3089,20 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 if result is None:
                     return
 
-                # 2-pass (up to 3-pass) electro-thermal coupling: update rho_cu(T)
+                feedback = getattr(config, "feedback", None)
+                if feedback:
+                    feedback.update(result.T)
+                    electrical_result = feedback.last
+                    q_joule_vis = electrical_result.q_joule
+                    electrical_summary.update(
+                        total_loss_w=electrical_result.total_loss_w,
+                        coupled_loss_w=electrical_result.total_loss_w,
+                        electro_thermal_passes=feedback.passes,
+                        warnings=list(electrical_result.warnings),
+                        nets=[_electrical_net_summary_dict(item) for item in electrical_result.net_summaries],
+                    )
                 if (
-                    settings.get("current_enabled")
+                    steady_state and settings.get("current_enabled")
                     and settings.get("electro_thermal_coupling", True)
                     and electrical_result is not None
                     and electrical_result.valid
@@ -3175,6 +3227,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     and not getattr(result, "aborted", False)
                     and (
                         bool(settings.get("compute_self_rth", False))
+                        or config.fixed_offset
                         or N < _auto_fast_engine_threshold()
                     )
                 ):
@@ -3322,9 +3375,11 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     ),
                     "layer_count": layer_count,
                     "source_metadata": source_metadata,
+                    "fixed_offset": config.fixed_offset,
                 },
             )
 
+            apply_junction_metrics(pad_rth_metrics, getattr(result, "pad_transient_history", None), amb)
             # Save results & build HTML report (88-100 %)
             set_dialog_state("running", "Rendering layer heatmaps...")
             if not reporter.update(88, "Rendering layer heatmaps...", force=True):
@@ -3534,7 +3589,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 settings_path=settings_json_path,
             )
             elapsed_s = time.perf_counter() - run_started_at
-            max_temp_c = float(np.max(result.T))
+            max_temp_c = float(result.k_norm_info.get("peak_board_c", np.max(result.T)))
             self.last_artifacts = SimulationArtifacts(
                 report_path=report_path,
                 preview_path=preview_path,
@@ -3550,10 +3605,11 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 m for m in (pad_rth_metrics or [])
                 if m.get("t_j_c") is not None
             ]
-            max_tj_entry = max(tj_entries, key=lambda m: float(m["t_j_c"])) if tj_entries else None
+            max_tj_entry = max(tj_entries, key=lambda m: float(m.get("peak_t_j_c", m["t_j_c"]))) if tj_entries else None
             key_metrics = {
                 "max_temp_c": max_temp_c,
-                "max_tj_c": float(max_tj_entry["t_j_c"]) if max_tj_entry else None,
+                "final_temp_c": float(np.max(result.T)) if not steady_state else None,
+                "max_tj_c": float(max_tj_entry.get("peak_t_j_c", max_tj_entry["t_j_c"])) if max_tj_entry else None,
                 "max_tj_source": str(max_tj_entry.get("name", "")) if max_tj_entry else None,
                 "top_peak_c": layers_info[0].get("max_c") if layers_info else None,
                 "bottom_peak_c": layers_info[-1].get("max_c") if layers_info else None,

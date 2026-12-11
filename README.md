@@ -23,7 +23,7 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - **Geometric multi-phase transient time integration** (5-phase geometrically growing BDF2 stepping — 5–8x faster on long transients — with linear PCG warm-start extrapolation, PWL breakpoint alignment and step-averaged power integration, and lossless early steady-state stop).
 - **Native C++/OpenMP v6 Compact Low-RAM & Electrical CSR Core** (`thermalsim_core.dll`, `libthermalsim_core.so`, `libthermalsim_core.dylib`) solving **6M-node steady-state boards in ~5 s at ~725 MB Peak RSS**, with on-the-fly Level-0 mask+LUT evaluation, fused single-pass stencil loops, mixed-precision `float32` multigrid V-cycles with a symmetric Red-Black Z-line Thomas smoother, OpenMP CSR electrical kernels, 64-thread OpenMP cap, x86-64 AVX2/FMA optimization, and automatic pure-NumPy fallback (zero runtime SciPy dependency).
 - **Manual power injection** from explicitly configured **Heat Sources** (single pads or multi-pad **heat-source groups** with `Area`-weighted or `Equal` distribution, constant power or time-varying **PWL power profiles**, and optional **`R_th,jc`** coupled as a 0D junction node in the solver for physically consistent **`T_j`** and **`R_th,ja`** estimation) with **exact KiCad 9/10 pad rasterization** (`GetLayerSet()` `B.Cu` SMD pads, multi-layer PTH power injection across spanned copper layers, rotated & offset pads, and zero FR4 power bleed).
-- Optional **DC current-flow heating** with Pad-to-Pad flows (`1->1`, `1->N`, `N->M`), **Equipotential** natural copper current sharing, sub-grid narrow trace resistance correction, and **2-pass electro-thermal coupling** ($\rho_{\text{Cu}}(T)$), accelerated by Geometric-Aggregation Multigrid PCG, per-net tight 2D bounding-box cropping, parallel multi-net solving, and coupling-pass geometry bundle reuse with potential warm-start.
+- Optional **DC current-flow heating** with Pad-to-Pad flows (`1->1`, `1->N`, `N->M`), **Equipotential** natural copper current sharing, sub-grid narrow trace resistance correction, and **temperature-dependent electro-thermal coupling** ($\rho_{\text{Cu}}(T)$), accelerated by Geometric-Aggregation Multigrid PCG, per-net tight 2D bounding-box cropping, parallel multi-net solving, and coupling-pass geometry bundle reuse with potential warm-start.
 - **Convection** to ambient on top and bottom outer surfaces.
 - Optional **Thermal Pad (`User.Eco1`)** geometry with **Fixed temperature** (exact energy balance against `pad_sink_temp_c`) or **Dynamic heatsink (0D)** ($R_{\text{th}}$, mass/material presets, live $C_{\text{hs}}$ & $\tau$, plus **Heatsink Temp** and **Heat Removal Split** in reports).
 - **Calibrated RAM & runtime estimates** across Compact Native C++ and Legacy solver modes (~55–85 MB per 1M thermal nodes, ~85–130 MB/M with Current Heating; 93.7M nodes in ~4.75–5.0 GB RAM, −240 MiB Peak RAM in v0.5.6).
@@ -32,6 +32,16 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - Per-pad **Thermal Resistance (`R_th` / `Z_th(t)`)** reporting in both HTML reports and `summary.json` (`R_th,eff`, `R_th,peak`, `R_th,pad->sink`, housing-cooled `R_th,Top->Bot` / `R_th,TIM` split, and exact isolated `R_th,self` + `Coupling ΔT` thermal crosstalk).
 - Persistent compressed `.npz` disk geometry cache and hotspot-preserving downsampled HTML interactive heatmaps for million-node grids.
 - **Headless CLI & AI Agent JSON API** (`inspect`, `validate`, `run`, `sweep`, `compare`, `summary.json`, `schema/*.json`).
+
+### Branch 6a3
+
+Run the unit tests with `python -m pytest`. With the KiCad Python bindings installed, run `python tests/check_kicad_geometry.py` for the analytical board-area comparison, track gap and circular contact checks.
+
+- **Board geometry.** Close the Edge.Cuts contour. The solver excludes voids and uses cell coverage for partial edges and Eco1 contacts. Nonrectangular boundaries use 8 × 8 samples per cell. Narrow traces use an approximate copper fraction. Via conductance accounts for the distance between copper midplanes. Board heat capacity excludes the displaced material.
+- **Resolution.** Verify narrow gaps, parallel routes, thermal bottlenecks and small contacts by refining the grid. A connected net can still acquire a shorter path on a coarse grid. The structured solver uses more memory than the compact path when fractional geometry, via corrections or custom materials are active.
+- **Stackup.** Enter positive SI values under Material overrides. The optional JSON `materials` keys are `k_cu`, `k_fr4_xy`, `k_fr4_z` (W/m·K), `rho_cu`, `rho_fr4` (kg/m³), `cp_cu` and `cp_fr4` (J/kg·K). In-plane FR4 conductivity defaults to the through-plane value.
+- **Junction model.** Use junction-to-case resistance on the pad side. A positive `junction_capacity_j_k` in J/K adds one lumped thermal mass and requires positive `rth_jc_k_w`. Zero or omitted capacity gives the instantaneous estimate. A single RC is an approximation to package dynamics.
+- **Peaks.** Limits and summary cards use solved time steps, including PWL breakpoints. Layer maps and `t_j_c` describe the final state. Transient source metrics include `peak_t_j_c` and `peak_t_j_time_s`. Refine the time and spatial discretization when evaluating short pulses.
 
 ### What's New in v0.6.1
 
@@ -154,7 +164,7 @@ Shows detected copper layers with thicknesses and dielectric gaps parsed from th
 
 #### Main Settings
 
-- **Steady-state (final temperature)** - solves $K \cdot T = Q + b$ directly in a single solve for constant heat sources (with FMG warm start and live PCG convergence progress), skipping transient time stepping and solving million-node multilayer PCBs in ~1–5 seconds. Disable this option for transient analysis or time-varying PWL profiles.
+- **Steady-state (final temperature)** - solves $K \cdot T = Q + b$ directly in a single solve for constant heat sources (with FMG warm start and live PCG convergence progress), skipping transient time stepping and solving million-node multilayer PCBs in ~1–5 seconds. This is the default for new boards. Disable it for transient analysis. A PWL source automatically selects transient mode.
 - **Duration (sec)** - total simulated time in transient mode. Transient BDF2 uses geometric multi-phase time stepping (`Auto`, 5–8x faster on long transients), linear PCG warm-start extrapolation, and lossless early steady-state stop when temperatures have converged.
 - **Ambient Temp (C)** - reference temperature. Results are relative to ambient.
 - **Target Cell Size (mm)** - desired spatial grid size (`0.01`–`10.0 mm` in the GUI). Smaller values improve hotspot and trace localization but increase runtime.
@@ -179,16 +189,17 @@ The live estimate shows requested versus actual cell size, grid dimensions, tota
 - **Load Settings...** - load a JSON settings file from any folder and apply it to the open dialog.
 - **Save Settings...** - save the current dialog values as a JSON settings file.
 
-ThermalSim also keeps using `thermal_sim_last_settings.json` in the plugin folder for automatic last-used settings. Manual load/save files use the same JSON structure and can be stored per project or per experiment.
+Automatic settings are kept in the user's ThermalSim configuration directory under `boards/`, keyed by the full board path. Running an unsaved board does not create shared defaults. After a rename, use **Load Settings** to recover an earlier run's settings.
 
 ### Heat Sources Tab
 
 Manual pad power is configured separately from current-flow terminals.
 
 1. Select pads in KiCad.
-2. Click **Add Selected**.
-3. Enter a power value or PWL file path in **Power / PWL**.
-4. Use **Apply** to write the value to selected table rows. If no row is selected, a comma-separated list is applied in table order.
+2. Click **Add each** for one source per pad or **Add as Group** to share a single power across pads.
+3. Double-click the W or RθJC cell to edit it. Double-click the source name for distribution, resistance and optional junction heat capacity.
+4. Use **Apply** for selected rows or **All rows** to deliberately fill the table. A single source is targeted automatically. Use semicolons to separate values when entering decimal commas.
+5. **Undo** and **Redo** restore up to 50 table changes independently for sources and flows. Grouping preserves original constant powers. Editing the total rescales them proportionally on ungrouping. Keep PWL profiles and dynamic junctions separate.
 
 The Heat Sources table is:
 
@@ -204,9 +215,9 @@ Accepted power entries:
 | Entry | Meaning |
 |-------|---------|
 | `1.0` | 1 W constant on selected/listed power pads |
-| `1.0, 0.5, 2.0` | Per-pad constant power in table order |
+| `1,0; 0,5; 2,0` | Per-pad constant power in table order |
 | `C:\sim\ramp.pwl` | Same PWL profile for selected/listed pads |
-| `1.0, C:\sim\ramp.pwl` | Pad 1 = 1 W constant, Pad 2 = PWL file |
+| `1.0; C:\sim\ramp.pwl` | Pad 1 = 1 W constant, Pad 2 = PWL file |
 
 For backward compatibility, pads selected before opening the dialog pre-fill the Heat Sources table when no saved `power_pads` setting exists.
 
@@ -233,12 +244,12 @@ PWL files are LTspice-style text files with two columns:
 
 Enable current heating to calculate copper `I^2R` losses from **Pad-to-Pad Current Flows** (`1->1`, `1->N`, `N->M`, and multiple superposed flows on the same net):
 
-1. Click **New Flow** and add **From (Source)** and **To (Sink)** pads using **Add Selected** (from KiCad selection) or **Pick...** (browse all board pads filtered by net directly inside the dialog).
+1. Select two same-net pads in KiCad and click **1 → 1 from KiCad**, check the direction and enter the total current. Use **Swap ends** to reverse the flow. Alternatively click **New Flow** and add **From (Source)** and **To (Sink)** pads using **Add Selected** (from KiCad selection) or **Pick...** (browse all board pads filtered by net directly inside the dialog).
 2. Choose how current is distributed on each side:
    - **Equipotential (Auto)** — models parallel pins tied by a low-impedance external bus/package lead (`EquipotentialBus`), letting the solver compute **natural copper-resistance current sharing** and per-pad currents automatically.
    - **Equal Split** — divides the total flow current evenly across the listed pads.
    - **Fixed per Pad** — assigns explicit per-pad currents (e.g. `3, 3, 3 A` across 3 sink pads), automatically balancing the total flow current on the opposite side with no manual `+`/`-` sign math.
-3. ThermalSim automatically applies **equipotential pad contraction** (modeling true pad-edge current crowding without artificial intra-pad loss), **sub-grid narrow trace width correction** (`w / res`), and **2-pass electro-thermal coupling** ($\rho_{\text{Cu}}(T)$ updated from the solved 3D temperature field, with a thermal runaway warning if Joule loss increases by more than 50% or fails to converge within 3 passes).
+3. Both ends default to automatic current sharing. A fixed per-pad list determines the total. The solver checks terminal connectivity through KiCad before rasterization and accounts for explicit external buses. With thermal feedback enabled, DC losses are refreshed after 2 K of local drift during transient runs. Steady runs iterate up to three passes.
 
 Current heating is additive with **Heat Sources**:
 

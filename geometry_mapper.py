@@ -149,6 +149,9 @@ class GeometryState:
     x_centers_iu: np.ndarray
     y_centers_iu: np.ndarray
     via_map_3d: Optional[np.ndarray] = None
+    board_fraction: Optional[np.ndarray] = None
+    trace_fraction: Optional[np.ndarray] = None
+    barrels: Optional[np.ndarray] = None
 
 
 def normalize_via_fill(value: Any) -> str:
@@ -1191,6 +1194,7 @@ def _accumulate_via_conductance(
     k_fr4: float,
     num_layers: int,
     gap_indices: Optional[List[int]] = None,
+    barrel=None,
 ) -> None:
     """Conservatively accumulate physical via conductance into ``state.via_map`` (and ``via_map_3d``)."""
     if delta_ka <= 0.0 or k_fr4 <= 0.0 or state.res <= 0.0:
@@ -1210,6 +1214,13 @@ def _accumulate_via_conductance(
         return
 
     pixel_area_m2 = (float(state.res) * 1e-3) ** 2
+    if barrel is not None:
+        records, areas, filled = barrel
+        wall, core = areas
+        begin, end = (0, num_layers-1) if gap_indices is None else (min(gap_indices), max(gap_indices)+1)
+        rr, cc = np.nonzero(inside)
+        for pixel in (rr+rs)*state.cols + (cc+cs):
+            records.append((pixel, begin, end, (wall + core * filled) / n_pix, (wall + core) / n_pix))
     dv = float(delta_ka / (float(k_fr4) * pixel_area_m2 * n_pix))
 
     if gap_indices is None or num_layers <= 2:
@@ -1677,6 +1688,112 @@ def _state_fill_zone(
         state.copper_mask[l_idx, rs:re, cs:ce] |= zone_mask
 
 
+def _polygon_fraction(state, poly):
+    """Cell fractions of a KiCad polygon set, including holes, in board coordinates."""
+    out = np.zeros((state.rows, state.cols), dtype=np.float32)
+    pitch = state.res * 1e6
+
+    def chain_points(chain):
+        pts = [chain.CPoint(i) for i in range(chain.PointCount())]
+        return np.array([(p.x, p.y) for p in pts], dtype=float)
+
+    for i in range(poly.OutlineCount()):
+        rings = [chain_points(poly.Outline(i))]
+        rings.extend(chain_points(poly.Hole(i, h)) for h in range(poly.HoleCount(i)))
+        outer = rings[0]
+        if len(outer) < 3:
+            continue
+        low, high = outer.min(axis=0), outer.max(axis=0)
+        x, y = state.x_centers_iu, state.y_centers_iu
+        c, end_c = np.searchsorted(x, (low[0] - pitch/2, high[0] + pitch/2))
+        r, end_r = np.searchsorted(y, (low[1] - pitch/2, high[1] + pitch/2))
+        view = out[r:end_r, c:end_c]
+        if not view.size:
+            continue
+        x, y = x[c:end_c], y[r:end_r]
+        if len(rings) == 1 and len(outer) in (4, 5) and all(
+            len(np.unique(col)) == 2 for col in outer.T
+        ) and len(np.unique(outer, axis=0)) == 4:
+            def overlap(v, a, b):
+                return np.clip((np.minimum(v+pitch/2, b) - np.maximum(v-pitch/2, a))/pitch, 0, 1)
+            part = np.outer(overlap(y, low[1], high[1]), overlap(x, low[0], high[0]))
+        else:
+            # Supersample in strips to bound peak RAM even on large boards.
+            offsets = (np.arange(8) - 3.5) * (pitch/8)
+            xx = (x[:, None] + offsets).ravel()
+            part = np.empty_like(view)
+            for start in range(0, len(y), 128):
+                yy = (y[start:start+128, None] + offsets).ravel()
+                hits = np.zeros((yy.size, xx.size), dtype=bool)
+                for k, ring in enumerate(rings):
+                    _scanline_fill_polygon(hits, xx, yy, ring, k == 0)
+                part[start:start+128] = hits.reshape(-1, 8, x.size, 8).mean(axis=(1, 3))
+        np.maximum(view, part, out=view)
+    return out
+
+
+def _board_fraction(board, state):
+    if not hasattr(board, 'GetBoardPolygonOutlines'):
+        return None
+    poly = pcbnew.SHAPE_POLY_SET()
+    try:
+        valid = board.GetBoardPolygonOutlines(poly, False, None, False, True)
+    except TypeError:  # KiCad 9
+        valid = board.GetBoardPolygonOutlines(poly)
+    if not valid or not poly.OutlineCount():
+        raise ValueError("Invalid PCB outline. Close the Edge.Cuts contour before simulating.")
+    fraction = _polygon_fraction(state, poly)
+    if not fraction.any():
+        raise ValueError("No PCB material in simulation area.")
+    return None if np.all(fraction == 1) else fraction
+
+
+def _map_contact(state, shape):
+    """Closed Eco1 graphics define filled contacts even when drawn as outlines."""
+    if hasattr(shape, 'Outline'):
+        poly = shape.Outline()
+    elif hasattr(shape, 'TransformShapeToPolygon'):
+        poly = pcbnew.SHAPE_POLY_SET()
+        geom = shape.Duplicate()
+        if hasattr(geom, "SetFilled"):
+            geom.SetFilled(True)
+        geom.TransformShapeToPolygon(poly, pcbnew.Eco1_User, 0,
+                                     max(10, int(state.res * 1e4)), pcbnew.ERROR_INSIDE)
+    else:
+        _state_fill_heatsink(state, shape.GetBoundingBox())
+        return
+    if not poly.OutlineCount():
+        return
+    frac = _polygon_fraction(state, poly)
+    if state.area_mask is not None:
+        frac[~state.area_mask] = 0
+    if state.heatsink_mask.dtype == bool:
+        state.heatsink_mask = state.heatsink_mask.astype(np.float32)
+    np.maximum(state.heatsink_mask, frac, out=state.heatsink_mask)
+
+
+def _narrow_track(state, layer, track, width):
+    """Rasterize after pads and planes so partial tracks never thin full copper."""
+    r, re, c, ce = _bbox_to_grid_indices(track.GetBoundingBox(), state)
+    if re <= r or ce <= c:
+        return
+    copper = state.copper_mask[layer, r:re, c:ce]
+    existing = copper.copy()
+    copper.fill(False)
+    draw = _state_fill_arc if hasattr(track, "GetMid") else _state_fill_segment
+    draw(state, layer, track)
+    if state.trace_fraction is None:
+        state.trace_fraction = np.zeros_like(state.copper_mask, dtype=np.float32)
+    frac = state.trace_fraction[layer, r:re, c:ce]
+    count = int(copper.sum())
+    if count:
+        length = float(track.GetLength()) * 1e-6 if hasattr(track, "GetLength") else count * state.res
+        share = min(1., width / state.res, (length*width + np.pi*width**2/4)/(count*state.res**2))
+        # For clipped tracks use at most one cell width per centerline sample.
+        np.maximum(frac, share, out=frac, where=copper & (~existing | (frac > 0)))
+    copper |= existing
+
+
 def build_geometry_state(
     board,
     copper_ids,
@@ -1779,6 +1896,12 @@ def build_geometry_state(
         y_centers_iu=_grid_centers_to_iu(rows, y_min, res),
     )
 
+    state.board_fraction = _board_fraction(board, state)
+    if state.board_fraction is not None:
+        active = state.board_fraction > 0
+        state.area_mask = active if area_mask is None else active & area_mask
+    narrow = []
+    barrels = []
     pad_net_codes: Set[int] = set()
     pad_net_names: Set[str] = set()
     if settings.get('ignore_polygons'):
@@ -1895,9 +2018,14 @@ def build_geometry_state(
                     k_fr4_val,
                     num_layers,
                     gap_indices=gap_indices,
+                    barrel=(barrels, _via_areas_m2(drill_mm*1e-3, plating_um=resolved_plating_um),
+                            resolved_via_fill == "copper"),
                 )
             elif layer_idx is not None:
-                if hasattr(track, "GetMid"):
+                width = float(track.GetWidth()) * 1e-6 if hasattr(track, "GetWidth") else 0
+                if 0 < width < state.res:
+                    narrow.append((layer_idx, track, width))
+                elif hasattr(track, "GetMid"):
                     _state_fill_arc(state, layer_idx, track)
                 else:
                     _state_fill_segment(state, layer_idx, track)
@@ -1948,6 +2076,8 @@ def build_geometry_state(
                         k_fr4_val,
                         num_layers,
                         gap_indices=None,
+                        barrel=(barrels, _via_areas_m2(dx_mm*1e-3, dy_mm*1e-3, plating_um=resolved_plating_um),
+                                resolved_via_fill == "copper"),
                     )
         completed += total_fps
 
@@ -1958,6 +2088,8 @@ def build_geometry_state(
                 f"Rasterizing copper zone {zone_idx + 1} / {total_zones}...",
                 force=(zone_idx == 0),
             )
+            if use_heatsink and hasattr(zone, 'GetLayerSet') and zone.GetLayerSet().Contains(pcbnew.Eco1_User):
+                _map_contact(state, zone)
             if _is_rule_or_keepout_zone(zone):
                 continue
             if hasattr(zone, "IsFilled") and not zone.IsFilled():
@@ -2031,12 +2163,6 @@ def build_geometry_state(
                         cancel_check=cancel_check,
                     )
 
-            if use_heatsink:
-                try:
-                    if zone.GetLayerSet().Contains(pcbnew.Eco1_User):
-                        _state_fill_heatsink(state, zone.GetBoundingBox())
-                except Exception:
-                    pass
         completed += total_zones
 
         if use_heatsink:
@@ -2049,10 +2175,17 @@ def build_geometry_state(
                 )
                 try:
                     if drawing.GetLayer() == pcbnew.Eco1_User:
-                        _state_fill_heatsink(state, drawing.GetBoundingBox())
-                except Exception:
+                        _map_contact(state, drawing)
+                except AttributeError:
                     continue
 
+        for layer_idx, track, width in narrow:
+            tracker.check_cancel()
+            _narrow_track(state, layer_idx, track, width)
+        if barrels:
+            state.barrels = np.asarray(barrels, dtype=np.float64)
+        if state.board_fraction is not None:
+            state.heatsink_mask = np.minimum(state.heatsink_mask, state.board_fraction)
         if state.via_map_3d is not None:
             state.via_map = np.max(state.via_map_3d, axis=0).astype(
                 np.float32, copy=False

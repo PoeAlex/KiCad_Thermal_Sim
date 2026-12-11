@@ -849,8 +849,7 @@ class TestSteadyStatePluginWiring:
         )
 
         expected_warning = (
-            "Steady-state mode ignores PWL time variation; "
-            "disable Steady-state for time-varying PWL profiles."
+            "PWL profile detected. Simulation will run in transient mode."
         )
         assert result.ready is True
         assert expected_warning in result.warnings
@@ -3046,7 +3045,7 @@ class TestV049PluginElectricalGapAndCleanup:
         )
         assert len(captured_configs) == 1
         assert captured_configs[0].gap_m is not None
-        assert captured_configs[0].gap_m[0] == pytest.approx(0.8e-3, rel=1e-4)
+        assert captured_configs[0].gap_m[0] == pytest.approx(0.73e-3, rel=1e-4)
         first_key = plugin.electrical_cache.key
         assert "init_adaptive_mesh_s" not in captured_report["k_norm_info"]
 
@@ -3058,7 +3057,7 @@ class TestV049PluginElectricalGapAndCleanup:
             [pad, pad2], settings_b, {}, ["U1-1", "U1-2"],
         )
         assert len(captured_configs) == 2
-        assert captured_configs[1].gap_m[0] == pytest.approx(1.6e-3, rel=1e-4)
+        assert captured_configs[1].gap_m[0] == pytest.approx(1.53e-3, rel=1e-4)
         assert plugin.electrical_cache.key != first_key
         assert captured_report["k_norm_info"]["init_electrical_cache_hit"] is False
 
@@ -3370,18 +3369,15 @@ class TestV050PluginFlowsCouplingAndBoardPads:
             [pad, u2, u3], settings, {}, ["U1-1", "U1-2", "U1-3"],
         )
 
-        # Pass 1 (temp=None), Pass 2 (temp=65C -> 2.25W, +12.5% -> triggers Pass 3), Pass 3 (temp=65C -> 2.25W, 0% change -> stops)
-        assert len(electrical_calls) == 3
+        # A transient run updates the loss in place. The stub returns just the
+        # final field, so only the initial and final DC solves are expected.
+        assert len(electrical_calls) == 2
         assert electrical_calls[0][1] is None
         assert electrical_calls[1][1] is not None
         assert len(electrical_calls[0][0]) == 1
-        # Verify PWL Q_func replaced q_joule rather than accumulating (1.0 W manual + 2.0 W, then 1.0 W + 2.25 W)
-        assert qfunc_totals[0] == pytest.approx(3.0)
-        assert qfunc_totals[1] == pytest.approx(3.25)
-        assert qfunc_totals[2] == pytest.approx(3.25)
-
+        assert qfunc_totals == pytest.approx([3.0])
         el_sum = captured_report["electrical_summary"]
-        assert el_sum["electro_thermal_passes"] == 3
+        assert el_sum["electro_thermal_passes"] == 2
         assert el_sum["initial_loss_w"] == pytest.approx(2.0)
         assert el_sum["coupled_loss_w"] == pytest.approx(2.25)
         import os
