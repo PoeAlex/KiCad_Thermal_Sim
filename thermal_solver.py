@@ -208,9 +208,19 @@ class JunctionCoupling:
         return 1.0 / self.effective_rth_k_w
 
 
+def normalize_environment_mode(mode: Any) -> str:
+    """Normalize environment mode to ``'open_air'`` or ``'closed_enclosure'``."""
+    if mode is None:
+        return "open_air"
+    text = str(mode).strip().lower().replace("-", "_").replace(" ", "_")
+    if text in {"closed_enclosure", "enclosure", "closed"}:
+        return "closed_enclosure"
+    return "open_air"
+
+
 @dataclass
 class HeatsinkModel:
-    """Lumped 0D dynamic heatsink coupled to bottom-layer thermal pad nodes."""
+    """Lumped 0D dynamic heatsink/enclosure coupled to PCB boundary nodes."""
 
     pad_conductance: np.ndarray
     rth_kw: float
@@ -218,12 +228,25 @@ class HeatsinkModel:
     initial_temp_c: Optional[float] = None
     mode: str = "heatsink"
     bottom_layer_only: bool = False
+    top_conductance_scalar: float = 0.0
+    environment_mode: str = "open_air"
+    bot_air_conductance_scalar: float = 0.0
+    pad_mask_flat: Optional[np.ndarray] = None
 
     def __post_init__(self):
         if self.pad_conductance is not None:
             self.pad_conductance = np.ascontiguousarray(
                 self.pad_conductance, dtype=np.float64
             ).reshape(-1)
+        self.top_conductance_scalar = max(0.0, float(self.top_conductance_scalar or 0.0))
+        self.bot_air_conductance_scalar = max(
+            0.0, float(self.bot_air_conductance_scalar or 0.0)
+        )
+        self.environment_mode = normalize_environment_mode(self.environment_mode)
+        if self.pad_mask_flat is not None:
+            self.pad_mask_flat = np.ascontiguousarray(
+                np.asarray(self.pad_mask_flat, dtype=bool).reshape(-1), dtype=np.uint8
+            )
 
     @property
     def g_hs_amb(self) -> float:
@@ -238,11 +261,12 @@ class HeatsinkModel:
     @property
     def is_active(self) -> bool:
         """Return True when at least one PCB node couples to the heatsink."""
-        return (
-            self.pad_conductance is not None
-            and self.pad_conductance.size > 0
-            and float(np.sum(self.pad_conductance)) > 0.0
-        )
+        if self.pad_conductance is None or self.pad_conductance.size == 0:
+            return False
+        total_g = float(np.sum(self.pad_conductance))
+        if self.bottom_layer_only and self.top_conductance_scalar > 0.0:
+            total_g += self.top_conductance_scalar * float(self.pad_conductance.size)
+        return total_g > 0.0
 
 
 def build_heatsink_coupling_vector(
@@ -254,16 +278,32 @@ def build_heatsink_coupling_vector(
     H_map: np.ndarray,
     settings: Dict,
 ) -> np.ndarray:
-    """Build the 1D pad conductance vector g (W/K) on bottom-layer heatsink nodes."""
+    """Build the 1D conductance vector g (W/K) coupling PCB boundary nodes to T_hs."""
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    closed_enclosure = env_mode == "closed_enclosure"
+    use_heatsink = bool(settings.get("use_heatsink", True))
+    h_top, h_air_bot = _resolve_convection_coefficients(settings)
+    pixel_area = float(dx) * float(dy)
+
     pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
     contact_factor = max(1e-6, float(settings.get("pad_contact_factor", 0.2)))
     h_sink = (pad_k / pad_thick_m) * contact_factor
+
     plane_cells = rows * cols
     g = np.zeros(layer_count * plane_cells, dtype=np.float64)
-    g[(layer_count - 1) * plane_cells :] = (
-        np.asarray(H_map, dtype=np.float64) * h_sink * (dx * dy)
-    ).ravel()
+    h_map_bool = (
+        np.asarray(H_map, dtype=bool).reshape(-1)
+        if use_heatsink
+        else np.zeros(plane_cells, dtype=bool)
+    )
+    bot_slice = g[(layer_count - 1) * plane_cells :]
+    if use_heatsink and np.any(h_map_bool):
+        bot_slice += h_map_bool.astype(np.float64) * (h_sink * pixel_area)
+    if closed_enclosure and h_air_bot > 0.0:
+        bot_slice += (~h_map_bool).astype(np.float64) * (h_air_bot * pixel_area)
+    if closed_enclosure and h_top > 0.0:
+        g[:plane_cells] += h_top * pixel_area
     return g
 
 
@@ -277,25 +317,41 @@ def build_heatsink_model(
     settings: Dict,
     amb: float,
 ) -> Optional[HeatsinkModel]:
-    """Construct a HeatsinkModel when dynamic heatsink mode is active on H_map."""
-    if not bool(settings.get("use_heatsink", True)):
-        return None
+    """Construct a HeatsinkModel when dynamic heatsink/enclosure mode is active."""
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    closed_enclosure = env_mode == "closed_enclosure"
+    use_heatsink = bool(settings.get("use_heatsink", True))
     sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
     if sink_mode != "heatsink":
         return None
-    h_map_arr = np.asarray(H_map, dtype=np.float64)
-    if not np.any(h_map_arr):
-        return None
+    h_map_bool = (
+        np.asarray(H_map, dtype=bool)
+        if use_heatsink
+        else np.zeros((rows, cols), dtype=bool)
+    )
+    has_pad = bool(use_heatsink and np.any(h_map_bool))
+    h_top, h_air_bot = _resolve_convection_coefficients(settings)
+    if not closed_enclosure:
+        if not has_pad:
+            return None
+    else:
+        if not (has_pad or h_top > 0.0 or h_air_bot > 0.0):
+            return None
     pad_conductance = build_heatsink_coupling_vector(
-        layer_count, rows, cols, dx, dy, h_map_arr, settings
+        layer_count, rows, cols, dx, dy, H_map, settings
     )
     rth_val = settings.get("heatsink_rth_kw", 5.0)
     rth_kw = max(1e-6, float(5.0 if rth_val is None else rth_val))
+    pixel_area = float(dx) * float(dy)
     return HeatsinkModel(
         pad_conductance=pad_conductance,
         rth_kw=rth_kw,
         capacity_j_k=compute_heatsink_capacity_j_k(settings),
         initial_temp_c=float(amb),
+        top_conductance_scalar=(h_top * pixel_area if closed_enclosure else 0.0),
+        environment_mode=env_mode,
+        bot_air_conductance_scalar=(h_air_bot * pixel_area if closed_enclosure else 0.0),
+        pad_mask_flat=(h_map_bool.reshape(-1).astype(np.uint8) if closed_enclosure else None),
     )
 
 
@@ -2075,6 +2131,7 @@ class CompactStructuredThermalOperator:
     bot_air_ha: float
     bot_pad_ha: float
     heatsink_mode_active: bool
+    environment_mode: str = "open_air"
 
     def __post_init__(self):
         self.copper_mask = np.ascontiguousarray(
@@ -2329,25 +2386,47 @@ class CompactStructuredThermalOperator:
     def build_heatsink_model(
         self, settings: Dict, amb: float
     ) -> Optional[HeatsinkModel]:
-        """Build a compact 2D bottom-layer HeatsinkModel when dynamic heatsink is active."""
-        if not bool(settings.get("use_heatsink", True)):
-            return None
+        """Build a compact 2D bottom-layer (plus optional top scalar) HeatsinkModel."""
+        env_mode = normalize_environment_mode(
+            settings.get("environment_mode", self.environment_mode)
+        )
+        closed_enclosure = env_mode == "closed_enclosure"
         sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
         if sink_mode != "heatsink":
             return None
-        if not np.any(self.heatsink_mask):
-            return None
         rth_val = settings.get("heatsink_rth_kw", 5.0)
         rth_kw = max(1e-6, float(5.0 if rth_val is None else rth_val))
-        pad_conductance = (
-            self.heatsink_mask.astype(np.float64).reshape(-1) * self.bot_pad_diag
-        )
+        if not closed_enclosure:
+            if not bool(settings.get("use_heatsink", True)):
+                return None
+            if not np.any(self.heatsink_mask):
+                return None
+            pad_conductance = (
+                self.heatsink_mask.astype(np.float64).reshape(-1) * self.bot_pad_diag
+            )
+            return HeatsinkModel(
+                pad_conductance=pad_conductance,
+                rth_kw=rth_kw,
+                capacity_j_k=compute_heatsink_capacity_j_k(settings),
+                initial_temp_c=float(amb),
+                bottom_layer_only=True,
+                environment_mode="open_air",
+            )
+        hs_bool = self.heatsink_mask.astype(bool, copy=False).reshape(-1)
+        bot_g = np.where(hs_bool, self.bot_pad_diag, self.bot_air_diag).astype(np.float64)
+        top_g_scalar = max(0.0, float(self.top_diag))
+        if (float(np.sum(bot_g)) + top_g_scalar * float(bot_g.size)) <= 0.0:
+            return None
         return HeatsinkModel(
-            pad_conductance=pad_conductance,
+            pad_conductance=bot_g,
             rth_kw=rth_kw,
             capacity_j_k=compute_heatsink_capacity_j_k(settings),
             initial_temp_c=float(amb),
             bottom_layer_only=True,
+            top_conductance_scalar=top_g_scalar,
+            environment_mode="closed_enclosure",
+            bot_air_conductance_scalar=max(0.0, float(self.bot_air_diag)),
+            pad_mask_flat=self.heatsink_mask.reshape(-1),
         )
 
     def _get_coarse_operators(
@@ -2558,10 +2637,10 @@ def build_compact_structured_operator(
         np.asarray(copper_mask, dtype=bool), dtype=np.uint8
     )
 
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    closed_enclosure = env_mode == "closed_enclosure"
     h_top, h_air_bot = _resolve_convection_coefficients(settings)
     top_diag = h_top * pixel_area
-    top_rhs = top_diag * float(amb)
-    top_ha = top_diag
 
     pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
@@ -2571,31 +2650,54 @@ def build_compact_structured_operator(
     bot_pad_diag = (h_sink * pixel_area) if use_heatsink else 0.0
 
     sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
-    heatsink_mode_active = bool(
-        use_heatsink and sink_mode == "heatsink" and np.any(hs_mask_u8)
+    has_pad = bool(use_heatsink and np.any(hs_mask_u8))
+    if closed_enclosure:
+        heatsink_mode_active = bool(
+            sink_mode == "heatsink" and (has_pad or h_top > 0.0 or h_air_bot > 0.0)
+        )
+    else:
+        heatsink_mode_active = bool(has_pad and sink_mode == "heatsink")
+
+    use_amb = bool(settings.get("pad_sink_temp_use_ambient", True))
+    sink_temp_raw = settings.get("pad_sink_temp_c")
+    sink_temp = (
+        float(amb)
+        if (use_amb or sink_temp_raw is None)
+        else float(sink_temp_raw)
     )
-    if not use_heatsink:
-        bot_air_rhs = bot_air_diag * float(amb)
-        bot_pad_rhs = 0.0
-        bot_air_ha = bot_air_diag
-        bot_pad_ha = 0.0
+
+    if not closed_enclosure:
+        top_rhs = top_diag * float(amb)
+        top_ha = top_diag
+        if not use_heatsink:
+            bot_air_rhs = bot_air_diag * float(amb)
+            bot_pad_rhs = 0.0
+            bot_air_ha = bot_air_diag
+            bot_pad_ha = 0.0
+        elif heatsink_mode_active:
+            bot_air_rhs = bot_air_diag * float(amb)
+            bot_pad_rhs = 0.0
+            bot_air_ha = bot_air_diag
+            bot_pad_ha = 0.0
+        else:
+            bot_air_rhs = bot_air_diag * float(amb)
+            bot_pad_rhs = bot_pad_diag * sink_temp
+            bot_air_ha = bot_air_diag
+            bot_pad_ha = bot_pad_diag
     elif heatsink_mode_active:
-        bot_air_rhs = bot_air_diag * float(amb)
+        top_rhs = 0.0
+        top_ha = 0.0
+        bot_air_rhs = 0.0
         bot_pad_rhs = 0.0
-        bot_air_ha = bot_air_diag
+        bot_air_ha = 0.0
         bot_pad_ha = 0.0
     else:
-        use_amb = bool(settings.get("pad_sink_temp_use_ambient", True))
-        sink_temp_raw = settings.get("pad_sink_temp_c")
-        sink_temp = (
-            float(amb)
-            if (use_amb or sink_temp_raw is None)
-            else float(sink_temp_raw)
-        )
-        bot_air_rhs = bot_air_diag * float(amb)
-        bot_pad_rhs = bot_pad_diag * sink_temp
+        top_rhs = top_diag * sink_temp
+        top_ha = top_diag
+        bot_air_rhs = bot_air_diag * sink_temp
         bot_air_ha = bot_air_diag
-        bot_pad_ha = bot_pad_diag
+        bot_pad_rhs = (bot_pad_diag * sink_temp) if use_heatsink else 0.0
+        bot_pad_ha = bot_pad_diag if use_heatsink else 0.0
 
     return CompactStructuredThermalOperator(
         layer_count=layer_count,
@@ -2619,6 +2721,7 @@ def build_compact_structured_operator(
         bot_air_ha=bot_air_ha,
         bot_pad_ha=bot_pad_ha,
         heatsink_mode_active=heatsink_mode_active,
+        environment_mode=env_mode,
     )
 
 
@@ -2629,7 +2732,9 @@ def _compute_bottom_boundary_terms(
     amb: float,
 ):
     """Compute bottom-surface diagonal conductance, RHS contribution, and hA."""
-    _, h_air_bot = _resolve_convection_coefficients(settings)
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    closed_enclosure = env_mode == "closed_enclosure"
+    h_top, h_air_bot = _resolve_convection_coefficients(settings)
     pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
     contact_factor = max(1e-6, float(settings.get("pad_contact_factor", 0.2)))
@@ -2644,18 +2749,27 @@ def _compute_bottom_boundary_terms(
     diag_add_bot = g_air_bot + g_pad_bot
 
     sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
-    if use_heatsink and sink_mode == "heatsink" and np.any(h_map_arr):
-        b_add_bot = g_air_bot * float(amb)
-        hA_add_bot = g_air_bot
+    use_amb = bool(settings.get("pad_sink_temp_use_ambient", True))
+    sink_temp_raw = settings.get("pad_sink_temp_c")
+    sink_temp = (
+        float(amb)
+        if (use_amb or sink_temp_raw is None)
+        else float(sink_temp_raw)
+    )
+    has_pad = bool(use_heatsink and np.any(h_map_arr))
+
+    if not closed_enclosure:
+        if has_pad and sink_mode == "heatsink":
+            b_add_bot = g_air_bot * float(amb)
+            hA_add_bot = g_air_bot
+        else:
+            b_add_bot = g_air_bot * float(amb) + g_pad_bot * sink_temp
+            hA_add_bot = diag_add_bot
+    elif sink_mode == "heatsink" and (has_pad or h_top > 0.0 or h_air_bot > 0.0):
+        b_add_bot = np.zeros_like(diag_add_bot)
+        hA_add_bot = np.zeros_like(diag_add_bot)
     else:
-        use_amb = bool(settings.get("pad_sink_temp_use_ambient", True))
-        sink_temp_raw = settings.get("pad_sink_temp_c")
-        sink_temp = (
-            float(amb)
-            if (use_amb or sink_temp_raw is None)
-            else float(sink_temp_raw)
-        )
-        b_add_bot = g_air_bot * float(amb) + g_pad_bot * sink_temp
+        b_add_bot = diag_add_bot * sink_temp
         hA_add_bot = diag_add_bot
 
     return diag_add_bot, b_add_bot, hA_add_bot
@@ -2724,11 +2838,30 @@ def build_structured_operator(
     plane_cells = rows * cols
     plane_indices = np.arange(plane_cells, dtype=np.int64)
 
-    h_top, _ = _resolve_convection_coefficients(settings)
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    closed_enclosure = env_mode == "closed_enclosure"
+    h_top, h_air_bot = _resolve_convection_coefficients(settings)
     top_addition = h_top * pixel_area
     boundary_diag[plane_indices] += top_addition
-    boundary_rhs[plane_indices] += top_addition * amb
-    h_area[plane_indices] += top_addition
+    if not closed_enclosure:
+        boundary_rhs[plane_indices] += top_addition * amb
+        h_area[plane_indices] += top_addition
+    else:
+        sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
+        use_heatsink = bool(settings.get("use_heatsink", True))
+        has_pad = bool(use_heatsink and np.any(H_map))
+        if sink_mode == "heatsink" and (has_pad or h_top > 0.0 or h_air_bot > 0.0):
+            pass
+        else:
+            use_amb = bool(settings.get("pad_sink_temp_use_ambient", True))
+            sink_temp_raw = settings.get("pad_sink_temp_c")
+            sink_temp = (
+                float(amb)
+                if (use_amb or sink_temp_raw is None)
+                else float(sink_temp_raw)
+            )
+            boundary_rhs[plane_indices] += top_addition * sink_temp
+            h_area[plane_indices] += top_addition
 
     diag_add_bot, b_add_bot, hA_add_bot = _compute_bottom_boundary_terms(
         H_map, pixel_area, settings, amb
@@ -3056,18 +3189,24 @@ class _HeatsinkPhaseState:
     u: np.ndarray
     delta: float
     bottom_layer_only: bool = False
+    top_g_scalar: float = 0.0
 
     def dot_g(self, vec: np.ndarray) -> float:
-        """Compute ``dot(g, vec)`` supporting both 3D and 2D bottom-layer g."""
+        """Compute ``dot(g, vec)`` supporting 3D, bottom-only, and closed-enclosure g."""
         v = np.asarray(vec, dtype=np.float64).reshape(-1)
         if self.bottom_layer_only:
-            return float(np.dot(self.g, v[-self.g.size :]))
+            val = float(np.dot(self.g, v[-self.g.size :]))
+            if self.top_g_scalar > 0.0:
+                val += self.top_g_scalar * float(np.sum(v[: self.g.size]))
+            return val
         return float(np.dot(self.g, v))
 
     def add_scaled_g(self, out: np.ndarray, coeff: float) -> np.ndarray:
         """Add ``coeff * g`` in-place into ``out``."""
         if self.bottom_layer_only:
             out[-self.g.size :] += coeff * self.g
+            if self.top_g_scalar > 0.0:
+                out[: self.g.size] += coeff * self.top_g_scalar
         else:
             out += coeff * self.g
         return out
@@ -3080,18 +3219,24 @@ class _HeatsinkPhaseState:
         u: np.ndarray,
     ) -> "_HeatsinkPhaseState":
         bottom_only = bool(getattr(heatsink_model, "bottom_layer_only", False))
+        top_g_scalar = (
+            max(0.0, float(getattr(heatsink_model, "top_conductance_scalar", 0.0) or 0.0))
+            if bottom_only
+            else 0.0
+        )
         g = heatsink_model.pad_conductance
-        g_sum = float(np.sum(g))
+        g_sum = float(np.sum(g)) + (top_g_scalar * float(g.size) if bottom_only else 0.0)
         g_hs_amb = heatsink_model.g_hs_amb
         c_hs = max(0.0, float(heatsink_model.capacity_j_k))
         alpha_hs = (gamma * c_hs if c_hs > 0.0 else 0.0) + g_hs_amb + g_sum
         u_vec = np.asarray(u, dtype=np.float64).reshape(-1)
-        g_dot_u = (
-            float(np.dot(g, u_vec[-g.size :]))
-            if bottom_only
-            else float(np.dot(g, u_vec))
-        )
-        delta = alpha_hs - g_dot_u
+        if bottom_only:
+            one_minus_u_dot_g = float(np.dot(g, 1.0 - u_vec[-g.size :]))
+            if top_g_scalar > 0.0:
+                one_minus_u_dot_g += top_g_scalar * float(np.sum(1.0 - u_vec[: g.size]))
+        else:
+            one_minus_u_dot_g = float(np.dot(g, 1.0 - u_vec))
+        delta = (gamma * c_hs if c_hs > 0.0 else 0.0) + g_hs_amb + one_minus_u_dot_g
         if delta <= 1e-18:
             raise RuntimeError(
                 f"Sherman-Morrison heatsink denominator is non-positive ({delta:.3e})."
@@ -3105,6 +3250,7 @@ class _HeatsinkPhaseState:
             u=u_vec,
             delta=delta,
             bottom_layer_only=bottom_only,
+            top_g_scalar=top_g_scalar,
         )
 
     @classmethod
@@ -3120,7 +3266,12 @@ class _HeatsinkPhaseState:
             if node_count is None:
                 raise ValueError("node_count is required for bottom_layer_only heatsink.")
             g_rhs = np.zeros(node_count, dtype=np.float64)
-            g_rhs[-g.size :] = g
+            g_rhs[-g.size :] += g
+            top_g_scalar = max(
+                0.0, float(getattr(heatsink_model, "top_conductance_scalar", 0.0) or 0.0)
+            )
+            if top_g_scalar > 0.0:
+                g_rhs[: g.size] += top_g_scalar
             u = solve_fn(g_rhs)
         else:
             u = solve_fn(g)
@@ -3146,13 +3297,28 @@ class _HeatsinkPhaseState:
                 g_rhs.fill(0.0)
             else:
                 g_rhs = np.zeros(node_count, dtype=np.float64)
-            g_rhs[-g.size :] = g
+            g_rhs[-g.size :] += g
+            top_g_scalar = max(
+                0.0, float(getattr(heatsink_model, "top_conductance_scalar", 0.0) or 0.0)
+            )
+            if top_g_scalar > 0.0:
+                g_rhs[: g.size] += top_g_scalar
         else:
             g_rhs = g
-        u = np.zeros(node_count, dtype=np.float64)
-        fmg_fn = getattr(preconditioner, "_fmg_initial_guess", None)
-        if fmg_fn is not None:
-            fmg_fn(g_rhs, u)
+        is_closed_ss = (
+            float(gamma) == 0.0
+            and normalize_environment_mode(getattr(heatsink_model, "environment_mode", "open_air"))
+            == "closed_enclosure"
+        )
+        if is_closed_ss:
+            # In closed-enclosure steady state, K * 1 == g identically; starting
+            # at u = 1 converges in 0 iterations with zero cancellation error.
+            u = np.ones(node_count, dtype=np.float64)
+        else:
+            u = np.zeros(node_count, dtype=np.float64)
+            fmg_fn = getattr(preconditioner, "_fmg_initial_guess", None)
+            if fmg_fn is not None:
+                fmg_fn(g_rhs, u)
         _, _, _, rel_res = _solve_pcg(
             operator,
             preconditioner,
@@ -3300,13 +3466,52 @@ def _heatsink_diagnostics(
     g_hs_amb = heatsink_model.g_hs_amb
     c_hs = max(0.0, float(heatsink_model.capacity_j_k))
     p_hs_amb = float(g_hs_amb * (t_hs - amb))
-    if getattr(heatsink_model, "bottom_layer_only", False):
-        p_pcb_to_hs = float(np.dot(g, T_flat[-g.size :] - t_hs))
+    env_mode = normalize_environment_mode(getattr(heatsink_model, "environment_mode", "open_air"))
+    bottom_only = bool(getattr(heatsink_model, "bottom_layer_only", False))
+    top_g_scalar = max(0.0, float(getattr(heatsink_model, "top_conductance_scalar", 0.0) or 0.0))
+    bot_air_g_scalar = max(
+        0.0, float(getattr(heatsink_model, "bot_air_conductance_scalar", 0.0) or 0.0)
+    )
+    pad_mask_flat = getattr(heatsink_model, "pad_mask_flat", None)
+
+    p_top_to_hs = 0.0
+    p_bot_air_to_hs = 0.0
+    if bottom_only:
+        plane_size = g.size
+        t_bot = T_flat[-plane_size:]
+        t_top = T_flat[:plane_size]
+        if env_mode == "closed_enclosure":
+            if top_g_scalar > 0.0:
+                p_top_to_hs = float(top_g_scalar * np.sum(t_top - t_hs))
+            if pad_mask_flat is not None and pad_mask_flat.size == plane_size:
+                hs_bool = pad_mask_flat.astype(bool, copy=False)
+                p_pad_to_hs = float(np.dot(g[hs_bool], t_bot[hs_bool] - t_hs))
+                p_bot_air_to_hs = float(np.dot(g[~hs_bool], t_bot[~hs_bool] - t_hs))
+            else:
+                p_pad_to_hs = float(np.dot(g, t_bot - t_hs))
+            p_pcb_to_hs = p_pad_to_hs + p_top_to_hs + p_bot_air_to_hs
+        else:
+            p_pad_to_hs = float(np.dot(g, t_bot - t_hs))
+            p_pcb_to_hs = p_pad_to_hs
     else:
         p_pcb_to_hs = float(np.dot(g, T_flat - t_hs))
+        if env_mode == "closed_enclosure" and pad_mask_flat is not None and pad_mask_flat.size > 0:
+            plane_size = pad_mask_flat.size
+            t_top = T_flat[:plane_size]
+            t_bot = T_flat[-plane_size:]
+            if top_g_scalar > 0.0:
+                p_top_to_hs = float(top_g_scalar * np.sum(t_top - t_hs))
+            hs_bool = pad_mask_flat.astype(bool, copy=False)
+            if bot_air_g_scalar > 0.0:
+                p_bot_air_to_hs = float(bot_air_g_scalar * np.sum((t_bot - t_hs)[~hs_bool]))
+            p_pad_to_hs = p_pcb_to_hs - p_top_to_hs - p_bot_air_to_hs
+        else:
+            p_pad_to_hs = p_pcb_to_hs
+
     p_total = p_pcb_air + p_hs_amb
     hs_frac = float(p_hs_amb / p_total) if p_total > 1e-12 else 0.0
     return p_total, {
+        "environment_mode": env_mode,
         "heatsink_enabled": True,
         "heatsink_mode": str(heatsink_model.mode or "heatsink"),
         "heatsink_temp_c": float(t_hs),
@@ -3315,7 +3520,11 @@ def _heatsink_diagnostics(
         "heatsink_capacity_j_k": float(c_hs),
         "heatsink_tau_s": float(heatsink_model.tau_s),
         "heatsink_power_w": p_hs_amb,
-        "heatsink_pad_flux_w": p_pcb_to_hs,
+        "heatsink_pad_flux_w": float(p_pad_to_hs),
+        "heatsink_total_flux_w": float(p_pcb_to_hs),
+        "enclosure_convection_top_w": float(p_top_to_hs),
+        "enclosure_convection_bottom_w": float(p_bot_air_to_hs),
+        "enclosure_convection_total_w": float(p_top_to_hs + p_bot_air_to_hs),
         "pcb_convection_power_w": p_pcb_air,
         "heatsink_power_fraction": hs_frac,
     }

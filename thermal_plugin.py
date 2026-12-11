@@ -78,6 +78,7 @@ from .thermal_solver import (
     build_stiffness_matrix,
     build_structured_operator,
     compute_heatsink_capacity_j_k,
+    normalize_environment_mode,
     run_simulation,
     run_simulation_matrix_free,
 )
@@ -492,6 +493,7 @@ def _build_operator_cache_key(
 ):
     """Return stable operator cache key including thermal-pad mode and contact settings."""
     pad_sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
     pad_contact_factor = settings.get("pad_contact_factor", 0.2)
     pad_sink_temp_c = settings.get("pad_sink_temp_c", 25.0)
     h_top, h_bottom = resolve_convection_settings(settings)
@@ -503,6 +505,8 @@ def _build_operator_cache_key(
         "fr4_effective_m": [float(value) for value in t_fr4_eff],
         "cell_size_m": float(dx),
         "ambient_c": float(amb),
+        "environment_mode": env_mode,
+        "use_heatsink": bool(settings.get("use_heatsink", True)),
         "h_conv": h_top,
         "h_conv_bottom": h_bottom,
         "pad_th": float(settings.get("pad_th", 1.0)),
@@ -600,6 +604,23 @@ def _format_timing_summary(timings):
         if key in timings:
             parts.append(f"{key}={float(timings[key]):.4f}s")
     return ", ".join(parts)
+
+
+def _format_preflight_items(items, limit=5):
+    """Deduplicate items while preserving order and format with (+N more) if truncated."""
+    seen = set()
+    unique = []
+    for item in items:
+        text = str(item or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        unique.append(text)
+    if not unique:
+        return ""
+    if len(unique) <= limit:
+        return ", ".join(unique)
+    return ", ".join(unique[:limit]) + f" (+{len(unique) - limit} more)"
 
 
 def _write_run_manifest(run_dir, status, **details):
@@ -1092,10 +1113,13 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             parent_dir = os.path.dirname(settings_path)
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
-            payload = dict(settings)
+            payload = {
+                k: v for k, v in dict(settings).items()
+                if not str(k).startswith("_")
+            }
             payload["schema_version"] = 2
             with open(settings_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, sort_keys=True)
+                json.dump(payload, f, indent=2, sort_keys=True, default=str)
             return True
         except Exception:
             return False
@@ -1783,8 +1807,12 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 for desc, _, _ in all_resolved
             }
             if len(net_keys) > 1:
+                net_names = sorted({
+                    str(desc.get("net_name") or f"net:{desc.get('net_code', 0)}")
+                    for desc, _, _ in all_resolved
+                })
                 flow_errors.append(
-                    f"Flow '{flow_name}' mixes pads from different nets; all pads in a flow must share one net."
+                    f"Current Heating ('{flow_name}'): mixes pads from different nets ({', '.join(net_names)}); all pads in a flow must share one net."
                 )
                 continue
 
@@ -1906,7 +1934,10 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         result.warnings.extend(result.area.warnings)
 
         if missing_power:
-            result.errors.append(f"{len(missing_power)} heat-source pad(s) are missing from the board.")
+            missing_list = _format_preflight_items(missing_power)
+            result.errors.append(
+                f"Heat Sources: {len(missing_power)} pad(s) missing from board ({missing_list})."
+            )
         has_power = False
         has_pwl = False
         for desc, _, entry in power_entries:
@@ -1915,7 +1946,9 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 try:
                     parse_optional_rth_jc(raw_rth)
                 except ValueError as exc:
-                    result.errors.append(f"Invalid R_th,jc for '{desc.get('name', 'source')}': {exc}")
+                    result.errors.append(
+                        f"Heat Sources ('{desc.get('name', 'source')}'): invalid R_th,jc ({exc})."
+                    )
             value = str(entry or "").strip()
             if not value:
                 continue
@@ -1927,7 +1960,9 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                     _, pwl_values = parse_pwl_file(value)
                     has_power = has_power or bool(np.any(np.asarray(pwl_values) != 0.0))
                 except Exception as exc:
-                    result.errors.append(f"Invalid PWL source '{value}': {exc}")
+                    result.errors.append(
+                        f"Heat Sources ('{desc.get('name', 'source')}'): invalid power/PWL '{value}' ({exc})."
+                    )
 
         if settings.get("steady_state") and has_pwl:
             result.warnings.append(
@@ -1939,7 +1974,10 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         if settings.get("current_enabled"):
             result.errors.extend(flow_errors)
             if missing_current:
-                result.errors.append(f"{len(missing_current)} current-terminal pad(s) are missing from the board.")
+                missing_curr_list = _format_preflight_items(missing_current)
+                result.errors.append(
+                    f"Current Heating: {len(missing_current)} pad(s) missing from board ({missing_curr_list})."
+                )
             has_current = (
                 any(abs(float(item.current_a)) > 0.0 for item in terminals)
                 or any(abs(float(bus.total_current_a)) > 0.0 for bus in buses)
@@ -1954,15 +1992,19 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 net = bus.net_name or f"net:{bus.net_code}"
                 totals[net] = totals.get(net, 0.0) + float(bus.total_current_a)
                 abs_totals[net] = abs_totals.get(net, 0.0) + abs(float(bus.total_current_a))
-            unbalanced = [
-                name for name, total in totals.items()
+            unbalanced_parts = [
+                f"{name} ({totals[name]:+.3g} A)" for name, total in totals.items()
                 if abs(total) > max(1e-9, 1e-6 * abs_totals.get(name, 0.0))
             ]
-            if unbalanced:
-                result.errors.append("Current is not balanced for: " + ", ".join(unbalanced[:3]))
+            if unbalanced_parts:
+                result.errors.append(
+                    f"Current Heating: unbalanced current on net(s): {_format_preflight_items(unbalanced_parts, limit=3)}."
+                )
 
         if not has_power and not has_current:
-            result.errors.append("Configure at least one non-zero heat source or balanced current path.")
+            result.errors.append(
+                "Heat Sources / Current Heating: configure at least one non-zero heat source or balanced current path."
+            )
 
         output_dir = str(settings.get("output_dir", "") or "").strip()
         writable_parent = output_dir
@@ -1971,8 +2013,12 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             if parent == writable_parent:
                 break
             writable_parent = parent
-        if not output_dir or not writable_parent or not os.access(writable_parent, os.W_OK):
-            result.errors.append("The output folder is not writable.")
+        if not output_dir:
+            result.errors.append("Overview -> Output folder: path is empty.")
+        elif not writable_parent or not os.access(writable_parent, os.W_OK):
+            result.errors.append(
+                f"Overview -> Output folder: '{output_dir}' is not writable."
+            )
 
         if result.grid.auto_coarsened:
             result.warnings.append(
@@ -2168,6 +2214,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         except Exception:
             run_dir = tempfile.mkdtemp(prefix="ThermalSim_")
         _write_run_manifest(run_dir, "running", settings=settings)
+        settings_json_path = os.path.join(run_dir, "thermal_sim_settings.json")
+        self._save_settings(settings, path=settings_json_path)
 
         reporter = _UiProgressReporter(
             title="ThermalSim",
@@ -3190,10 +3238,12 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 "factorization_cache_hit": result.k_norm_info.get("factorization_cache_hit"),
                 "electrical_summary": electrical_summary,
             })
-            if settings.get("use_heatsink"):
-                pad_sink_mode = str(
-                    settings.get("pad_sink_mode", "fixed") or "fixed"
-                ).strip().lower()
+            env_mode = normalize_environment_mode(settings.get("environment_mode"))
+            result.k_norm_info["environment_mode"] = env_mode
+            pad_sink_mode = str(
+                settings.get("pad_sink_mode", "fixed") or "fixed"
+            ).strip().lower()
+            if settings.get("use_heatsink") or env_mode == "closed_enclosure":
                 if pad_sink_mode == "fixed":
                     pad_contact = settings.get("pad_contact_factor", 0.2)
                     result.k_norm_info.update({
@@ -3202,12 +3252,19 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                             0.2 if pad_contact is None else pad_contact
                         ),
                     })
-                elif pad_sink_mode == "heatsink" and not np.any(H_map):
-                    result.k_norm_info.update({
-                        "heatsink_enabled": False,
-                        "heatsink_mode": "heatsink",
-                        "heatsink_inactive_reason": "No User.Eco1 thermal pad shapes found on board",
-                    })
+                elif pad_sink_mode == "heatsink":
+                    if env_mode != "closed_enclosure" and not np.any(H_map):
+                        result.k_norm_info.update({
+                            "heatsink_enabled": False,
+                            "heatsink_mode": "heatsink",
+                            "heatsink_inactive_reason": "No User.Eco1 thermal pad shapes found on board",
+                        })
+                    elif env_mode == "closed_enclosure" and not result.k_norm_info.get("heatsink_enabled"):
+                        result.k_norm_info.update({
+                            "heatsink_enabled": False,
+                            "heatsink_mode": "heatsink",
+                            "heatsink_inactive_reason": "No thermal coupling to enclosure (enable TIM pad or set internal convection h > 0)",
+                        })
 
             heatsink_temp_c_for_rth = resolve_pad_rth_heatsink_temp_c(
                 result.k_norm_info, settings, H_map, amb
@@ -3423,6 +3480,12 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         nfh.write(rep_notes)
                 except Exception:
                     pass
+            saved_run_settings = dict(settings)
+            if live_notes_payload:
+                for note_key in ("report_title", "report_author", "report_revision", "report_notes"):
+                    if note_key in live_notes_payload:
+                        saved_run_settings[note_key] = live_notes_payload.get(note_key)
+            self._save_settings(saved_run_settings, path=settings_json_path)
 
             report_path = reporter.run_in_background(
                 lambda: call_with_supported_kwargs(
@@ -3468,6 +3531,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 report_path=report_path,
                 heatmap_path=heatmap_path,
                 preview_path=preview_path,
+                settings_path=settings_json_path,
             )
             elapsed_s = time.perf_counter() - run_started_at
             max_temp_c = float(np.max(result.T))
@@ -3476,6 +3540,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 preview_path=preview_path,
                 heatmap_path=heatmap_path,
                 run_dir=run_dir,
+                settings_path=settings_json_path,
                 status="success",
                 elapsed_s=elapsed_s,
                 max_temp_c=max_temp_c,

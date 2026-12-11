@@ -275,6 +275,7 @@ class SimulationArtifacts:
     preview_path: Optional[str] = None
     heatmap_path: Optional[str] = None
     run_dir: Optional[str] = None
+    settings_path: Optional[str] = None
     status: str = "running"
     elapsed_s: Optional[float] = None
     max_temp_c: Optional[float] = None

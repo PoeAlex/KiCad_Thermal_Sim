@@ -4116,3 +4116,161 @@ class TestV055LargeGridCachesAndOomReporting:
         assert (35, "Working...") in inline.updates
         assert inline.ended is True
         assert len(yields) >= 2
+
+
+class TestPreflightDetailsAndRunSettingsArtifact:
+    """Tests for specific preflight error messages and saving thermal_sim_settings.json."""
+
+    def test_preflight_reports_specific_missing_pads_unbalanced_nets_and_output_dir(self, tmp_path):
+        import os
+        from ThermalSim.thermal_plugin import ThermalPlugin
+
+        p1 = MockPad(
+            position=VECTOR2I(5_000_000, 5_000_000),
+            layer=F_Cu,
+            net_code=1,
+            net_name="VIN",
+            number="1",
+        )
+        p2 = MockPad(
+            position=VECTOR2I(8_000_000, 5_000_000),
+            layer=F_Cu,
+            net_code=1,
+            net_name="VIN",
+            number="2",
+        )
+        board = MockBoard(
+            layer_names={F_Cu: "F.Cu", B_Cu: "B.Cu"},
+            footprints=[MockFootprint("U1", [p1, p2])],
+        )
+        plugin = ThermalPlugin()
+        plugin.defaults()
+        d1 = plugin._pad_descriptor(board, "U1", p1)
+        d2 = plugin._pad_descriptor(board, "U1", p2)
+
+        bad_out = tmp_path / "unwritable_dir"
+        bad_out.mkdir()
+        os.chmod(bad_out, 0o555)
+        try:
+            res = plugin._preflight(
+                board,
+                [F_Cu, B_Cu],
+                EDA_RECT(0, 0, 20_000_000, 20_000_000),
+                {
+                    "res": 0.5,
+                    "output_dir": str(bad_out),
+                    "power_pads": [
+                        {"pad_key": "missing:1", "name": "U99.1", "power": "not_a_number"},
+                        {**d1, "power": "bad_pwl.pwl"},
+                    ],
+                    "current_enabled": True,
+                    "current_flows": [
+                        {
+                            "name": "BusA",
+                            "from_sharing": "fixed",
+                            "to_sharing": "fixed",
+                            "from_pads": [{**d1, "current_a": 5.0}],
+                            "to_pads": [{**d2, "current_a": 2.0}],
+                        },
+                        {
+                            "name": "MissingFlow",
+                            "from_sharing": "equipotential",
+                            "to_sharing": "equipotential",
+                            "total_current_a": 0.0,
+                            "from_pads": [{"pad_key": "missing:2", "name": "J88.3"}],
+                            "to_pads": [d2],
+                        },
+                    ],
+                },
+            )
+        finally:
+            os.chmod(bad_out, 0o755)
+
+        joined = "\n".join(res.errors)
+        assert not res.ready
+        assert "U99.1" in joined
+        assert "bad_pwl.pwl" in joined
+        assert "J88.3" in joined
+        assert "VIN" in joined and "+3 A" in joined
+        assert str(bad_out) in joined
+
+    def test_run_simulation_saves_thermal_sim_settings_json_in_run_dir(self, tmp_path, monkeypatch):
+        import os
+        from ThermalSim.thermal_plugin import ThermalPlugin
+        import ThermalSim.thermal_plugin as plugin_mod
+        from ThermalSim.thermal_solver import SolverResult
+
+        suite = TestCompactLowRamPluginWiring()
+        plugin, board, pad, settings = suite._setup_plugin_env(tmp_path, monkeypatch, with_eco1=False)
+        settings["output_dir"] = str(tmp_path)
+        settings["_internal_transient_flag"] = True
+
+        class DummyDialog:
+            def get_report_notes_payload(self):
+                return {
+                    "report_title": "Enclosure Test",
+                    "report_author": "QA",
+                    "report_revision": "R2",
+                    "report_notes": "Live edited note",
+                }
+
+        plugin.settings_dialog = DummyDialog()
+
+        def spy_run_sim(config, op, C, Q, b, hA, *args, **kwargs):
+            return SolverResult(
+                T=np.full((op.layer_count, op.rows, op.cols), 55.0),
+                aborted=False,
+                step_counter=1,
+                total_solve_time=0.01,
+                total_factor_time=0.0,
+                factor_count=0,
+                snapshot_stats=[],
+                snapshot_files=[],
+                phase_metrics=[],
+                balance_history=[],
+                k_norm_info={"compute_engine": "numpy"},
+            )
+
+        monkeypatch.setattr(plugin_mod, "run_simulation_matrix_free", spy_run_sim)
+        monkeypatch.setattr(plugin_mod, "show_results_all_layers", lambda *a, **k: str(tmp_path / "hm.png"))
+        monkeypatch.setattr(plugin_mod, "show_results_top_bot", lambda *a, **k: str(tmp_path / "hm.png"))
+        monkeypatch.setattr(plugin_mod, "save_preview_image", lambda *a, **k: str(tmp_path / "pv.png"))
+        monkeypatch.setattr(plugin_mod, "write_html_report", lambda *a, **k: str(tmp_path / "rep.html"))
+
+        plugin._run_simulation(
+            board, [F_Cu, B_Cu], ["F.Cu", "B.Cu"],
+            EDA_RECT(0, 0, 10_000_000, 10_000_000),
+            [pad], settings, {}, ["U1-1"],
+        )
+
+        assert plugin.last_artifacts is not None
+        settings_path = plugin.last_artifacts.settings_path
+        assert settings_path is not None
+        assert os.path.basename(settings_path) == "thermal_sim_settings.json"
+        assert os.path.dirname(settings_path) == plugin.last_artifacts.run_dir
+        assert os.path.isfile(settings_path)
+
+        loaded = plugin._load_settings(settings_path)
+        assert loaded["schema_version"] == 2
+        assert "_internal_transient_flag" not in loaded
+        assert loaded["report_title"] == "Enclosure Test"
+        assert loaded["report_notes"] == "Live edited note"
+
+        manifest_path = os.path.join(plugin.last_artifacts.run_dir, "run_manifest.json")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        assert manifest["settings_path"] == settings_path
+
+    def test_operator_cache_key_changes_with_environment_mode(self):
+        from ThermalSim.thermal_plugin import _build_operator_cache_key
+
+        base = {"h_conv": 5.0, "h_conv_bottom": 5.0, "pad_sink_mode": "heatsink"}
+        k_open = _build_operator_cache_key(
+            "geom", "auto", [35e-6, 35e-6], [1.5e-3], [0.8e-3, 0.8e-3], 0.5e-3, 25.0,
+            {**base, "environment_mode": "open_air"},
+        )
+        k_closed = _build_operator_cache_key(
+            "geom", "auto", [35e-6, 35e-6], [1.5e-3], [0.8e-3, 0.8e-3], 0.5e-3, 25.0,
+            {**base, "environment_mode": "closed_enclosure"},
+        )
+        assert k_open != k_closed

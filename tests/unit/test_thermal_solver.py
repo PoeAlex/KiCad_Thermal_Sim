@@ -3721,3 +3721,192 @@ class TestPadTransientProbes:
             ss_cfg, op, capacity, power, b, hA, pad_probes=probes
         )
         assert ss_res.pad_transient_history is None
+
+
+class TestClosedEnclosureCoupling:
+    """Physics & equivalence tests for 1-node 0D closed-enclosure convection coupling."""
+
+    @staticmethod
+    def _make_board_arrays(layers=2, rows=8, cols=8, with_pad=True):
+        copper_mask = np.zeros((layers, rows, cols), dtype=bool)
+        copper_mask[0, 2:6, 2:6] = True
+        if layers > 1:
+            copper_mask[-1, 1:7, 1:7] = True
+        t_cu = np.full(layers, 35e-6, dtype=np.float64)
+        t_fr4_eff = np.full(layers, 1.6e-3 / layers, dtype=np.float64)
+        dx = dy = 2.0e-3
+        V_map = np.ones((rows, cols), dtype=np.float32)
+        gap_m = [1.5e-3] * max(0, layers - 1)
+        H_map = np.zeros((rows, cols), dtype=np.float64)
+        if with_pad:
+            H_map[3:5, 3:5] = 1.0
+        Q = np.zeros(layers * rows * cols, dtype=np.float64)
+        Q[2 * cols + 2] = 1.5
+        Q[5 * cols + 5] = 0.5
+        return copper_mask, t_cu, t_fr4_eff, dx, dy, V_map, gap_m, H_map, Q
+
+    def test_steady_state_closed_enclosure_with_tim_pad_compact_and_structured_match(self):
+        """100% of PCB power goes through the 0D enclosure node; compact == structured."""
+        copper_mask, t_cu, t_fr4_eff, dx, dy, V_map, gap_m, H_map, Q = self._make_board_arrays(
+            layers=2, rows=8, cols=8, with_pad=True
+        )
+        amb = 25.0
+        rth_kw = 8.0
+        p_total = float(np.sum(Q))
+        settings = {
+            "environment_mode": "closed_enclosure",
+            "h_conv": 5.0,
+            "h_conv_bottom": 4.0,
+            "use_heatsink": True,
+            "pad_sink_mode": "heatsink",
+            "pad_th": 1.0,
+            "pad_k": 3.0,
+            "pad_contact_factor": 0.5,
+            "heatsink_rth_kw": rth_kw,
+            "heatsink_mass_g": 100.0,
+            "heatsink_material": "aluminium",
+        }
+        cfg = SolverConfig(sim_time=10.0, amb=amb, dt_base=1.0, steps_target=10, steady_state=True)
+
+        struct_op, b_s, hA_s, _ = build_structured_operator(
+            2, 8, 8, copper_mask, t_cu, t_fr4_eff, 390.0, 0.3, dx, dy, V_map, gap_m, H_map, settings, amb
+        )
+        hs_s = build_heatsink_model(2, 8, 8, dx, dy, H_map, settings, amb)
+        res_s = run_simulation_matrix_free(cfg, struct_op, None, Q, b_s, hA_s, heatsink_model=hs_s)
+
+        compact_op = build_compact_structured_operator(
+            2, 8, 8, copper_mask, t_cu, t_fr4_eff, 390.0, 0.3, dx, dy, V_map, gap_m, H_map, settings, amb
+        )
+        hs_c = compact_op.build_heatsink_model(settings, amb)
+        res_c = run_simulation_matrix_free(cfg, compact_op, None, Q, None, None, heatsink_model=hs_c)
+
+        expected_t_hs = amb + rth_kw * p_total
+        for res in (res_s, res_c):
+            info = res.k_norm_info
+            assert info["environment_mode"] == "closed_enclosure"
+            assert info["heatsink_enabled"] is True
+            assert info["heatsink_temp_c"] == pytest.approx(expected_t_hs, abs=1e-5)
+            assert info["pcb_convection_power_w"] == pytest.approx(0.0, abs=1e-9)
+            assert info["heatsink_power_w"] == pytest.approx(p_total, abs=1e-5)
+            assert info["heatsink_power_fraction"] == pytest.approx(1.0, abs=1e-6)
+            assert info["heatsink_pad_flux_w"] > 0.0
+            assert info["enclosure_convection_top_w"] > 0.0
+            assert info["enclosure_convection_bottom_w"] > 0.0
+            assert (
+                info["heatsink_pad_flux_w"] + info["enclosure_convection_total_w"]
+                == pytest.approx(p_total, abs=1e-5)
+            )
+        np.testing.assert_allclose(res_c.T, res_s.T, rtol=1e-5, atol=1e-5)
+
+    def test_steady_state_closed_enclosure_without_tim_pad(self):
+        """Closed enclosure works without any TIM pad (standoffs-only box)."""
+        copper_mask, t_cu, t_fr4_eff, dx, dy, V_map, gap_m, H_map, Q = self._make_board_arrays(
+            layers=2, rows=8, cols=8, with_pad=False
+        )
+        amb = 25.0
+        rth_kw = 10.0
+        p_total = float(np.sum(Q))
+        settings = {
+            "environment_mode": "closed_enclosure",
+            "h_conv": 5.0,
+            "h_conv_bottom": 3.0,
+            "use_heatsink": False,
+            "pad_sink_mode": "heatsink",
+            "heatsink_rth_kw": rth_kw,
+            "heatsink_mass_g": 80.0,
+        }
+        cfg = SolverConfig(sim_time=10.0, amb=amb, dt_base=1.0, steps_target=10, steady_state=True)
+        compact_op = build_compact_structured_operator(
+            2, 8, 8, copper_mask, t_cu, t_fr4_eff, 390.0, 0.3, dx, dy, V_map, gap_m, H_map, settings, amb
+        )
+        hs_c = compact_op.build_heatsink_model(settings, amb)
+        assert hs_c is not None and hs_c.is_active
+        res_c = run_simulation_matrix_free(cfg, compact_op, None, Q, None, None, heatsink_model=hs_c)
+        info = res_c.k_norm_info
+        assert info["heatsink_temp_c"] == pytest.approx(amb + rth_kw * p_total, abs=1e-5)
+        assert info["heatsink_pad_flux_w"] == pytest.approx(0.0, abs=1e-9)
+        assert info["enclosure_convection_total_w"] == pytest.approx(p_total, abs=1e-5)
+        assert float(np.min(res_c.T)) > info["heatsink_temp_c"] > amb
+
+    def test_single_layer_closed_enclosure_exact_balance(self):
+        """Single-layer board in closed enclosure adds top and bottom coupling cleanly."""
+        copper_mask, t_cu, t_fr4_eff, dx, dy, V_map, gap_m, H_map, Q = self._make_board_arrays(
+            layers=1, rows=6, cols=6, with_pad=True
+        )
+        amb = 20.0
+        rth_kw = 6.0
+        p_total = float(np.sum(Q))
+        settings = {
+            "environment_mode": "closed_enclosure",
+            "h_conv": 5.0,
+            "h_conv_bottom": 4.0,
+            "use_heatsink": True,
+            "pad_sink_mode": "heatsink",
+            "heatsink_rth_kw": rth_kw,
+        }
+        cfg = SolverConfig(sim_time=10.0, amb=amb, dt_base=1.0, steps_target=10, steady_state=True)
+        compact_op = build_compact_structured_operator(
+            1, 6, 6, copper_mask, t_cu, t_fr4_eff, 390.0, 0.3, dx, dy, V_map, gap_m, H_map, settings, amb
+        )
+        hs_c = compact_op.build_heatsink_model(settings, amb)
+        res_c = run_simulation_matrix_free(cfg, compact_op, None, Q, None, None, heatsink_model=hs_c)
+        assert res_c.k_norm_info["heatsink_temp_c"] == pytest.approx(amb + rth_kw * p_total, abs=1e-5)
+        assert (
+            res_c.k_norm_info["heatsink_pad_flux_w"] + res_c.k_norm_info["enclosure_convection_total_w"]
+            == pytest.approx(p_total, abs=1e-5)
+        )
+
+    def test_closed_enclosure_fixed_sink_temperature_cools_to_sink_temp(self):
+        """In fixed-temperature closed enclosure mode, all PCB surfaces reference sink_temp."""
+        copper_mask, t_cu, t_fr4_eff, dx, dy, V_map, gap_m, H_map, Q = self._make_board_arrays(
+            layers=2, rows=6, cols=6, with_pad=False
+        )
+        amb = 25.0
+        sink_temp = 60.0
+        settings = {
+            "environment_mode": "closed_enclosure",
+            "h_conv": 5.0,
+            "h_conv_bottom": 5.0,
+            "use_heatsink": False,
+            "pad_sink_mode": "fixed",
+            "pad_sink_temp_use_ambient": False,
+            "pad_sink_temp_c": sink_temp,
+        }
+        cfg = SolverConfig(sim_time=10.0, amb=amb, dt_base=1.0, steps_target=10, steady_state=True)
+        compact_op = build_compact_structured_operator(
+            2, 6, 6, copper_mask, t_cu, t_fr4_eff, 390.0, 0.3, dx, dy, V_map, gap_m, H_map, settings, amb
+        )
+        assert compact_op.build_heatsink_model(settings, amb) is None
+        res = run_simulation_matrix_free(cfg, compact_op, None, Q, None, None)
+        assert float(np.min(res.T)) >= sink_temp
+
+    def test_transient_closed_enclosure_energy_conservation(self):
+        """Transient closed-enclosure run conserves energy across PCB + 0D enclosure."""
+        copper_mask, t_cu, t_fr4_eff, dx, dy, V_map, gap_m, H_map, Q = self._make_board_arrays(
+            layers=2, rows=6, cols=6, with_pad=True
+        )
+        amb = 25.0
+        p_total = float(np.sum(Q))
+        settings = {
+            "environment_mode": "closed_enclosure",
+            "h_conv": 5.0,
+            "h_conv_bottom": 4.0,
+            "use_heatsink": True,
+            "pad_sink_mode": "heatsink",
+            "heatsink_rth_kw": 8.0,
+            "heatsink_mass_g": 40.0,
+            "heatsink_material": "aluminium",
+        }
+        cfg = SolverConfig(
+            sim_time=10.0, amb=amb, dt_base=0.5, steps_target=20,
+            use_multi_phase=False, early_stop=False, steady_state=False,
+        )
+        compact_op = build_compact_structured_operator(
+            2, 6, 6, copper_mask, t_cu, t_fr4_eff, 390.0, 0.3, dx, dy, V_map, gap_m, H_map, settings, amb
+        )
+        hs_c = compact_op.build_heatsink_model(settings, amb)
+        res = run_simulation_matrix_free(cfg, compact_op, None, Q, None, None, heatsink_model=hs_c)
+        assert res.k_norm_info["heatsink_enabled"] is True
+        assert res.k_norm_info["pcb_convection_power_w"] == pytest.approx(0.0, abs=1e-9)
+        assert res.k_norm_info["heatsink_temp_c"] > amb
+        assert res.k_norm_info["heatsink_temp_c"] < amb + 8.0 * p_total

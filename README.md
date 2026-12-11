@@ -33,6 +33,17 @@ This is **not** a full 3D CFD/FEA solver. It is intended as a practical engineer
 - Persistent compressed `.npz` disk geometry cache and hotspot-preserving downsampled HTML interactive heatmaps for million-node grids.
 - **Headless CLI & AI Agent JSON API** (`inspect`, `validate`, `run`, `sweep`, `compare`, `summary.json`, `schema/*.json`).
 
+### What's New in v0.6.1
+
+- **Closed Enclosure Mode (`environment_mode`)**:
+  - New **Environment** selector (`Open air (to ambient)` vs. `Closed enclosure (to sink/housing)`) in **Advanced -> Solver** and `--environment-mode` CLI flag.
+  - In **Closed enclosure** mode, top (`h_conv`) and uncovered bottom (`h_conv_bottom`) surfaces couple internally to the 0D enclosure/heatsink sink node (or fixed enclosure temperature) instead of leaking directly to ambient air, guaranteeing 100% of PCB heat flows through the enclosure (`T_hs = T_amb + R_th,hs * P_total`). Works both with and without a TIM pad.
+  - HTML report and `summary.json` break down heat transfer into TIM pad vs. internal top/bottom enclosure convection.
+- **Specific Blocking Input Feedback**:
+  - Per-field GUI validation (`get_values_with_errors()`) and detailed preflight messages identify exact invalid fields, missing pad names, unbalanced current nets (with amp imbalance), invalid power/PWL sources, and unwritable output paths in the footer and Run button tooltip.
+- **Automatic Settings Snapshot per Run**:
+  - Every GUI and headless simulation run automatically saves `thermal_sim_settings.json` inside its output directory alongside the report and results (including live-edited report notes).
+
 ### What's New in v0.6.0
 
 - **Multi-Pad Heat-Source Groups & Coupled 0D Junction Nodes (`R_th,jc` / `T_j`)**:

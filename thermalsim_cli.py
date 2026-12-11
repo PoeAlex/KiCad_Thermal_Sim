@@ -342,6 +342,7 @@ def _build_job_config(args: argparse.Namespace) -> Dict[str, Any]:
         ("thick", "thick"),
         ("h_conv", "h_conv"),
         ("h_conv_bottom", "h_conv_bottom"),
+        ("environment_mode", "environment_mode"),
         ("via_plating_um", "via_plating_um"),
         ("via_fill", "via_fill"),
         ("detail", "grid_detail_level"),
@@ -459,6 +460,11 @@ def _add_common_job_flags(parser: argparse.ArgumentParser) -> None:
         "--h-conv-bottom",
         type=_finite_float,
         help="Bottom effective convection coefficient in W/(m^2*K) (defaults to --h-conv).",
+    )
+    parser.add_argument(
+        "--environment-mode",
+        choices=["open_air", "closed_enclosure"],
+        help="Convection reference: open_air (to ambient) or closed_enclosure (to heatsink/housing sink node).",
     )
     parser.add_argument(
         "--via-plating-um",

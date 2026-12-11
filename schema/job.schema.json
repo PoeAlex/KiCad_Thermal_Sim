@@ -126,6 +126,12 @@
       "minimum": 0,
       "description": "Bottom surface effective heat transfer coefficient (convection + radiation) in W/(m^2*K). Defaults to h_conv when omitted or null."
     },
+    "environment_mode": {
+      "type": "string",
+      "enum": ["open_air", "closed_enclosure"],
+      "default": "open_air",
+      "description": "Convection reference: 'open_air' convects to ambient air; 'closed_enclosure' couples top and uncovered bottom surfaces to the 0D heatsink/enclosure sink node."
+    },
     "via_plating_um": {
       "type": "number",
       "minimum": 5.0,

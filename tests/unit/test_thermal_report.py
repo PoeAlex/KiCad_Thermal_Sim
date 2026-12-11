@@ -2069,3 +2069,57 @@ class TestReportOverhaulAndDocumentation:
         parsed = json.loads(m.group(1))
         assert parsed["times_s"] == [0.0, 5.0, 15.0, 30.0]
         assert [p["name"] for p in parsed["pads"]] == ["U1:EP", "U2:EP"]
+
+    def test_closed_enclosure_report_rendering(self, tmp_path):
+        from ThermalSim.thermal_report import write_html_report
+
+        out_path = write_html_report(
+            settings={
+                "amb": 25.0,
+                "res": 0.5,
+                "steady_state": True,
+                "h_conv": 5.0,
+                "h_conv_bottom": 4.0,
+                "environment_mode": "closed_enclosure",
+                "use_heatsink": True,
+                "pad_sink_mode": "heatsink",
+                "heatsink_rth_kw": 8.0,
+                "heatsink_mass_g": 100.0,
+                "heatsink_material": "aluminium",
+            },
+            stack_info={"layers": 2},
+            stackup_derived={"total_thickness_mm": 1.6},
+            pad_power=[("U1.EP", 2.0)],
+            layer_names=["F.Cu", "B.Cu"],
+            preview_path=None,
+            heatmap_path=None,
+            k_norm_info={
+                "environment_mode": "closed_enclosure",
+                "heatsink_enabled": True,
+                "heatsink_mode": "heatsink",
+                "heatsink_temp_c": 41.0,
+                "heatsink_temp_rise_c": 16.0,
+                "heatsink_rth_kw": 8.0,
+                "heatsink_capacity_j_k": 89.7,
+                "heatsink_tau_s": 717.6,
+                "heatsink_power_w": 2.0,
+                "heatsink_pad_flux_w": 1.4,
+                "heatsink_total_flux_w": 2.0,
+                "enclosure_convection_top_w": 0.4,
+                "enclosure_convection_bottom_w": 0.2,
+                "enclosure_convection_total_w": 0.6,
+                "pcb_convection_power_w": 0.0,
+                "heatsink_power_fraction": 1.0,
+                "pin_w": 2.0,
+                "pout_final_w": 2.0,
+            },
+            out_dir=str(tmp_path),
+        )
+        with open(out_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        assert "Closed Enclosure" in html
+        assert "Enclosure Temp" in html
+        assert "TIM pad: 1.40 W" in html
+        assert "Internal top/bot: 0.60 W" in html
+        assert "Thermal Pad / Enclosure" in html
+        assert "Internal Top -&gt; Enclosure" in html

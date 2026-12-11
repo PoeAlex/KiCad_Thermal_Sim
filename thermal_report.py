@@ -2529,8 +2529,14 @@ def _build_summary_metrics(
                 detail_parts.append("instantaneous" if tau_val <= 0.0 else f"tau {_fmt_num(tau_val, 1, ' s')}")
             except Exception:
                 pass
+        env_mode_hero = str(
+            k_norm_info.get("environment_mode")
+            or settings.get("environment_mode")
+            or "open_air"
+        ).strip().lower()
+        is_closed_enc = env_mode_hero == "closed_enclosure"
         hero_cards.append((
-            "Heatsink Temp",
+            "Enclosure Temp" if is_closed_enc else "Heatsink Temp",
             _fmt_num(t_hs, 2, " C"),
             " · ".join(detail_parts) if detail_parts else None,
             "metric-card metric-card--featured",
@@ -2545,7 +2551,16 @@ def _build_summary_metrics(
                 frac = float(p_hs) / total_p if total_p > 1e-12 else 0.0
             except Exception:
                 frac = None
-        if frac is not None:
+        if is_closed_enc:
+            p_pad = k_norm_info.get("heatsink_pad_flux_w")
+            p_int = k_norm_info.get("enclosure_convection_total_w")
+            split_value = f"{_fmt_num(p_hs, 2, ' W')} (100.0%)"
+            split_detail = (
+                f"TIM pad: {_fmt_num(p_pad, 2, ' W')} · Internal top/bot: {_fmt_num(p_int, 2, ' W')}"
+                if (p_pad is not None or p_int is not None)
+                else "100% via enclosure"
+            )
+        elif frac is not None:
             hs_pct = float(frac) * 100.0
             air_pct = max(0.0, 100.0 - hs_pct)
             split_value = f"{_fmt_num(p_hs, 2, ' W')} ({hs_pct:.1f}%)"
@@ -2765,27 +2780,48 @@ def _build_solver_physics_rows(settings, k_norm_info):
         else _fmt_num(via_plating_um, 1, " um")
     )
 
-    return [
-        ("Convection Top", _fmt_num(h_top, 1, " W/(m^2*K)")),
-        ("Convection Bottom", _fmt_num(h_bottom, 1, " W/(m^2*K)")),
+    env_mode = str(
+        k_norm_info.get("environment_mode")
+        or settings.get("environment_mode")
+        or "open_air"
+    ).strip().lower()
+    is_closed_enc = env_mode == "closed_enclosure"
+    rows = []
+    if is_closed_enc:
+        rows.append(("Environment", "Closed enclosure (to sink/housing)"))
+        rows.append(("Convection Top", f"{_fmt_num(h_top, 1, ' W/(m^2*K)')} (internal -> enclosure)"))
+        rows.append(("Convection Bottom", f"{_fmt_num(h_bottom, 1, ' W/(m^2*K)')} (internal -> enclosure)"))
+    else:
+        rows.append(("Convection Top", _fmt_num(h_top, 1, " W/(m^2*K)")))
+        rows.append(("Convection Bottom", _fmt_num(h_bottom, 1, " W/(m^2*K)")))
+    rows.extend([
         ("Via Fill", fill_label),
         ("Via Plating", plating_label),
-    ]
+    ])
+    return rows
 
 
 def _build_thermal_pad_section(settings, k_norm_info):
-    """Render Thermal Pad settings and dynamic heatsink details when relevant."""
+    """Render Thermal Pad / Enclosure settings and dynamic heatsink details when relevant."""
     settings = settings or {}
     k_norm_info = k_norm_info or {}
     inactive_reason = k_norm_info.get("heatsink_inactive_reason")
     heatsink_enabled = bool(k_norm_info.get("heatsink_enabled"))
-    if not settings.get("use_heatsink") and not heatsink_enabled and not inactive_reason:
+    env_mode = str(
+        k_norm_info.get("environment_mode")
+        or settings.get("environment_mode")
+        or "open_air"
+    ).strip().lower()
+    is_closed_enc = env_mode == "closed_enclosure"
+    if not settings.get("use_heatsink") and not heatsink_enabled and not inactive_reason and not is_closed_enc:
         return ""
 
     raw_mode = k_norm_info.get("heatsink_mode") or settings.get("pad_sink_mode") or "fixed"
     mode = str(raw_mode).strip().lower()
     contact_factor = settings.get("pad_contact_factor", k_norm_info.get("pad_contact_factor", 0.2))
     rows = []
+    if is_closed_enc:
+        rows.append(("Environment", "Closed enclosure"))
 
     if mode == "heatsink" or heatsink_enabled:
         rows.append(("Thermal Pad Mode", "Dynamic heatsink (0D)"))
@@ -2836,9 +2872,10 @@ def _build_thermal_pad_section(settings, k_norm_info):
     if inactive_reason:
         rows.append(("Thermal Pad Status", str(inactive_reason)))
 
+    section_heading = "Thermal Pad / Enclosure" if is_closed_enc else "Thermal Pad"
     return (
         "<div class='spacer-sm'></div>"
-        "<h3 class='section-title section-title--sub'>Thermal Pad</h3>"
+        f"<h3 class='section-title section-title--sub'>{section_heading}</h3>"
         f"{_table_html(['Parameter', 'Value'], rows)}"
     )
 
@@ -4109,6 +4146,12 @@ def write_html_report(
     }
     for label, val in physics_rows:
         solver_summary[label] = val
+    env_mode_rep = str(
+        k_norm_info.get("environment_mode")
+        or settings.get("environment_mode")
+        or "open_air"
+    ).strip().lower()
+    is_closed_enc_rep = env_mode_rep == "closed_enclosure"
     if k_norm_info.get("heatsink_enabled"):
         solver_summary.update({
             "Heatsink Temp": _fmt_num(k_norm_info.get("heatsink_temp_c"), 2, " C"),
@@ -4117,6 +4160,12 @@ def write_html_report(
             "PCB Convection Power": _fmt_num(k_norm_info.get("pcb_convection_power_w"), 4, " W"),
             "Heatsink Time Constant (tau)": _fmt_num(k_norm_info.get("heatsink_tau_s"), 2, " s"),
         })
+        if is_closed_enc_rep:
+            solver_summary.update({
+                "Internal Top -> Enclosure": _fmt_num(k_norm_info.get("enclosure_convection_top_w"), 4, " W"),
+                "Internal Bottom -> Enclosure": _fmt_num(k_norm_info.get("enclosure_convection_bottom_w"), 4, " W"),
+                "Total PCB -> Enclosure Flux": _fmt_num(k_norm_info.get("heatsink_total_flux_w"), 4, " W"),
+            })
     if k_norm_info.get("heatsink_inactive_reason"):
         solver_summary["Heatsink Status"] = k_norm_info.get("heatsink_inactive_reason")
     solver_summary = {key: value for key, value in solver_summary.items() if value is not None}
@@ -4136,6 +4185,8 @@ def write_html_report(
     ]
     if has_electrical:
         eyebrow_pills.append("<span class='pill pill--accent'>Electro-Thermal</span>")
+    if is_closed_enc_rep:
+        eyebrow_pills.append("<span class='pill pill--accent'>Closed Enclosure</span>")
     if k_norm_info.get("heatsink_enabled"):
         eyebrow_pills.append("<span class='pill pill--ok'>Dynamic Heatsink</span>")
     elif settings.get("use_heatsink"):

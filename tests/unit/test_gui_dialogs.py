@@ -2049,3 +2049,88 @@ class TestReportNotesTabAndLiveEditing:
         assert all(tab.IsEnabled() for tab in dlg._parameter_tabs)
         assert dlg.btn_run.IsEnabled() is True
         assert dlg.btn_preview.IsEnabled() is True
+
+    def test_get_values_with_errors_reports_all_invalid_fields(self):
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        dlg = SettingsDialog(
+            None, 0, 0.5, ["F.Cu", "B.Cu"],
+            defaults={
+                "grid_detail_level": "custom",
+                "grid_node_budget": 100000,
+                "use_heatsink": True,
+                "stackup_override_enabled": True,
+                "stackup_copper_um": [35.0, 35.0],
+                "stackup_dielectric_gaps_um": [1500.0],
+            },
+        )
+        dlg.res_input.SetValue(0.0)
+        dlg.h_conv_input.SetValue(-5.0)
+        dlg.grid_node_budget_input.SetValue(1000)
+        dlg.pad_k.SetValue(0.0)
+        dlg.stackup_copper_inputs[0].SetValue(0.0)
+
+        values, errors = dlg.get_values_with_errors()
+        assert values is None
+        assert dlg.get_values() is None
+        assert any("Target cell size (mm)" in e for e in errors)
+        assert any("Convection top" in e for e in errors)
+        assert any("Maximum solver nodes" in e for e in errors)
+        assert any("Pad conductivity" in e for e in errors)
+        assert any("F.Cu copper" in e for e in errors)
+
+        assert dlg._refresh_preflight() is False
+        assert dlg.lbl_preflight_status.GetLabel() == "Blocked"
+        label = dlg.lbl_preflight.GetLabel()
+        assert "Target cell size (mm)" in label
+        assert "Convection top" in label
+        assert "Maximum solver nodes" in label
+        assert not dlg.btn_run.IsEnabled()
+        assert "Target cell size (mm)" in dlg.btn_run._tooltip
+
+    def test_refresh_preflight_lists_multiple_errors_and_truncates_with_tooltip(self):
+        from ThermalSim.gui_dialogs import SettingsDialog
+        from ThermalSim.workflow import GridEstimate, PreflightResult
+
+        grid = GridEstimate(0.5, 0.5, 0, 0, 10, 10, 24, 24, 2, False, False, 200000, 100000)
+        errors = [f"Error item {i}" for i in range(1, 8)]
+        dlg = SettingsDialog(
+            None, 0, 0.5, ["F.Cu", "B.Cu"],
+            preflight_callback=lambda settings: PreflightResult(grid=grid, errors=errors),
+        )
+        assert dlg.lbl_preflight_status.GetLabel() == "Blocked"
+        label = dlg.lbl_preflight.GetLabel()
+        for i in range(1, 6):
+            assert f"Error item {i}" in label
+        assert "(+2 more)" in label
+        for i in range(1, 8):
+            assert f"Error item {i}" in dlg.lbl_preflight._tooltip
+            assert f"Error item {i}" in dlg.btn_run._tooltip
+
+    def test_environment_mode_closed_enclosure_enables_sink_and_roundtrips(self):
+        from ThermalSim.gui_dialogs import SettingsDialog
+
+        dlg = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"])
+        assert dlg.get_values()["environment_mode"] == "open_air"
+        assert not dlg.chk_pad_sink_ambient.IsEnabled()
+
+        # Switching to Closed enclosure enables sink controls even without TIM pad
+        dlg.environment_mode_choice.SetSelection(1)
+        dlg._on_environment_mode_changed(None)
+        assert dlg.get_values()["environment_mode"] == "closed_enclosure"
+        assert dlg.chk_pad_sink_ambient.IsEnabled()
+        assert not dlg.pad_thick.IsEnabled()
+        assert "Internal top" in dlg.h_conv_input._thermal_label.GetLabel()
+        assert "3-6 W/m" in dlg.lbl_environment_hint.GetLabel()
+
+        # Select Dynamic heatsink and round-trip through defaults
+        dlg.pad_sink_mode_choice.SetSelection(1)
+        dlg._on_pad_sink_mode_changed(None)
+        assert dlg.heatsink_rth_input.IsEnabled()
+        saved = dlg.get_values()
+
+        dlg2 = SettingsDialog(None, 0, 0.5, ["F.Cu", "B.Cu"], defaults=saved)
+        assert dlg2.get_values()["environment_mode"] == "closed_enclosure"
+        assert dlg2.heatsink_rth_input.IsEnabled()
+        assert dlg2.thermal_pad_pane.IsExpanded()
+        assert dlg2.solver_pane.IsExpanded()

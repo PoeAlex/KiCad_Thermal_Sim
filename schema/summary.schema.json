@@ -84,6 +84,7 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "mode": {"type": "string", "enum": ["none", "fixed", "heatsink"]},
+        "environment_mode": {"type": "string", "enum": ["open_air", "closed_enclosure"]},
         "inactive_reason": {"type": ["string", "null"]},
         "temp_c": {"type": ["number", "null"]},
         "temp_rise_k": {"type": ["number", "null"]},
@@ -92,6 +93,10 @@
         "tau_s": {"type": ["number", "null"]},
         "heatsink_power_w": {"type": ["number", "null"]},
         "pcb_convection_power_w": {"type": ["number", "null"]},
+        "total_flux_w": {"type": ["number", "null"]},
+        "enclosure_convection_top_w": {"type": ["number", "null"]},
+        "enclosure_convection_bottom_w": {"type": ["number", "null"]},
+        "enclosure_convection_total_w": {"type": ["number", "null"]},
         "heatsink_power_fraction": {"type": ["number", "null"]},
         "pad_flux_w": {"type": ["number", "null"]}
       }
@@ -355,6 +360,7 @@
       "properties": {
         "run_dir": {"type": ["string", "null"]},
         "summary_json": {"type": ["string", "null"]},
+        "settings_json": {"type": ["string", "null"]},
         "report_html": {"type": ["string", "null"]},
         "heatmap_png": {"type": ["string", "null"]},
         "preview_png": {"type": ["string", "null"]},

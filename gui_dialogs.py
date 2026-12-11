@@ -64,6 +64,9 @@ TOOLTIP_TEXTS = {
     'heatsink_cp_j_kgk': "Specific heat capacity c_p in J/(kg\u00b7K). Editable only when material is Custom.",
     'h_conv': "Effective top-surface heat transfer coefficient (convection + radiation) in W/(m\u00b2\u00b7K). Insulated ~0-2, still air ~8-12, fan ~25-100.",
     'h_conv_bottom': "Effective bottom-surface heat transfer coefficient (convection + radiation) in W/(m\u00b2\u00b7K). Insulated ~0-2, still air ~8-12, fan ~25-100.",
+    'environment_mode': "Choose whether top and uncovered bottom surfaces convect directly to ambient air (Open air) or internally into the enclosure/heatsink sink node (Closed enclosure, 100% of PCB heat flows through the enclosure).",
+    'h_conv_enclosure': "Effective internal top-surface heat transfer from PCB to enclosure wall (radiation + trapped-air convection) in W/(m\u00b2\u00b7K). Typical closed enclosure: 3-6 W/(m\u00b2\u00b7K).",
+    'h_conv_bottom_enclosure': "Effective internal bottom-surface heat transfer from uncovered PCB area to enclosure wall (radiation + trapped-air convection) in W/(m\u00b2\u00b7K). Typical closed enclosure: 3-6 W/(m\u00b2\u00b7K).",
     'via_plating_um': "Via and PTH barrel copper plating wall thickness in \u00b5m (IPC Class 2 standard ~25 \u00b5m; range 5-100 \u00b5m). Disabled when copper-filled.",
     'via_fill': "Via fill type: 'Plated (standard)' models hollow/resin-filled plated barrels; 'Copper-filled' models solid copper VIPPO vias.",
     'pcb_thick': "Fallback PCB thickness in mm when board stackup thickness is unavailable.",
@@ -2177,6 +2180,25 @@ class SettingsDialog(wx.Dialog):
         solver_panel = self.solver_pane.GetPane()
         box_solver = wx.BoxSizer(wx.VERTICAL)
 
+        env_row = wx.BoxSizer(wx.HORIZONTAL)
+        env_row.Add(
+            wx.StaticText(solver_panel, label="Environment", size=(160, -1)),
+            0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5,
+        )
+        self.environment_mode_choice = wx.Choice(
+            solver_panel,
+            choices=["Open air (to ambient)", "Closed enclosure (to sink/housing)"],
+        )
+        self.environment_mode_choice.SetSelection(0)
+        self.environment_mode_choice.SetToolTip(TOOLTIP_TEXTS['environment_mode'])
+        if choice_event is not None:
+            self.environment_mode_choice.Bind(choice_event, self._on_environment_mode_changed)
+        env_row.Add(self.environment_mode_choice, 1, wx.EXPAND)
+        box_solver.Add(env_row, 0, wx.EXPAND | wx.ALL, 2)
+
+        self.lbl_environment_hint = wx.StaticText(solver_panel, label="")
+        box_solver.Add(self.lbl_environment_hint, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 2)
+
         self.h_conv_input = self._add_spin_field(
             box_solver, solver_panel, "Convection top (W/m\u00b2K)", 10.0,
             min_val=0.0, max_val=200.0, inc=1.0, digits=1,
@@ -2188,6 +2210,7 @@ class SettingsDialog(wx.Dialog):
             min_val=0.0, max_val=200.0, inc=1.0, digits=1,
             tooltip_key='h_conv_bottom'
         )
+        self._apply_thermal_pad_controls()
 
         self.via_plating_input = self._add_spin_field(
             box_solver, solver_panel, "Via plating (\u00b5m)", 25.0,
@@ -2727,6 +2750,7 @@ class SettingsDialog(wx.Dialog):
         row.Add(spin, 1, wx.EXPAND)
         sizer.Add(row, 0, wx.EXPAND | wx.ALL, 2)
         spin._thermal_row_sizer = row
+        spin._thermal_label = lbl
         return spin
 
     def _add_int_spin_field(self, sizer, parent, label_text, default_val,
@@ -2768,6 +2792,7 @@ class SettingsDialog(wx.Dialog):
         row.Add(spin, 1, wx.EXPAND)
         sizer.Add(row, 0, wx.EXPAND | wx.ALL, 2)
         spin._thermal_row_sizer = row
+        spin._thermal_label = lbl
         return spin
 
     # ------------------------------------------------------------------
@@ -2775,16 +2800,38 @@ class SettingsDialog(wx.Dialog):
     # ------------------------------------------------------------------
 
     def _bind_estimate_controls(self):
-        """Bind controls that materially change the live cost estimate."""
-        bindings = (
-            (self.res_input, getattr(wx, "EVT_SPINCTRLDOUBLE", None)),
-            (self.pad_dist_input, getattr(wx, "EVT_SPINCTRLDOUBLE", None)),
-            (self.grid_node_budget_input, getattr(wx, "EVT_SPINCTRL", None)),
-        )
+        """Bind controls that materially change the live cost estimate or validation."""
+        spin_double_event = getattr(wx, "EVT_SPINCTRLDOUBLE", None)
+        spin_event = getattr(wx, "EVT_SPINCTRL", None)
+        text_event = getattr(wx, "EVT_TEXT", None)
+        focus_event = getattr(wx, "EVT_KILL_FOCUS", None)
+
+        bindings = [
+            (getattr(self, "res_input", None), spin_double_event),
+            (getattr(self, "pad_dist_input", None), spin_double_event),
+            (getattr(self, "grid_node_budget_input", None), spin_event),
+            (getattr(self, "time_input", None), spin_double_event),
+            (getattr(self, "amb_input", None), spin_double_event),
+            (getattr(self, "thick_input", None), spin_double_event),
+            (getattr(self, "h_conv_input", None), spin_double_event),
+            (getattr(self, "h_conv_bottom_input", None), spin_double_event),
+            (getattr(self, "via_plating_input", None), spin_double_event),
+            (getattr(self, "snap_count_input", None), spin_event),
+            (getattr(self, "pad_thick", None), spin_double_event),
+            (getattr(self, "pad_k", None), spin_double_event),
+            (getattr(self, "pad_cap", None), spin_double_event),
+            (getattr(self, "pad_contact_factor", None), spin_double_event),
+            (getattr(self, "pad_sink_temp_input", None), spin_double_event),
+            (getattr(self, "heatsink_rth_input", None), spin_double_event),
+            (getattr(self, "heatsink_mass_input", None), spin_double_event),
+            (getattr(self, "heatsink_cp_input", None), spin_double_event),
+            (getattr(self, "output_dir_input", None), text_event),
+        ]
         for control, event_type in bindings:
+            if control is None:
+                continue
             if event_type is not None and hasattr(control, "Bind"):
                 control.Bind(event_type, self._on_estimate_input_changed)
-            focus_event = getattr(wx, "EVT_KILL_FOCUS", None)
             if focus_event is not None and hasattr(control, "Bind"):
                 control.Bind(focus_event, self._on_estimate_input_changed)
 
@@ -2843,9 +2890,13 @@ class SettingsDialog(wx.Dialog):
 
     def _on_save_settings(self, event):
         """Handle manual settings export to a JSON file."""
-        settings = self.get_values()
+        settings, validation_errors = self.get_values_with_errors()
         if not settings:
-            wx.MessageBox("Invalid simulation settings. Settings were not saved.", "ThermalSim")
+            detail = "\n".join(f"- {err}" for err in validation_errors)
+            msg = "Invalid simulation settings. Settings were not saved."
+            if detail:
+                msg += f"\n\n{detail}"
+            wx.MessageBox(msg, "ThermalSim")
             return
 
         save_style = getattr(wx, "FD_SAVE", 0) | getattr(wx, "FD_OVERWRITE_PROMPT", 0)
@@ -2873,14 +2924,15 @@ class SettingsDialog(wx.Dialog):
         else:
             wx.MessageBox("Settings could not be saved.", "ThermalSim")
 
-    def _set_footer_status(self, title, message):
+    def _set_footer_status(self, title, message, tooltip=None):
         """Update and wrap the footer status without touching its action row."""
         title = str(title or "")
         message = str(message or "")
+        tooltip_text = message if tooltip is None else str(tooltip)
         self.lbl_preflight_status.SetLabel(title)
         self.lbl_preflight.SetLabel(message)
         try:
-            self.lbl_preflight.SetToolTip(message)
+            self.lbl_preflight.SetToolTip(tooltip_text)
         except Exception:
             pass
         try:
@@ -2952,9 +3004,14 @@ class SettingsDialog(wx.Dialog):
 
     def _on_run(self, event):
         """Handle Run button click for modal and modeless workflows."""
-        settings = self.get_values()
+        settings, validation_errors = self.get_values_with_errors()
         if not settings:
-            wx.MessageBox("Invalid simulation settings.", "ThermalSim")
+            self._refresh_preflight()
+            detail = "\n".join(f"- {err}" for err in validation_errors)
+            msg = "Invalid simulation settings."
+            if detail:
+                msg += f"\n\n{detail}"
+            wx.MessageBox(msg, "ThermalSim")
             return
         if not self._refresh_preflight(settings):
             return
@@ -3020,16 +3077,36 @@ class SettingsDialog(wx.Dialog):
     def _refresh_preflight(self, settings=None):
         """Refresh the permanent readiness summary and Run availability."""
         self._stop_preflight_timer()
-        settings = settings if settings is not None else self.get_values()
+        validation_errors = []
         if settings is None:
-            self._set_footer_status(
-                "Blocked", "One or more numeric settings are invalid."
-            )
+            settings, validation_errors = self.get_values_with_errors()
+        if settings is None:
+            if len(validation_errors) == 1:
+                msg = f"Invalid input: {validation_errors[0]}"
+                tooltip = msg
+            elif validation_errors:
+                shown = validation_errors[:5]
+                msg = "Invalid inputs:\n" + "\n".join(f"- {e}" for e in shown)
+                if len(validation_errors) > 5:
+                    msg += f"\n... (+{len(validation_errors) - 5} more)"
+                tooltip = "Invalid inputs:\n" + "\n".join(f"- {e}" for e in validation_errors)
+            else:
+                msg = "One or more numeric settings are invalid."
+                tooltip = msg
+            self._set_footer_status("Blocked", msg, tooltip=tooltip)
             self.btn_run.Enable(False)
+            try:
+                self.btn_run.SetToolTip(f"Blocked:\n{tooltip}")
+            except Exception:
+                pass
             return False
         if not self.preflight_callback:
             self._set_footer_status("Ready", "Settings are valid.")
             self.btn_run.Enable(True)
+            try:
+                self.btn_run.SetToolTip(TOOLTIP_TEXTS['run'])
+            except Exception:
+                pass
             return True
         try:
             result = self.preflight_callback(settings)
@@ -3062,20 +3139,50 @@ class SettingsDialog(wx.Dialog):
                 self.lbl_area_estimate.SetLabel(area_text)
                 if details:
                     details[0] += f" / area {percent}%"
-            messages = list(getattr(result, "errors", []) or getattr(result, "warnings", []))
-            if messages:
-                details.append(messages[0])
+            errors = list(getattr(result, "errors", []) or [])
+            warnings = list(getattr(result, "warnings", []) or [])
+            tooltip_parts = list(details)
+            if errors:
+                if len(errors) == 1:
+                    details.append(errors[0])
+                else:
+                    shown = errors[:5]
+                    err_block = "\n".join(f"- {e}" for e in shown)
+                    if len(errors) > 5:
+                        err_block += f"\n... (+{len(errors) - 5} more)"
+                    details.append(err_block)
+                tooltip_parts.extend(f"- {e}" for e in errors)
+            elif warnings:
+                warn_text = warnings[0]
+                if len(warnings) > 1:
+                    warn_text += f" (+{len(warnings) - 1} more)"
+                details.append(warn_text)
+                tooltip_parts.extend(f"- {w}" for w in warnings)
             label = details[0] if details else "Settings checked."
             if len(details) > 1:
                 label += "\n" + details[1]
-            self._set_footer_status(str(result.status), label)
-            self.btn_run.Enable(bool(result.ready))
-            return bool(result.ready)
-        except Exception:
-            self._set_footer_status(
-                "Blocked", "Preflight could not be completed."
-            )
+            tooltip = "\n".join(tooltip_parts) if tooltip_parts else label
+            self._set_footer_status(str(result.status), label, tooltip=tooltip)
+            ready = bool(result.ready)
+            self.btn_run.Enable(ready)
+            try:
+                if ready:
+                    self.btn_run.SetToolTip(TOOLTIP_TEXTS['run'])
+                elif errors:
+                    self.btn_run.SetToolTip("Blocked:\n" + "\n".join(f"- {e}" for e in errors))
+                else:
+                    self.btn_run.SetToolTip("Blocked")
+            except Exception:
+                pass
+            return ready
+        except Exception as exc:
+            err_msg = f"Preflight could not be completed: {exc}"
+            self._set_footer_status("Blocked", err_msg, tooltip=err_msg)
             self.btn_run.Enable(False)
+            try:
+                self.btn_run.SetToolTip(err_msg)
+            except Exception:
+                pass
             return False
 
     def _build_report_notes_tab(self, parent):
@@ -3592,26 +3699,63 @@ class SettingsDialog(wx.Dialog):
         return "aluminium", 897.0
 
     def _apply_thermal_pad_controls(self):
-        """Update enable states, preset c_p, and live heatsink summary."""
-        enabled = bool(self.chk_heatsink.GetValue())
+        """Update enable states, preset c_p, convection labels, and live heatsink summary."""
+        pad_enabled = bool(self.chk_heatsink.GetValue())
+        env_choice = getattr(self, "environment_mode_choice", None)
+        closed_enclosure = bool(env_choice is not None and env_choice.GetSelection() == 1)
+        sink_enabled = pad_enabled or closed_enclosure
         is_heatsink_mode = self.pad_sink_mode_choice.GetSelection() == 1
         use_ambient = bool(self.chk_pad_sink_ambient.GetValue())
         mat_key, preset_cp = self._selected_heatsink_material()
 
         for control in self._thermal_pad_controls:
-            control.Enable(enabled)
-        _set_control_enabled(self.pad_sink_mode_choice, enabled)
+            control.Enable(pad_enabled)
+        _set_control_enabled(self.pad_sink_mode_choice, sink_enabled)
 
-        self.chk_pad_sink_ambient.Enable(enabled and not is_heatsink_mode)
-        self.pad_sink_temp_input.Enable(enabled and (not is_heatsink_mode) and (not use_ambient))
+        self.chk_pad_sink_ambient.Enable(sink_enabled and not is_heatsink_mode)
+        self.pad_sink_temp_input.Enable(sink_enabled and (not is_heatsink_mode) and (not use_ambient))
 
         if preset_cp is not None:
             self.heatsink_cp_input.SetValue(float(preset_cp))
 
-        self.heatsink_rth_input.Enable(enabled and is_heatsink_mode)
-        _set_control_enabled(self.heatsink_material_choice, enabled and is_heatsink_mode)
-        self.heatsink_mass_input.Enable(enabled and is_heatsink_mode)
-        self.heatsink_cp_input.Enable(enabled and is_heatsink_mode and mat_key == "custom")
+        self.heatsink_rth_input.Enable(sink_enabled and is_heatsink_mode)
+        _set_control_enabled(self.heatsink_material_choice, sink_enabled and is_heatsink_mode)
+        self.heatsink_mass_input.Enable(sink_enabled and is_heatsink_mode)
+        self.heatsink_cp_input.Enable(sink_enabled and is_heatsink_mode and mat_key == "custom")
+
+        h_top_ctrl = getattr(self, "h_conv_input", None)
+        h_bot_ctrl = getattr(self, "h_conv_bottom_input", None)
+        hint_ctrl = getattr(self, "lbl_environment_hint", None)
+        if h_top_ctrl is not None:
+            lbl_top = getattr(h_top_ctrl, "_thermal_label", None)
+            if lbl_top is not None and hasattr(lbl_top, "SetLabel"):
+                lbl_top.SetLabel(
+                    "Internal top\u2192housing (W/m\u00b2K)"
+                    if closed_enclosure
+                    else "Convection top (W/m\u00b2K)"
+                )
+            h_top_ctrl.SetToolTip(
+                TOOLTIP_TEXTS['h_conv_enclosure'] if closed_enclosure else TOOLTIP_TEXTS['h_conv']
+            )
+        if h_bot_ctrl is not None:
+            lbl_bot = getattr(h_bot_ctrl, "_thermal_label", None)
+            if lbl_bot is not None and hasattr(lbl_bot, "SetLabel"):
+                lbl_bot.SetLabel(
+                    "Internal bot\u2192housing (W/m\u00b2K)"
+                    if closed_enclosure
+                    else "Convection bottom (W/m\u00b2K)"
+                )
+            h_bot_ctrl.SetToolTip(
+                TOOLTIP_TEXTS['h_conv_bottom_enclosure']
+                if closed_enclosure
+                else TOOLTIP_TEXTS['h_conv_bottom']
+            )
+        if hint_ctrl is not None and hasattr(hint_ctrl, "SetLabel"):
+            hint_ctrl.SetLabel(
+                "All PCB heat goes into the enclosure sink (typical internal h: 3-6 W/m\u00b2K)."
+                if closed_enclosure
+                else ""
+            )
 
         if not is_heatsink_mode:
             summary = "Fixed sink temperature (infinite thermal mass)"
@@ -3627,6 +3771,13 @@ class SettingsDialog(wx.Dialog):
                 summary = f"C_hs = {c_hs:.1f} J/K  \u00b7  Time constant tau = {tau:.1f} s"
         if hasattr(self.lbl_heatsink_summary, "SetLabel"):
             self.lbl_heatsink_summary.SetLabel(summary)
+
+    def _on_environment_mode_changed(self, event):
+        """Handle environment mode switch (open air vs closed enclosure)."""
+        self._apply_thermal_pad_controls()
+        if self.environment_mode_choice.GetSelection() == 1:
+            self.thermal_pad_pane.Expand()
+        self._refresh_preflight()
 
     def _on_heatsink_toggle(self, event):
         """Enable thermal-interface fields only when their model is active."""
@@ -4538,49 +4689,66 @@ class SettingsDialog(wx.Dialog):
         dict or None
             Dictionary of all settings if parsing succeeds, None if
             any value fails to parse.
-
-        Notes
-        -----
-        The returned dictionary contains:
-        - power_str : str
-        - power_pads : list
-        - time : float
-        - steady_state : bool
-        - amb : float
-        - thick : float
-        - res : float
-        - show_all : bool
-        - snapshots : bool
-        - snap_count : int
-        - output_dir : str
-        - ignore_traces : bool
-        - ignore_polygons : bool (always False, disabled feature)
-        - limit_area : bool
-        - pad_dist_mm : float
-        - area_mode : str
-        - area_margin_mm : float
-        - use_heatsink : bool
-        - pad_th : float
-        - pad_k : float
-        - pad_cap_areal : float
-        - pad_sink_mode : str
-        - pad_contact_factor : float
-        - pad_sink_temp_use_ambient : bool
-        - pad_sink_temp_c : float
-        - heatsink_rth_kw : float
-        - heatsink_material : str
-        - heatsink_mass_g : float
-        - heatsink_cp_j_kgk : float
-        - h_conv : float
-        - grid_expert_limits : bool
-        - grid_max_cells : int
-        - grid_target_cells : int
-        - grid_detail_level : str
-        - grid_node_budget : int
-        - compute_engine : str
         """
+        values, _ = self.get_values_with_errors()
+        return values
+
+    def get_values_with_errors(self):
+        """
+        Extract all settings from the dialog and report per-field validation errors.
+
+        Returns
+        -------
+        tuple of (dict or None, list of str)
+            ``(settings_dict, [])`` when all inputs are valid, or
+            ``(None, errors)`` listing each invalid or out-of-range field.
+        """
+        errors = []
+
+        def _read_float(ctrl, label, *, min_val=None, max_val=None, strict_min=False, default=None):
+            try:
+                val = float(ctrl.GetValue())
+            except (TypeError, ValueError):
+                errors.append(f"{label}: must be a number.")
+                return default
+            if not math.isfinite(val):
+                errors.append(f"{label}: must be a finite number.")
+                return default
+            if min_val is not None:
+                if (val <= min_val) if strict_min else (val < min_val):
+                    op = ">" if strict_min else ">="
+                    errors.append(f"{label}: must be {op} {min_val:g}.")
+                    return default
+            if max_val is not None and val > max_val:
+                errors.append(f"{label}: must be <= {max_val:g}.")
+                return default
+            return val
+
+        def _read_int(ctrl, label, *, min_val=None, max_val=None, default=None):
+            try:
+                raw = ctrl.GetValue()
+                if isinstance(raw, bool):
+                    raise ValueError
+                val = int(raw)
+            except (TypeError, ValueError):
+                errors.append(f"{label}: must be an integer.")
+                return default
+            if min_val is not None and val < min_val:
+                errors.append(f"{label}: must be >= {min_val:,}.")
+                return default
+            if max_val is not None and val > max_val:
+                errors.append(f"{label}: must be <= {max_val:,}.")
+                return default
+            return val
+
         try:
             self._sync_current_flow_from_fields()
+        except ValueError as exc:
+            errors.append(f"Current Heating: {exc}")
+
+        power_pads = []
+        power_str = self.power_input.GetValue()
+        try:
             if not self._power_pads_edited:
                 legacy_pads = []
                 for pad in (self.power_pads or self.initial_power_pads):
@@ -4589,110 +4757,292 @@ class SettingsDialog(wx.Dialog):
                     item.pop('power_str', None)
                     item.pop('power_w', None)
                     legacy_pads.append(item)
-                self.power_pads = prepare_power_pads(legacy_pads, self.power_input.GetValue())
-            power_pads = prepare_power_pads(self.power_pads, self.power_input.GetValue())
+                self.power_pads = prepare_power_pads(legacy_pads, power_str)
+            power_pads = prepare_power_pads(self.power_pads, power_str)
+            power_str = power_pads_to_power_str(power_pads, power_str)
+        except ValueError as exc:
+            errors.append(f"Heat Sources: {exc}")
+
+        current_flows = []
+        current_groups = []
+        try:
             current_flows = prepare_current_flows(self.current_flows)
             current_groups = (
                 [] if self._current_flows_edited else prepare_current_groups(self.current_groups)
             )
-            power_str = power_pads_to_power_str(power_pads, self.power_input.GetValue())
-            detail_idx = self.grid_detail_choice.GetSelection()
-            if 0 <= detail_idx < len(GRID_DETAIL_VALUES):
-                grid_detail_level = GRID_DETAIL_VALUES[detail_idx]
-            else:
-                grid_detail_level = "balanced"
-            grid_expert_limits = grid_detail_level == "custom"
-            if grid_expert_limits:
-                grid_node_budget = int(self.grid_node_budget_input.GetValue())
-                if (
-                    grid_node_budget < 50000
-                    or grid_node_budget > MAX_CUSTOM_GRID_NODES
-                ):
-                    raise ValueError
-                target_nodes = max(25_000, int(grid_node_budget * 0.85))
-            else:
-                grid_node_budget, target_nodes = GRID_DETAIL_PRESETS[grid_detail_level]
-            layer_count = max(1, len(self.layer_names))
-            grid_max_cells = max(1000, grid_node_budget // layer_count)
-            grid_target_cells = max(1000, min(grid_max_cells, target_nodes // layer_count))
-            stepping_modes = ["auto", "multi_phase", "two_phase", "uniform"]
-            stepping_idx = self.time_stepping_choice.GetSelection()
-            time_stepping = stepping_modes[stepping_idx] if 0 <= stepping_idx < len(stepping_modes) else "auto"
-            engine_modes = ["auto", "fast_native"]
-            engine_idx = self.compute_engine_choice.GetSelection()
-            compute_engine = (
-                engine_modes[engine_idx]
-                if 0 <= engine_idx < len(engine_modes)
-                else "auto"
+        except ValueError as exc:
+            errors.append(f"Current Heating: {exc}")
+
+        detail_idx = self.grid_detail_choice.GetSelection()
+        if 0 <= detail_idx < len(GRID_DETAIL_VALUES):
+            grid_detail_level = GRID_DETAIL_VALUES[detail_idx]
+        else:
+            grid_detail_level = "balanced"
+        grid_expert_limits = grid_detail_level == "custom"
+        if grid_expert_limits:
+            grid_node_budget = _read_int(
+                self.grid_node_budget_input,
+                "Overview -> Maximum solver nodes",
+                min_val=50000,
+                max_val=MAX_CUSTOM_GRID_NODES,
+                default=DEFAULT_GRID_NODE_BUDGET,
             )
-            mat_key, preset_cp = self._selected_heatsink_material()
-            pad_sink_mode = (
-                "heatsink"
-                if self.pad_sink_mode_choice.GetSelection() == 1
-                else "fixed"
+            target_nodes = max(25_000, int(grid_node_budget * 0.85))
+        else:
+            grid_node_budget, target_nodes = GRID_DETAIL_PRESETS[grid_detail_level]
+
+        layer_count = max(1, len(self.layer_names))
+        grid_max_cells = max(1000, grid_node_budget // layer_count)
+        grid_target_cells = max(1000, min(grid_max_cells, target_nodes // layer_count))
+        stepping_modes = ["auto", "multi_phase", "two_phase", "uniform"]
+        stepping_idx = self.time_stepping_choice.GetSelection()
+        time_stepping = stepping_modes[stepping_idx] if 0 <= stepping_idx < len(stepping_modes) else "auto"
+        engine_modes = ["auto", "fast_native"]
+        engine_idx = self.compute_engine_choice.GetSelection()
+        compute_engine = (
+            engine_modes[engine_idx]
+            if 0 <= engine_idx < len(engine_modes)
+            else "auto"
+        )
+
+        steady_state = bool(self.chk_steady_state.GetValue())
+        time_val = _read_float(
+            self.time_input,
+            "Overview -> Duration (s)",
+            min_val=0.0,
+            strict_min=(not steady_state),
+        )
+        amb_val = _read_float(self.amb_input, "Overview -> Ambient (°C)")
+        res_val = _read_float(
+            self.res_input,
+            "Overview -> Target cell size (mm)",
+            min_val=0.0,
+            strict_min=True,
+        )
+        if self.chk_snapshots.GetValue():
+            snap_count_val = _read_int(
+                self.snap_count_input,
+                "Overview -> Snapshot count",
+                min_val=1,
             )
-            heatsink_cp = (
+        else:
+            try:
+                snap_count_val = int(self.snap_count_input.GetValue())
+            except (TypeError, ValueError):
+                snap_count_val = 5
+
+        pad_dist_val = _read_float(
+            self.pad_dist_input,
+            "Advanced -> Thermal margin (mm)",
+            min_val=0.0,
+        )
+
+        use_heatsink = bool(self.chk_heatsink.GetValue())
+        env_choice = getattr(self, "environment_mode_choice", None)
+        environment_mode = (
+            "closed_enclosure"
+            if (env_choice is not None and env_choice.GetSelection() == 1)
+            else "open_air"
+        )
+        sink_active = use_heatsink or (environment_mode == "closed_enclosure")
+        pad_sink_mode = (
+            "heatsink"
+            if self.pad_sink_mode_choice.GetSelection() == 1
+            else "fixed"
+        )
+        pad_th_val = _read_float(
+            self.pad_thick,
+            "Advanced -> Pad thickness (mm)",
+            min_val=0.0,
+            strict_min=use_heatsink,
+        )
+        pad_k_val = _read_float(
+            self.pad_k,
+            "Advanced -> Pad conductivity (W/mK)",
+            min_val=0.0,
+            strict_min=use_heatsink,
+        )
+        pad_cap_val = _read_float(
+            self.pad_cap,
+            "Advanced -> Pad heat capacity (J/m²K)",
+            min_val=0.0,
+        )
+        pad_contact_val = _read_float(
+            self.pad_contact_factor,
+            "Advanced -> Contact factor",
+            min_val=0.0,
+            max_val=1.0,
+            strict_min=use_heatsink,
+        )
+        use_pad_sink_amb = bool(self.chk_pad_sink_ambient.GetValue())
+        if use_heatsink and pad_sink_mode == "fixed" and not use_pad_sink_amb:
+            pad_sink_temp_val = _read_float(
+                self.pad_sink_temp_input, "Advanced -> Fixed sink temp (°C)"
+            )
+        else:
+            pad_sink_temp_val = _read_float(
+                self.pad_sink_temp_input, "Advanced -> Fixed sink temp (°C)"
+            )
+
+        mat_key, preset_cp = self._selected_heatsink_material()
+        if sink_active and pad_sink_mode == "heatsink":
+            heatsink_rth_val = _read_float(
+                self.heatsink_rth_input,
+                "Advanced -> Heatsink R_th (K/W)",
+                min_val=0.0,
+                strict_min=True,
+            )
+            heatsink_mass_val = _read_float(
+                self.heatsink_mass_input,
+                "Advanced -> Heatsink mass (g)",
+                min_val=0.0,
+            )
+            heatsink_cp_val = (
                 float(preset_cp)
                 if preset_cp is not None
-                else float(self.heatsink_cp_input.GetValue())
+                else _read_float(
+                    self.heatsink_cp_input,
+                    "Advanced -> Specific heat c_p (J/kg·K)",
+                    min_val=0.0,
+                    strict_min=True,
+                )
             )
-            return {
-                'power_str': power_str,
-                'power_pads': power_pads,
-                'time': float(self.time_input.GetValue()),
-                'steady_state': self.chk_steady_state.GetValue(),
-                'amb': float(self.amb_input.GetValue()),
-                'thick': float(self.thick_input.GetValue()),
-                'res': float(self.res_input.GetValue()),
-                'show_all': self.chk_all_layers.GetValue(),
-                'snapshots': self.chk_snapshots.GetValue(),
-                'snap_count': int(self.snap_count_input.GetValue()),
-                'output_dir': self.output_dir_input.GetValue().strip(),
-                'ignore_traces': self.chk_ignore_traces.GetValue(),
-                'ignore_polygons': False,  # Disabled by request
-                'limit_area': self.chk_limit_area.GetValue(),
-                'pad_dist_mm': float(self.pad_dist_input.GetValue()),
-                'area_mode': 'active' if self.chk_limit_area.GetValue() else 'full',
-                'area_margin_mm': float(self.pad_dist_input.GetValue()),
-                'use_heatsink': self.chk_heatsink.GetValue(),
-                'pad_th': float(self.pad_thick.GetValue()),
-                'pad_k': float(self.pad_k.GetValue()),
-                'pad_cap_areal': float(self.pad_cap.GetValue()),
-                'pad_sink_mode': pad_sink_mode,
-                'pad_contact_factor': float(self.pad_contact_factor.GetValue()),
-                'pad_sink_temp_use_ambient': bool(self.chk_pad_sink_ambient.GetValue()),
-                'pad_sink_temp_c': float(self.pad_sink_temp_input.GetValue()),
-                'heatsink_rth_kw': float(self.heatsink_rth_input.GetValue()),
-                'heatsink_material': mat_key,
-                'heatsink_mass_g': float(self.heatsink_mass_input.GetValue()),
-                'heatsink_cp_j_kgk': heatsink_cp,
-                'h_conv': float(self.h_conv_input.GetValue()),
-                'h_conv_bottom': float(self.h_conv_bottom_input.GetValue()),
-                'via_plating_um': float(self.via_plating_input.GetValue()),
-                'via_fill': 'copper' if self.via_fill_choice.GetSelection() == 1 else 'plated',
-                'grid_expert_limits': grid_expert_limits,
-                'grid_max_cells': grid_max_cells,
-                'grid_target_cells': grid_target_cells,
-                'grid_detail_level': grid_detail_level,
-                'grid_node_budget': grid_node_budget,
-                'compute_engine': compute_engine,
-                'mesh_mode': 'uniform',
-                'time_stepping': time_stepping,
-                'current_enabled': self.chk_current_enabled.GetValue(),
-                'current_flows': current_flows,
-                'current_groups': current_groups,
-                'stackup_override_enabled': bool(self.chk_custom_stackup.GetValue()),
-                'stackup_copper_um': [float(ctrl.GetValue()) for ctrl in self.stackup_copper_inputs],
-                'stackup_dielectric_gaps_um': [float(ctrl.GetValue()) for ctrl in self.stackup_gap_inputs],
-                'stackup_override_board': self.board_name if self.chk_custom_stackup.GetValue() else '',
-                'report_title': self.notes_title_input.GetValue().strip() if hasattr(self, 'notes_title_input') else '',
-                'report_author': self.notes_author_input.GetValue().strip() if hasattr(self, 'notes_author_input') else '',
-                'report_revision': self.notes_rev_input.GetValue().strip() if hasattr(self, 'notes_rev_input') else '',
-                'report_notes': self.notes_text_input.GetValue() if hasattr(self, 'notes_text_input') else '',
-                'report_notes_board': self.board_name,
-            }
-        except ValueError:
-            return None
+        else:
+            heatsink_rth_val = _read_float(
+                self.heatsink_rth_input, "Advanced -> Heatsink R_th (K/W)", min_val=0.0
+            )
+            heatsink_mass_val = _read_float(
+                self.heatsink_mass_input, "Advanced -> Heatsink mass (g)", min_val=0.0
+            )
+            heatsink_cp_val = (
+                float(preset_cp)
+                if preset_cp is not None
+                else _read_float(
+                    self.heatsink_cp_input,
+                    "Advanced -> Specific heat c_p (J/kg·K)",
+                    min_val=0.0,
+                )
+            )
+
+        h_conv_val = _read_float(
+            self.h_conv_input, "Advanced -> Convection top (W/m²K)", min_val=0.0
+        )
+        h_conv_bot_val = _read_float(
+            self.h_conv_bottom_input, "Advanced -> Convection bottom (W/m²K)", min_val=0.0
+        )
+        via_plating_val = _read_float(
+            self.via_plating_input,
+            "Advanced -> Via plating (µm)",
+            min_val=0.0,
+            strict_min=True,
+        )
+        thick_val = _read_float(
+            self.thick_input,
+            "Advanced -> PCB thickness (mm)",
+            min_val=0.0,
+            strict_min=True,
+        )
+
+        custom_stackup = bool(self.chk_custom_stackup.GetValue())
+        stackup_copper_um = []
+        for idx, ctrl in enumerate(self.stackup_copper_inputs):
+            layer_lbl = (
+                self.layer_names[idx]
+                if idx < len(self.layer_names)
+                else f"Layer {idx + 1}"
+            )
+            if custom_stackup:
+                stackup_copper_um.append(
+                    _read_float(
+                        ctrl,
+                        f"Stackup -> {layer_lbl} copper (µm)",
+                        min_val=0.0,
+                        strict_min=True,
+                    )
+                )
+            else:
+                try:
+                    stackup_copper_um.append(float(ctrl.GetValue()))
+                except (TypeError, ValueError):
+                    stackup_copper_um.append(35.0)
+
+        stackup_gaps_um = []
+        for idx, ctrl in enumerate(self.stackup_gap_inputs):
+            if custom_stackup:
+                stackup_gaps_um.append(
+                    _read_float(
+                        ctrl,
+                        f"Stackup -> Dielectric gap {idx + 1} (µm)",
+                        min_val=0.0,
+                        strict_min=True,
+                    )
+                )
+            else:
+                try:
+                    stackup_gaps_um.append(float(ctrl.GetValue()))
+                except (TypeError, ValueError):
+                    stackup_gaps_um.append(200.0)
+
+        self._last_validation_errors = list(errors)
+        if errors:
+            return None, errors
+
+        return {
+            'power_str': power_str,
+            'power_pads': power_pads,
+            'time': time_val,
+            'steady_state': steady_state,
+            'amb': amb_val,
+            'thick': thick_val,
+            'res': res_val,
+            'show_all': self.chk_all_layers.GetValue(),
+            'snapshots': self.chk_snapshots.GetValue(),
+            'snap_count': snap_count_val,
+            'output_dir': self.output_dir_input.GetValue().strip(),
+            'ignore_traces': self.chk_ignore_traces.GetValue(),
+            'ignore_polygons': False,  # Disabled by request
+            'limit_area': self.chk_limit_area.GetValue(),
+            'pad_dist_mm': pad_dist_val,
+            'area_mode': 'active' if self.chk_limit_area.GetValue() else 'full',
+            'area_margin_mm': pad_dist_val,
+            'use_heatsink': use_heatsink,
+            'pad_th': pad_th_val,
+            'pad_k': pad_k_val,
+            'pad_cap_areal': pad_cap_val,
+            'pad_sink_mode': pad_sink_mode,
+            'pad_contact_factor': pad_contact_val,
+            'pad_sink_temp_use_ambient': use_pad_sink_amb,
+            'pad_sink_temp_c': pad_sink_temp_val,
+            'heatsink_rth_kw': heatsink_rth_val,
+            'heatsink_material': mat_key,
+            'heatsink_mass_g': heatsink_mass_val,
+            'heatsink_cp_j_kgk': heatsink_cp_val,
+            'h_conv': h_conv_val,
+            'h_conv_bottom': h_conv_bot_val,
+            'environment_mode': environment_mode,
+            'via_plating_um': via_plating_val,
+            'via_fill': 'copper' if self.via_fill_choice.GetSelection() == 1 else 'plated',
+            'grid_expert_limits': grid_expert_limits,
+            'grid_max_cells': grid_max_cells,
+            'grid_target_cells': grid_target_cells,
+            'grid_detail_level': grid_detail_level,
+            'grid_node_budget': grid_node_budget,
+            'compute_engine': compute_engine,
+            'mesh_mode': 'uniform',
+            'time_stepping': time_stepping,
+            'current_enabled': self.chk_current_enabled.GetValue(),
+            'current_flows': current_flows,
+            'current_groups': current_groups,
+            'stackup_override_enabled': custom_stackup,
+            'stackup_copper_um': stackup_copper_um,
+            'stackup_dielectric_gaps_um': stackup_gaps_um,
+            'stackup_override_board': self.board_name if custom_stackup else '',
+            'report_title': self.notes_title_input.GetValue().strip() if hasattr(self, 'notes_title_input') else '',
+            'report_author': self.notes_author_input.GetValue().strip() if hasattr(self, 'notes_author_input') else '',
+            'report_revision': self.notes_rev_input.GetValue().strip() if hasattr(self, 'notes_rev_input') else '',
+            'report_notes': self.notes_text_input.GetValue() if hasattr(self, 'notes_text_input') else '',
+            'report_notes_board': self.board_name,
+        }, []
 
     def _apply_defaults(self, defaults, from_file=False):
         """
@@ -4793,6 +5143,11 @@ class SettingsDialog(wx.Dialog):
             self.heatsink_cp_input.SetValue(
                 897.0 if custom_cp is None else float(custom_cp)
             )
+            env_raw = str(defaults.get('environment_mode', 'open_air') or 'open_air').strip().lower().replace('-', '_').replace(' ', '_')
+            if hasattr(self, 'environment_mode_choice'):
+                self.environment_mode_choice.SetSelection(
+                    1 if env_raw in {'closed_enclosure', 'enclosure', 'closed'} else 0
+                )
             self._apply_thermal_pad_controls()
 
             if 'h_conv' in defaults and defaults['h_conv'] is not None:
@@ -4923,7 +5278,10 @@ class SettingsDialog(wx.Dialog):
             else:
                 self.chk_custom_stackup.SetValue(False)
             self._apply_stackup_controls(refresh_preflight=False)
-            if self.chk_heatsink.GetValue():
+            if self.chk_heatsink.GetValue() or (
+                hasattr(self, 'environment_mode_choice')
+                and self.environment_mode_choice.GetSelection() == 1
+            ):
                 self.thermal_pad_pane.Expand()
             h_conv_val = float(
                 defaults.get('h_conv', 10.0)
@@ -4948,6 +5306,10 @@ class SettingsDialog(wx.Dialog):
                 or str(defaults.get('time_stepping', 'auto') or 'auto').lower() != 'auto'
                 or h_conv_val != 10.0
                 or h_bot_val != 10.0
+                or (
+                    hasattr(self, 'environment_mode_choice')
+                    and self.environment_mode_choice.GetSelection() == 1
+                )
                 or via_plating_val != 25.0
                 or via_fill_norm in {'copper', 'copper_filled'}
                 or (

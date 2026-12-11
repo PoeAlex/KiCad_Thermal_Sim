@@ -62,6 +62,7 @@ from .thermal_solver import (
     build_stiffness_matrix,
     build_structured_operator,
     compute_heatsink_capacity_j_k,
+    normalize_environment_mode,
     resolve_heatsink_cp as _resolve_heatsink_cp_from_settings,
     run_simulation,
     run_simulation_matrix_free,
@@ -124,7 +125,7 @@ from .simulation_core import (
 )
 
 SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.6.0"
+PLUGIN_VERSION = "0.6.1"
 
 SUPPORTED_SWEEP_PARAMS = frozenset({
     "heatsink_rth_kw",
@@ -1107,6 +1108,7 @@ def normalize_job_config(
     h_conv = float(10.0 if raw.get("h_conv") is None else raw["h_conv"])
     raw_h_conv_bottom = raw.get("h_conv_bottom")
     h_conv_bottom = h_conv if raw_h_conv_bottom is None else float(raw_h_conv_bottom)
+    environment_mode = normalize_environment_mode(raw.get("environment_mode"))
     via_plating_um = float(25.0 if raw.get("via_plating_um") is None else raw["via_plating_um"])
     via_fill = normalize_via_fill(raw.get("via_fill"))
 
@@ -1218,6 +1220,7 @@ def normalize_job_config(
         "thick": thick,
         "h_conv": h_conv,
         "h_conv_bottom": h_conv_bottom,
+        "environment_mode": environment_mode,
         "via_plating_um": via_plating_um,
         "via_fill": via_fill,
         "grid_detail_level": grid_detail,
@@ -1597,6 +1600,18 @@ def _validate_with_context(
             "target": "h_conv_bottom",
             "message": f"Bottom convection coefficient h_conv_bottom must be >= 0 (got {norm['h_conv_bottom']}).",
         })
+    raw_env_mode = job_config.get("environment_mode") if isinstance(job_config, dict) else None
+    if raw_env_mode is not None:
+        raw_env_norm = str(raw_env_mode).strip().lower().replace("-", "_").replace(" ", "_")
+        if raw_env_norm not in {"open_air", "open", "ambient", "closed_enclosure", "enclosure", "closed"}:
+            errors.append({
+                "code": "INVALID_PARAMETER",
+                "target": "environment_mode",
+                "message": (
+                    f"Unsupported environment_mode '{raw_env_mode}'; "
+                    "expected 'open_air' or 'closed_enclosure'."
+                ),
+            })
     if not (5.0 <= norm["via_plating_um"] <= 100.0):
         errors.append({
             "code": "INVALID_PARAMETER",
@@ -1968,7 +1983,14 @@ def _validate_with_context(
             "hint": "Specify power_pads with non-zero power_w or enable current_enabled.",
         })
 
-    if norm["use_heatsink"] and eco1_count == 0:
+    raw_explicit_use_hs = (
+        isinstance(job_config, dict)
+        and "use_heatsink" in job_config
+        and bool(job_config.get("use_heatsink"))
+    )
+    if norm["use_heatsink"] and eco1_count == 0 and (
+        norm["environment_mode"] != "closed_enclosure" or raw_explicit_use_hs
+    ):
         if norm["pad_sink_mode"] == "heatsink":
             warnings.append({
                 "code": "NO_ECO1_SHAPES",
@@ -1980,6 +2002,18 @@ def _validate_with_context(
                 "code": "NO_ECO1_SHAPES",
                 "message": "Thermal pad (use_heatsink) is enabled, but no User.Eco1 shapes exist on the board.",
             })
+    if (
+        norm["environment_mode"] == "closed_enclosure"
+        and norm["pad_sink_mode"] == "heatsink"
+        and not (norm["use_heatsink"] and eco1_count > 0)
+        and norm["h_conv"] <= 0.0
+        and norm["h_conv_bottom"] <= 0.0
+    ):
+        warnings.append({
+            "code": "ENCLOSURE_NO_COUPLING",
+            "message": "Closed enclosure mode has no thermal coupling (no TIM pad and h_conv = h_conv_bottom = 0).",
+            "hint": "Enable a TIM pad on User.Eco1 or set positive internal convection coefficients h_conv / h_conv_bottom.",
+        })
 
     area_terminals = list(terminals)
     for bus in buses:
@@ -2560,7 +2594,8 @@ def resolve_pad_rth_heatsink_temp_c(
     hs_temp = info.get("heatsink_temp_c")
     if hs_temp is not None:
         return float(hs_temp)
-    if settings.get("use_heatsink") and np.any(H_map):
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    if (settings.get("use_heatsink") and np.any(H_map)) or env_mode == "closed_enclosure":
         pad_sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
         if pad_sink_mode == "fixed":
             if settings.get("pad_sink_temp_use_ambient", True):
@@ -2683,6 +2718,10 @@ def compute_self_rth_by_pad_matrix_free(
             initial_temp_c=0.0,
             mode=heatsink_model.mode,
             bottom_layer_only=heatsink_model.bottom_layer_only,
+            top_conductance_scalar=getattr(heatsink_model, "top_conductance_scalar", 0.0),
+            environment_mode=getattr(heatsink_model, "environment_mode", "open_air"),
+            bot_air_conductance_scalar=getattr(heatsink_model, "bot_air_conductance_scalar", 0.0),
+            pad_mask_flat=getattr(heatsink_model, "pad_mask_flat", None),
         )
 
     self_rth: Dict[int, float] = {}
@@ -2793,10 +2832,14 @@ def build_semantic_summary(
         })
 
     k_norm = getattr(result, "k_norm_info", None) or {}
+    env_mode = normalize_environment_mode(
+        k_norm.get("environment_mode", settings.get("environment_mode"))
+    )
     if k_norm.get("heatsink_enabled"):
         heatsink = {
             "enabled": True,
             "mode": str(k_norm.get("heatsink_mode", "heatsink")),
+            "environment_mode": env_mode,
             "temp_c": k_norm.get("heatsink_temp_c"),
             "temp_rise_k": k_norm.get("heatsink_temp_rise_c"),
             "rth_kw": k_norm.get("heatsink_rth_kw"),
@@ -2807,19 +2850,25 @@ def build_semantic_summary(
             "heatsink_power_fraction": k_norm.get("heatsink_power_fraction"),
             "pad_flux_w": k_norm.get("heatsink_pad_flux_w"),
         }
+        if env_mode == "closed_enclosure":
+            heatsink["total_flux_w"] = k_norm.get("heatsink_total_flux_w")
+            heatsink["enclosure_convection_top_w"] = k_norm.get("enclosure_convection_top_w")
+            heatsink["enclosure_convection_bottom_w"] = k_norm.get("enclosure_convection_bottom_w")
+            heatsink["enclosure_convection_total_w"] = k_norm.get("enclosure_convection_total_w")
         if k_norm.get("peak_heatsink_c") is not None:
             heatsink["peak_temp_c"] = float(k_norm["peak_heatsink_c"])
             heatsink["peak_time_s"] = k_norm.get("peak_heatsink_time_s")
-    elif settings.get("use_heatsink"):
+    elif settings.get("use_heatsink") or env_mode == "closed_enclosure":
         inactive_reason = k_norm.get("heatsink_inactive_reason")
         mode = str(k_norm.get("heatsink_mode", settings.get("pad_sink_mode", "fixed")))
         heatsink = {
             "enabled": bool(mode == "fixed" and not inactive_reason),
             "mode": mode,
+            "environment_mode": env_mode,
             "inactive_reason": inactive_reason,
         }
     else:
-        heatsink = {"enabled": False, "mode": "none"}
+        heatsink = {"enabled": False, "mode": "none", "environment_mode": env_mode}
 
     components, comp_geom = _extract_components_temperatures(
         T_arr, board, layer_names, float(x_min), float(y_min), float(res)
@@ -2889,6 +2938,7 @@ def build_semantic_summary(
     default_artifacts = {
         "run_dir": None,
         "summary_json": None,
+        "settings_json": None,
         "report_html": None,
         "heatmap_png": None,
         "preview_png": None,
@@ -3698,19 +3748,28 @@ def run_headless_simulation(
         "compute_engine": result.k_norm_info.get("compute_engine", resolved_engine),
         "electrical_summary": electrical_summary,
     })
-    if settings.get("use_heatsink"):
-        pad_sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    result.k_norm_info["environment_mode"] = env_mode
+    pad_sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
+    if settings.get("use_heatsink") or env_mode == "closed_enclosure":
         if pad_sink_mode == "fixed":
             result.k_norm_info.update({
                 "heatsink_mode": "fixed",
                 "pad_contact_factor": float(settings.get("pad_contact_factor", 0.2)),
             })
-        elif pad_sink_mode == "heatsink" and not np.any(H_map):
-            result.k_norm_info.update({
-                "heatsink_enabled": False,
-                "heatsink_mode": "heatsink",
-                "heatsink_inactive_reason": "No User.Eco1 thermal pad shapes found on board",
-            })
+        elif pad_sink_mode == "heatsink":
+            if env_mode != "closed_enclosure" and not np.any(H_map):
+                result.k_norm_info.update({
+                    "heatsink_enabled": False,
+                    "heatsink_mode": "heatsink",
+                    "heatsink_inactive_reason": "No User.Eco1 thermal pad shapes found on board",
+                })
+            elif env_mode == "closed_enclosure" and not result.k_norm_info.get("heatsink_enabled"):
+                result.k_norm_info.update({
+                    "heatsink_enabled": False,
+                    "heatsink_mode": "heatsink",
+                    "heatsink_inactive_reason": "No thermal coupling to enclosure (enable TIM pad or set internal convection h > 0)",
+                })
 
     pad_power_rows = []
     source_metadata = []
@@ -3779,6 +3838,7 @@ def run_headless_simulation(
     artifacts = {
         "run_dir": str(out_dir) if out_dir is not None else None,
         "summary_json": None,
+        "settings_json": None,
         "report_html": None,
         "heatmap_png": None,
         "preview_png": None,
@@ -3944,6 +4004,15 @@ def run_headless_simulation(
             )
             artifacts["report_html"] = report_path
 
+        settings_json_path = os.path.join(out_dir_str, "thermal_sim_settings.json")
+        settings_payload = {
+            k: v for k, v in dict(settings).items()
+            if not str(k).startswith("_")
+        }
+        settings_payload["schema_version"] = 2
+        with open(settings_json_path, "w", encoding="utf-8") as handle:
+            json.dump(settings_payload, handle, indent=2, sort_keys=True, default=str)
+        artifacts["settings_json"] = settings_json_path
         artifacts["summary_json"] = os.path.join(out_dir_str, "summary.json")
 
     elapsed_s = time.perf_counter() - run_started_at

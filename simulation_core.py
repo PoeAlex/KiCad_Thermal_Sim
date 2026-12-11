@@ -31,6 +31,7 @@ from .thermal_solver import (
     JunctionCoupling,
     SparsePowerVector,
     compute_heatsink_capacity_j_k,
+    normalize_environment_mode,
 )
 from .workflow import AreaEstimate, GridEstimate
 
@@ -736,30 +737,59 @@ def build_compact_heatsink_model(
     heatsink_model_cls: Optional[Any] = None,
     capacity_fn: Optional[Callable[[Dict[str, Any]], float]] = None,
 ) -> Optional[HeatsinkModel]:
-    """Build a 2D bottom-layer HeatsinkModel without allocating a full 3D vector."""
-    if not bool(settings.get("use_heatsink", True)):
-        return None
+    """Build a 2D bottom-layer (plus optional top scalar) HeatsinkModel."""
+    env_mode = normalize_environment_mode(settings.get("environment_mode"))
+    closed_enclosure = env_mode == "closed_enclosure"
+    use_heatsink = bool(settings.get("use_heatsink", True))
     sink_mode = str(settings.get("pad_sink_mode", "fixed") or "fixed").strip().lower()
     if sink_mode != "heatsink":
         return None
-    hs_bool = np.asarray(heatsink_mask, dtype=bool)
-    if not np.any(hs_bool):
-        return None
+    hs_bool = (
+        np.asarray(heatsink_mask, dtype=bool)
+        if use_heatsink
+        else np.zeros_like(np.asarray(heatsink_mask, dtype=bool))
+    )
+    pixel_area = float(dx) * float(dy)
     pad_thick_m = max(1e-6, float(settings.get("pad_th", 1.0)) * 1e-3)
     pad_k = float(settings.get("pad_k", 3.0))
     contact_factor = max(1e-6, float(settings.get("pad_contact_factor", 0.2)))
     h_sink = (pad_k / pad_thick_m) * contact_factor
-    pad_conductance = hs_bool.astype(np.float64).reshape(-1) * (h_sink * float(dx) * float(dy))
+    bot_pad_diag = (h_sink * pixel_area) if use_heatsink else 0.0
     rth_val = settings.get("heatsink_rth_kw", 5.0)
     rth_kw = max(1e-6, float(5.0 if rth_val is None else rth_val))
     model_cls = HeatsinkModel if heatsink_model_cls is None else heatsink_model_cls
     cap_fn = compute_heatsink_capacity_j_k if capacity_fn is None else capacity_fn
+
+    if not closed_enclosure:
+        if not use_heatsink or not np.any(hs_bool):
+            return None
+        pad_conductance = hs_bool.astype(np.float64).reshape(-1) * bot_pad_diag
+        return model_cls(
+            pad_conductance=pad_conductance,
+            rth_kw=rth_kw,
+            capacity_j_k=cap_fn(settings),
+            initial_temp_c=float(amb),
+            bottom_layer_only=True,
+            environment_mode="open_air",
+        )
+
+    h_top, h_air_bot = resolve_convection_settings(settings)
+    bot_air_diag = h_air_bot * pixel_area
+    top_diag = h_top * pixel_area
+    hs_flat = hs_bool.reshape(-1)
+    bot_g = np.where(hs_flat, bot_pad_diag, bot_air_diag).astype(np.float64)
+    if (float(np.sum(bot_g)) + top_diag * float(bot_g.size)) <= 0.0:
+        return None
     return model_cls(
-        pad_conductance=pad_conductance,
+        pad_conductance=bot_g,
         rth_kw=rth_kw,
         capacity_j_k=cap_fn(settings),
         initial_temp_c=float(amb),
         bottom_layer_only=True,
+        top_conductance_scalar=top_diag,
+        environment_mode="closed_enclosure",
+        bot_air_conductance_scalar=bot_air_diag,
+        pad_mask_flat=hs_flat.astype(np.uint8),
     )
 
 

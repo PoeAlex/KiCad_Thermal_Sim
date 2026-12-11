@@ -128,7 +128,7 @@ class TestHeadlessIsolationAndJson:
 
     def test_constants(self):
         assert headless_api.SCHEMA_VERSION == "1.0"
-        assert headless_api.PLUGIN_VERSION == "0.6.0"
+        assert headless_api.PLUGIN_VERSION == "0.6.1"
 
     def test_no_wx_or_gui_imports_in_ast(self):
         for mod in (headless_api, simulation_core):
@@ -521,9 +521,17 @@ class TestRunAndSweepAndCompare:
         assert res1["status"] == "ok"
         assert res1["temperatures"]["max_c"] > 25.0
         assert os.path.isfile(res1["artifacts"]["summary_json"])
+        assert os.path.isfile(res1["artifacts"]["settings_json"])
+        assert os.path.basename(res1["artifacts"]["settings_json"]) == "thermal_sim_settings.json"
         assert os.path.isfile(res1["artifacts"]["heatmap_png"])
         assert os.path.isfile(res1["artifacts"]["preview_png"])
         assert os.path.isfile(res1["artifacts"]["report_html"])
+        with open(res1["artifacts"]["settings_json"], "r", encoding="utf-8") as fh:
+            saved_cfg = json.load(fh)
+        assert saved_cfg["schema_version"] == 2
+        assert saved_cfg["power_pads"] == [
+            {"name": "U1.EP", "pad": "EP", "power": "2.0", "ref": "U1"}
+        ]
 
         res2 = headless_api.run_headless_simulation(
             board,
@@ -2534,3 +2542,44 @@ class TestWave1ReviewFixes:
         assert sweep["first_passing_value"] is None
         assert sweep["any_passed"] is False
         assert sweep["limits_enabled"] is True
+
+    def test_closed_enclosure_headless_with_and_without_eco1_and_schema(self, sample_2layer_board_file):
+        try:
+            import jsonschema
+        except ImportError:
+            jsonschema = None
+        for with_eco1 in (True, False):
+            board = _make_board(sample_2layer_board_file, with_eco1=with_eco1)
+            cfg = {
+                "power_pads": {"U1.EP": 2.0},
+                "res": 2.0,
+                "amb": 25.0,
+                "h_conv": 5.0,
+                "h_conv_bottom": 4.0,
+                "environment_mode": "closed_enclosure",
+                "pad_sink_mode": "heatsink",
+                "heatsink_rth_kw": 6.0,
+            }
+            val = headless_api.validate_job(board, cfg)
+            assert val["valid"] is True
+            if not with_eco1:
+                assert not any(w["code"] == "NO_ECO1_SHAPES" for w in val["warnings"])
+            res = headless_api.run_headless_simulation(
+                board, cfg, generate_plots=False, generate_html=False
+            )
+            assert res["status"] == "ok"
+            hs = res["heatsink"]
+            assert hs["enabled"] is True
+            assert hs["environment_mode"] == "closed_enclosure"
+            assert hs["temp_c"] == pytest.approx(25.0 + 6.0 * 2.0, abs=1e-4)
+            assert hs["pcb_convection_power_w"] == pytest.approx(0.0, abs=1e-7)
+            assert hs["heatsink_power_w"] == pytest.approx(2.0, abs=1e-4)
+            assert hs["enclosure_convection_total_w"] > 0.0
+            if not with_eco1:
+                assert hs["pad_flux_w"] == pytest.approx(0.0, abs=1e-7)
+            if jsonschema is not None:
+                schema_path = os.path.join(
+                    os.path.dirname(headless_api.__file__), "schema", "summary.schema.json"
+                )
+                with open(schema_path, "r", encoding="utf-8") as fh:
+                    jsonschema.validate(res, json.load(fh))
