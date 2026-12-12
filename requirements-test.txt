@@ -4,6 +4,7 @@
 pytest>=7.0
 pytest-mock>=3.0
 pytest-cov>=4.0
+jsonschema>=4.18
 
 # Core dependencies (also needed for plugin)
 numpy>=1.20

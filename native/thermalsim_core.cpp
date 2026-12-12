@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <vector>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -3413,4 +3414,236 @@ THERMALSIM_EXPORT int thermalsim_csr_galerkin_coarsen_f32(
     }
     return static_cast<int>(total_nnz);
 #endif
+}
+
+// Each strip has a private dictionary. Compare all bits after a hash match:
+// neither conductances nor boundary conditions are rounded for compression.
+THERMALSIM_EXPORT int thermalsim_index_columns(int n, int layers, const double* rows,
+                                            uint32_t* codes, double* table) {
+    const size_t width = size_t(layers)*10;
+    if (n <= 0 || layers < 1 || layers > 64 || !rows || !codes || !table) return -1;
+    size_t size = 2;
+    while (size < 2 * size_t(n)) size *= 2;
+    auto* slots = new(std::nothrow) uint32_t[size]();
+    if (!slots) return -1;
+    int count = 0;
+    for (int i = 0; i < n; ++i) {
+        const double* row = rows + size_t(i)*width;
+        uint64_t hash = 14695981039346656037ULL;
+        for (size_t j = 0; j < width; ++j) {
+            uint64_t word;
+            std::memcpy(&word, row+j, sizeof(word));
+            hash = (hash ^ word ^ (word >> 32)) * 1099511628211ULL;
+        }
+        size_t pos = (hash ^ (hash >> 29)) & (size-1);
+        while (slots[pos] && std::memcmp(row, table + size_t(slots[pos]-1)*width,
+                                         width*sizeof(double)) != 0)
+            pos = (pos+1) & (size-1);
+        if (!slots[pos]) {
+            std::memcpy(table + size_t(count)*width, row, width*sizeof(double));
+            slots[pos] = ++count;
+        }
+        codes[i] = slots[pos]-1;
+    }
+    delete[] slots;
+    return count;
+}
+
+namespace {
+// g = west, east, north, south, above, below, boundary, heat capacity.
+// Missing edges have zero conductance, including across cutouts.
+template<typename T>
+inline double indexed_flux(const double* g, double scale, const T* x,
+                           int cols, int plane) {
+    const double t = *x;
+    double y = (g[6]+scale*g[7])*t;
+    if (g[0]) y += g[0]*(t-x[-1]);
+    if (g[1]) y += g[1]*(t-x[1]);
+    if (g[2]) y += g[2]*(t-x[-cols]);
+    if (g[3]) y += g[3]*(t-x[cols]);
+    if (g[4]) y += g[4]*(t-x[-plane]);
+    if (g[5]) y += g[5]*(t-x[plane]);
+    return y;
+}
+}
+
+THERMALSIM_EXPORT double thermalsim_indexed_apply(
+    int layers, int rows, int cols, const uint32_t* ids, const double* table,
+    double scale, const double* x, double* out) {
+    const int plane = rows*cols;
+    double sum = 0;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(choose_num_threads(layers*plane)) reduction(+:sum)
+#endif
+    for (int line=0; line<layers*rows; ++line) {
+        const int layer = line/rows;
+        const uint32_t* row = ids + (line%rows)*cols;
+        for (int c=0; c<cols; ++c) {
+            const int i = line*cols+c;
+            const double* g = table+(size_t(row[c])*layers+layer)*8;
+            out[i] = indexed_flux(g, scale, x+i, cols, plane);
+            sum += out[i]*x[i];
+        }
+    }
+    return sum;
+}
+
+THERMALSIM_EXPORT void thermalsim_indexed_restrict(
+    int layers, int rows, int cols, const uint32_t* ids, const double* table,
+    double scale, const float* rhs, const float* x, float* coarse) {
+    const int plane = rows*cols, cr = (rows+1)/2, cc = (cols+1)/2;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(choose_num_threads(layers*plane))
+#endif
+    for (int line=0; line<layers*cr; ++line) {
+        const int row = 2*(line%cr);
+        for (int col=0; col<cols; col+=2) {
+            double sum = 0;
+            for (int r=row; r<std::min(row+2,rows); ++r)
+                for (int c=col; c<std::min(col+2,cols); ++c) {
+                    const int i = (line/cr)*plane + r*cols+c;
+                    const double* g = table+(size_t(ids[r*cols+c])*layers+line/cr)*8;
+                    sum += rhs[i]-indexed_flux(g,scale,x+i,cols,plane);
+                }
+            coarse[line*cc+col/2] = static_cast<float>(sum);
+        }
+    }
+}
+
+// Block red-black Gauss-Seidel. Solve each vertical line by tridiagonal
+// elimination. The barrier between colours makes neighbour reads race-free.
+THERMALSIM_EXPORT void thermalsim_indexed_smooth(
+    int layers, int rows, int cols, const uint32_t* ids, const double* table,
+    double /*scale*/, const double* factors, const float* rhs, float* x, int steps, int zero, int reverse) {
+    if (layers < 1 || layers > 64) return;
+    const int plane = rows*cols;
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(choose_num_threads(layers*plane))
+#endif
+    {
+        double value[64];
+        for (int step=0; step<steps; ++step) {
+            for (int pass=0; pass<2; ++pass) {
+                const int colour = reverse ? 1-pass : pass;
+                const bool skip = zero && !step && !pass;
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (int r=0; r<rows; ++r) {
+                    for (int c=(r+colour)&1; c<cols; c+=2) {
+                        const int pos = r*cols+c;
+                        const size_t base = size_t(ids[pos])*layers;
+                        const double* factor = factors+base*2;
+                        for (int l=0; l<layers; ++l) {
+                            const int i = l*plane+pos;
+                            const double* g = table+(base+l)*8;
+                            double b = rhs[i];
+                            if (!skip) {
+                                if (g[0]) b += g[0]*x[i-1];
+                                if (g[1]) b += g[1]*x[i+1];
+                                if (g[2]) b += g[2]*x[i-cols];
+                                if (g[3]) b += g[3]*x[i+cols];
+                            }
+                            if (l) b += g[4]*value[l-1];
+                            value[l] = b*factor[2*l];
+                        }
+                        double v = 0;
+                        for (int l=layers-1; l>=0; --l) {
+                            v = value[l]+factor[2*l+1]*v;
+                            x[l*plane+pos] = static_cast<float>(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Use the V-cycle's float workspace directly. Accumulation and the search
+// direction stay in double precision. A zero previous product starts PCG.
+THERMALSIM_EXPORT double thermalsim_pcg_direction_f32(
+    std::int64_t n, const float* correction, const double* residual,
+    double* direction, double previous) {
+    double product = 0.0;
+#if defined(_OPENMP)
+    const int nt = choose_vec_num_threads(n);
+    #pragma omp parallel if(nt > 1) num_threads(nt)
+#endif
+    {
+#if defined(_OPENMP)
+        #pragma omp for schedule(static) reduction(+:product)
+#endif
+        for (std::int64_t i = 0; i < n; ++i)
+            product += residual[i] * static_cast<double>(correction[i]);
+
+        // The implicit barrier above completes the reduction before beta is read.
+        if (previous == 0.0) {
+#if defined(_OPENMP)
+            #pragma omp for schedule(static)
+#endif
+            for (std::int64_t i = 0; i < n; ++i)
+                direction[i] = correction[i];
+        } else {
+            const double beta = product / previous;
+#if defined(_OPENMP)
+            #pragma omp for schedule(static)
+#endif
+            for (std::int64_t i = 0; i < n; ++i)
+                direction[i] = static_cast<double>(correction[i]) + beta * direction[i];
+        }
+    }
+    return product;
+}
+
+// Rasterize one ring at the given cell centres. The half-open y interval
+// counts vertices only once. Both ends of each horizontal span are included.
+THERMALSIM_EXPORT int thermalsim_fill_polygon(
+    int rows, int cols, const double* xs, const double* ys,
+    int count, const double* points, uint8_t* mask, int value) {
+    if (rows <= 0 || cols <= 0 || count < 3 || !xs || !ys || !points || !mask)
+        return 1;
+    struct Edge { double x, y, dx, dy, low, high; };
+    try {
+        std::vector<Edge> edges;
+        edges.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            const double* a = points + size_t(i)*2;
+            const double* b = (i+1 == count) ? points : a+2;
+            if (a[1] == b[1]) continue;
+            const double low = std::min(a[1], b[1]);
+            const double high = std::max(a[1], b[1]);
+            if (low <= ys[rows-1] && high > ys[0])
+                edges.push_back({a[0], a[1], b[0]-a[0], b[1]-a[1], low, high});
+        }
+        std::sort(edges.begin(), edges.end(),
+                  [](const Edge& a, const Edge& b) { return a.low < b.low; });
+        std::vector<const Edge*> active;
+        std::vector<double> crossings;
+        active.reserve(edges.size());
+        crossings.reserve(edges.size());
+        size_t next = 0;
+        for (int r = 0; r < rows; ++r) {
+            const double y = ys[r];
+            while (next < edges.size() && edges[next].low <= y)
+                active.push_back(&edges[next++]);
+            crossings.clear();
+            size_t kept = 0;
+            for (const Edge* edge : active) {
+                if (y >= edge->high) continue;
+                active[kept++] = edge;
+                crossings.push_back(edge->x + (y-edge->y)*edge->dx/edge->dy);
+            }
+            active.resize(kept);
+            std::sort(crossings.begin(), crossings.end());
+            auto* row = mask + size_t(r)*cols;
+            for (size_t j = 1; j < crossings.size(); j += 2) {
+                const auto* lo = std::lower_bound(xs, xs+cols, crossings[j-1]);
+                const auto* hi = std::upper_bound(lo, xs+cols, crossings[j]);
+                std::fill(row+(lo-xs), row+(hi-xs), static_cast<uint8_t>(value));
+            }
+        }
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return 1;
+    }
 }

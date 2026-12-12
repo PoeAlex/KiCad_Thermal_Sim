@@ -1196,6 +1196,8 @@ class TestV048ConvectionAndViaSettings:
 
         monkeypatch.setattr(headless_api, "build_structured_operator", spy_structured)
         monkeypatch.setattr(headless_api, "_ORIG_BUILD_STRUCTURED_OPERATOR", spy_structured)
+        # Exercise 3D via fallback with a pre-indexed native library.
+        monkeypatch.setattr(headless_api, "INDEXED_AVAILABLE", False)
         monkeypatch.setattr(headless_api, "build_compact_structured_operator", spy_compact)
 
         captured_k_norm = {}
@@ -1272,7 +1274,7 @@ class TestV049GapAndValidationFixes:
         assert len(captured_configs) == 1
         assert captured_configs[0].gap_m is not None
         assert len(captured_configs[0].gap_m) == 1
-        assert captured_configs[0].gap_m[0] == pytest.approx(0.8e-3, rel=1e-4)
+        assert captured_configs[0].gap_m[0] == pytest.approx(0.73e-3, rel=1e-4)
 
     def test_validate_job_rejects_invalid_schema_bounds(self, sample_2layer_board_file):
         board = _make_board(sample_2layer_board_file)

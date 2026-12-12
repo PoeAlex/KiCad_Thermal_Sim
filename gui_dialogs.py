@@ -9,6 +9,7 @@ persistent board context, preflight status, and result actions.
 import copy
 import json
 import math
+import re
 import os
 import wx
 
@@ -33,9 +34,9 @@ TOOLTIP_TEXTS = {
     'stackup_copper': "Copper foil thickness in micrometers (um) for this layer (35 um = 1 oz).",
     'stackup_gap': "Dielectric thickness in micrometers (um) between these adjacent copper layers.",
     'pads': "Pads selected when the dialog opened. Use Heat Sources and Current Heating to choose simulation roles.",
-    'power': "Heat dissipation for power pads in Watts. Single value, comma-separated values, or PWL file path.",
+    'power': "Heat dissipation for power pads in Watts. Use 2.5 or 2,5 W. Separate rows with a semicolon. Or choose one PWL file.",
     'power_pads': "Pads used for manual heat dissipation. This list is independent from current-path terminals.",
-    'power_apply': "Apply the Power field to selected power-pad rows. If no row is selected, it is applied to all rows.",
+    'power_apply': "Apply the Power field to selected power-pad rows. Use All rows to change every source.",
     'power_list': "Apply comma-separated power values in the same order as the power-pad table.",
     'browse_pwl': "Select a Piecewise-Linear (.pwl/.csv/.txt) file for time-varying power.",
     'duration': "Total simulation time in seconds. Longer durations approach steady-state.",
@@ -113,8 +114,8 @@ TOOLTIP_TEXTS = {
     'power_pick_pads': "Open the Pad Picker dialog to add one pad or a grouped multi-pad heat source from any footprint or net.",
     'power_group': "Merge two or more selected heat-source rows into a single multi-pad heat source.",
     'power_ungroup': "Split selected multi-pad heat-source group(s) back into individual pad rows.",
-    'power_rth_jc': "Optional Junction-to-Case (bottom) or Junction-to-Board (R_th,jb) thermal resistance in K/W. When set, couples a 0D junction node across the pad(s) for physically consistent T_j = T_pad,avg + P * R_th,jc; leave blank for standard uniform-flux heating. Do not use R_th,jc(top).",
-    'power_apply_rth_jc': "Apply the R_th,jc value (or leave blank to clear) to selected heat-source rows, or to all rows if none is selected.",
+    'power_rth_jc': "Junction to case bottom (pad side), K/W. Leave blank for uniform flux. Do not substitute junction-to-top or junction-to-ambient.",
+    'power_apply_rth_jc': "Set RθJC on selected sources. Leave blank to clear.",
     'power_distribution': "Power distribution across pads within a multi-pad heat source: Area-weighted applies uniform heat flux (W/mm^2); Equal per pad splits total power evenly across pads.",
     'power_remove': "Remove the selected rows from the heat-source list.",
     'power_clear': "Remove all manual heat sources from the list.",
@@ -289,7 +290,7 @@ def parse_optional_rth_jc(value):
     text = str(value).strip()
     if not text:
         return None
-    val = float(text)
+    val = float(_decimal(text))
     if not math.isfinite(val) or val < 0.0:
         raise ValueError("R_th,jc must be a finite number >= 0.")
     return float(val)
@@ -353,6 +354,21 @@ def _normalize_power_member_pad(pad):
     return out
 
 
+def _decimal(value):
+    text = str(value).strip()
+    if re.fullmatch(r"[+-]?[0-9]*,[0-9]+(?:[Ee][+-]?[0-9]+)?", text):
+        return text.replace(",", ".")
+    return text
+
+
+def _input_values(text):
+    """Use semicolons for lists. Retain unambiguous legacy numeric lists."""
+    text = text.strip()
+    if re.fullmatch(r"[0-9eE+.,\s-]+", text) and _decimal(text) == text:
+        text = text.replace(",", ";")
+    return [_decimal(v) for v in re.split(r"[;\t\n]", text) if v.strip()]
+
+
 def normalize_power_pad_descriptor(pad, default_power="1.0"):
     """
     Return a serializable manual-power pad or heat-source group descriptor.
@@ -374,6 +390,9 @@ def normalize_power_pad_descriptor(pad, default_power="1.0"):
     if power is None:
         power = default_power
 
+    power = _decimal(power)
+    extra = {key: copy.deepcopy(pad[key]) for key in ("original_sources", "junction_capacity_j_k")
+             if key in pad}
     raw_rth = pad.get('rth_jc_k_w', pad.get('rth_jc', None))
     try:
         rth_jc_val = parse_optional_rth_jc(raw_rth)
@@ -428,7 +447,7 @@ def normalize_power_pad_descriptor(pad, default_power="1.0"):
             'net_name': net_display,
             'net_code': 0,
             'layer': layer_display,
-            'power': str(power).strip(),
+            'power': power, **extra,
             'pads': members,
             'distribution': normalize_power_distribution(pad.get('distribution', 'area')),
             'rth_jc_k_w': rth_jc_val,
@@ -448,7 +467,7 @@ def normalize_power_pad_descriptor(pad, default_power="1.0"):
         'net_name': str(pad.get('net_name', pad.get('net', ''))),
         'net_code': int(_safe_float(pad.get('net_code', 0), 0)),
         'layer': str(pad.get('layer', '')),
-        'power': str(power).strip(),
+        'power': power, **extra,
     }
     if single_ref:
         out['ref'] = single_ref
@@ -1037,6 +1056,7 @@ class PadPickerDialog(wx.Dialog):
 
         self.all_pads.sort(key=lambda p: (p.get("net_name", ""), p.get("name", "")))
         self.filtered_pads = []
+        self._picked = set()
 
         nets = sorted({p.get("net_name") or "(no net)" for p in self.all_pads})
         self._net_choices = ["All Nets"] + nets
@@ -1070,11 +1090,16 @@ class PadPickerDialog(wx.Dialog):
         sizer.Add(self.pad_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.picked_count = wx.StaticText(self, label="")
+        btn_row.Add(self.picked_count, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        if hasattr(wx, "EVT_LIST_ITEM_DESELECTED"):
+            for action in (wx.EVT_LIST_ITEM_SELECTED, wx.EVT_LIST_ITEM_DESELECTED):
+                self.pad_list.Bind(action, self._update_picked_count)
         btn_all = wx.Button(self, label="Select All")
         btn_all.Bind(wx.EVT_BUTTON, self._on_select_all)
         btn_row.Add(btn_all, 0, wx.RIGHT, 6)
         btn_row.AddStretchSpacer()
-        btn_ok = wx.Button(self, wx.ID_OK, label="Add Selected")
+        btn_ok = wx.Button(self, wx.ID_OK, label="Add each")
         btn_ok.SetDefault()
         btn_ok.Bind(wx.EVT_BUTTON, self._on_ok)
         btn_cancel = wx.Button(self, wx.ID_CANCEL, label="Cancel")
@@ -1115,6 +1140,7 @@ class PadPickerDialog(wx.Dialog):
 
     def _apply_filter(self):
         """Filter ``all_pads`` by net and search query and update ``pad_list``."""
+        self._remember_visible_selection()
         selected_net = self.get_selected_net()
         query = self.search_input.GetValue().strip().lower()
         filtered = []
@@ -1134,8 +1160,28 @@ class PadPickerDialog(wx.Dialog):
                 self.pad_list.InsertItem(row_idx, pad.get("name", ""))
                 self.pad_list.SetItem(row_idx, 1, pad.get("net_name") or "(no net)")
                 self.pad_list.SetItem(row_idx, 2, pad.get("layer", ""))
+                if id(pad) in self._picked:
+                    self.pad_list.Select(row_idx)
         except Exception:
             pass
+
+        self._update_picked_count()
+
+    def _update_picked_count(self, event=None):
+        if event is not None:
+            event.Skip()
+            if not getattr(self, "_count_pending", False):
+                self._count_pending = True
+                wx.CallAfter(self._update_picked_count)
+            return
+        self._count_pending = False
+        if not self.picked_count:
+            return
+        self._remember_visible_selection()
+        hidden = len(self._picked.difference(map(id, self.filtered_pads)))
+        self.picked_count.SetLabel(f"{len(self._picked)} selected" + (f" ({hidden} hidden)" if hidden else ""))
+        if hasattr(self, "Layout"):
+            self.Layout()
 
     def _on_select_all(self, event):
         """Select all currently filtered pad rows."""
@@ -1159,8 +1205,8 @@ class PadPickerDialog(wx.Dialog):
         except Exception:
             pass
 
-    def get_selected_pads(self):
-        """Return copies of all currently selected filtered pad descriptors."""
+    def _remember_visible_selection(self):
+        """Retain hidden selections while replacing the visible subset."""
         indices = []
         try:
             idx = self.pad_list.GetFirstSelected()
@@ -1171,11 +1217,13 @@ class PadPickerDialog(wx.Dialog):
                 )
         except Exception:
             pass
-        return [
-            copy.deepcopy(self.filtered_pads[i])
-            for i in indices
-            if 0 <= i < len(self.filtered_pads)
-        ]
+        self._picked.difference_update(map(id, self.filtered_pads))
+        self._picked.update(id(self.filtered_pads[i]) for i in indices
+                            if 0 <= i < len(self.filtered_pads))
+
+    def get_selected_pads(self):
+        self._remember_visible_selection()
+        return [copy.deepcopy(p) for p in self.all_pads if id(p) in self._picked]
 
 
 class HeatSourceEditDialog(wx.Dialog):
@@ -1218,7 +1266,7 @@ class HeatSourceEditDialog(wx.Dialog):
         sizer.Add(row_dist, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
         row_rth = wx.BoxSizer(wx.HORIZONTAL)
-        row_rth.Add(wx.StaticText(self, label="R_th,jc / jb (K/W):", size=(115, -1)), 0, wx.RIGHT, 6)
+        row_rth.Add(wx.StaticText(self, label="RθJC (K/W):", size=(115, -1)), 0, wx.RIGHT, 6)
         rth_val = self._source.get("rth_jc_k_w")
         rth_text = "" if rth_val is None else f"{float(rth_val):g}"
         self.rth_jc_input = wx.TextCtrl(self, value=rth_text)
@@ -1226,6 +1274,12 @@ class HeatSourceEditDialog(wx.Dialog):
         row_rth.Add(self.rth_jc_input, 1, wx.EXPAND)
         sizer.Add(row_rth, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
+        row_c = wx.BoxSizer(wx.HORIZONTAL)
+        row_c.Add(wx.StaticText(self, label="C junction (J/K)", size=(115, -1)), 0, wx.RIGHT, 6)
+        self.cj_input = wx.TextCtrl(self, value=str(self._source.get("junction_capacity_j_k", "")))
+        self.cj_input.SetToolTip("Optional heat capacity for a single RC transient. Blank = instantaneous.")
+        row_c.Add(self.cj_input, 1, wx.EXPAND)
+        sizer.Add(row_c, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         if self._is_group:
             preview_names = ", ".join(m.get("name", "") for m in members[:6])
             if len(members) > 6:
@@ -1245,7 +1299,7 @@ class HeatSourceEditDialog(wx.Dialog):
         sizer.Add(btn_row, 0, wx.EXPAND | wx.ALL, 8)
 
         self.SetSizer(sizer)
-        self.SetSize((460, 270 if self._is_group else 235))
+        self.SetSize((500, 330 if self._is_group else 295))
         self.SetMinSize((400, 220))
         self.Center()
 
@@ -1285,6 +1339,9 @@ class HeatSourceEditDialog(wx.Dialog):
             return None
         try:
             rth_jc = parse_optional_rth_jc(self.rth_jc_input.GetValue())
+            capacity = float(_decimal(self.cj_input.GetValue()) or 0)
+            if not math.isfinite(capacity) or capacity < 0 or (capacity and not rth_jc):
+                raise ValueError("Use finite C ≥ 0 J/K and positive RθJC for a dynamic junction.")
         except ValueError as exc:
             wx.MessageBox(str(exc), "ThermalSim")
             return None
@@ -1293,7 +1350,10 @@ class HeatSourceEditDialog(wx.Dialog):
         name_val = self.name_input.GetValue().strip()
         if name_val:
             updated["name"] = name_val
-        updated["power"] = power_val
+        updated["power"] = _decimal(power_val)
+        updated.pop("junction_capacity_j_k", None)
+        if capacity:
+            updated["junction_capacity_j_k"] = capacity
         if self._is_group:
             sel_idx = self.dist_choice.GetSelection()
             if 0 <= sel_idx < len(POWER_DISTRIBUTION_VALUES):
@@ -1398,7 +1458,7 @@ def extract_board_stackup_defaults(
                 if board_thickness_mm is not None
                 else float(fallback_thick_mm or 1.6)
             )
-            fb_um = (total_mm / float(max(1, num_gaps))) * 1000.0
+            fb_um = max(1.0, total_mm * 1000.0 - sum(copper_um)) / num_gaps
             gaps_um = [fb_um] * num_gaps
 
     has_board_stackup = bool(
@@ -1604,12 +1664,12 @@ class SettingsDialog(wx.Dialog):
         self.notebook.AddPage(self.tab_sim, "Overview")
 
         # Tab 2: Power pads
-        self.tab_power = wx.Panel(self.notebook)
+        self.tab_power = self._create_scrolled_tab(self.notebook)
         self._build_power_tab(self.tab_power)
         self.notebook.AddPage(self.tab_power, "Heat Sources")
 
         # Tab 3: Current heating
-        self.tab_current = wx.Panel(self.notebook)
+        self.tab_current = self._create_scrolled_tab(self.notebook)
         self._build_current_tab(self.tab_current)
         self.notebook.AddPage(self.tab_current, "Current Heating")
 
@@ -1743,7 +1803,13 @@ class SettingsDialog(wx.Dialog):
 
         self.SetSizer(main_sizer)
         self.SetSize((820, 720))
-        self.SetMinSize((760, 640))
+        self.SetMinSize((640, 480))
+        if hasattr(wx, "GetClientDisplayRect"):
+            area = wx.GetClientDisplayRect()
+            self.SetSize((min(960, area.width), min(800, area.height)))
+        for panel in (self.tab_power, self.tab_current):
+            if hasattr(panel, "FitInside"):
+                panel.FitInside()
         self.Center()
 
         if defaults:
@@ -1754,6 +1820,8 @@ class SettingsDialog(wx.Dialog):
             self._render_current_flows()
             self._apply_stackup_controls(refresh_preflight=False)
         self._bind_estimate_controls()
+        if hasattr(wx, "EVT_TEXT"):
+            self.power_input.Bind(wx.EVT_TEXT, self._on_estimate_input_changed)
         self._refresh_context_summary()
         if defer_initial_preflight:
             self._set_footer_status(
@@ -1823,7 +1891,7 @@ class SettingsDialog(wx.Dialog):
         self.chk_steady_state = wx.CheckBox(
             params_parent, label="Steady-state (final temperature)"
         )
-        self.chk_steady_state.SetValue(False)
+        self.chk_steady_state.SetValue(True)
         self.chk_steady_state.SetToolTip(TOOLTIP_TEXTS['steady_state'])
         self.chk_steady_state.Bind(wx.EVT_CHECKBOX, self._on_steady_state_toggle)
         box_params.Add(self.chk_steady_state, 0, wx.ALL, 3)
@@ -1921,15 +1989,19 @@ class SettingsDialog(wx.Dialog):
 
         help_text = wx.StaticText(
             panel,
-            label="Configure manual heat sources here. Current-heating terminals are selected separately."
+            label="Watts per row or group total. Double-click W or RθJC to edit, source name for details."
         )
         sizer.Add(help_text, 0, wx.EXPAND | wx.ALL, 5)
 
         edit_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Heat Sources")
         edit_parent = edit_box.GetStaticBox()
         row_pwr = wx.BoxSizer(wx.HORIZONTAL)
-        row_pwr.Add(wx.StaticText(edit_parent, label="Power / PWL", size=(105, -1)), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        self.power_input = wx.TextCtrl(edit_parent, value="1.0")
+        row_pwr.Add(wx.StaticText(edit_parent, label="W / PWL file", size=(105, -1)), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        self.power_input = wx.TextCtrl(edit_parent, value="1.0", style=getattr(wx, "TE_PROCESS_ENTER", 0))
+        if hasattr(wx, "EVT_KILL_FOCUS"):
+            self.power_input.Bind(wx.EVT_KILL_FOCUS, self._commit_power_on_exit)
+        if hasattr(wx, "EVT_TEXT_ENTER"):
+            self.power_input.Bind(wx.EVT_TEXT_ENTER, self._on_power_apply_value)
         self.power_input.SetToolTip(TOOLTIP_TEXTS['power'])
         row_pwr.Add(self.power_input, 1, wx.EXPAND | wx.RIGHT, 5)
         btn_browse_pwl = wx.Button(edit_parent, label="Browse...")
@@ -1940,10 +2012,13 @@ class SettingsDialog(wx.Dialog):
         btn_apply.Bind(wx.EVT_BUTTON, self._on_power_apply_value)
         btn_apply.SetToolTip(TOOLTIP_TEXTS['power_apply'])
         row_pwr.Add(btn_apply, 0)
+        all_rows = wx.Button(edit_parent, label="All rows")
+        all_rows.Bind(wx.EVT_BUTTON, self._on_power_apply_list)
+        row_pwr.Add(all_rows, 0)
         edit_box.Add(row_pwr, 0, wx.EXPAND | wx.ALL, 3)
 
         row_rth = wx.BoxSizer(wx.HORIZONTAL)
-        row_rth.Add(wx.StaticText(edit_parent, label="R_th,jc / jb (K/W)", size=(105, -1)), 0, wx.RIGHT, 5)
+        row_rth.Add(wx.StaticText(edit_parent, label="RθJC (K/W)", size=(105, -1)), 0, wx.RIGHT, 5)
         self.rth_jc_input = wx.TextCtrl(edit_parent, value="")
         self.rth_jc_input.SetToolTip(TOOLTIP_TEXTS['power_rth_jc'])
         row_rth.Add(self.rth_jc_input, 1, wx.EXPAND | wx.RIGHT, 5)
@@ -1960,7 +2035,7 @@ class SettingsDialog(wx.Dialog):
         edit_box.Add(row_rth, 0, wx.EXPAND | wx.ALL, 3)
 
         edit_buttons = wx.BoxSizer(wx.HORIZONTAL)
-        btn_add = wx.Button(edit_parent, label="Add Selected")
+        btn_add = wx.Button(edit_parent, label="Add each")
         btn_add.SetToolTip(TOOLTIP_TEXTS['power_add'])
         btn_add.Bind(wx.EVT_BUTTON, self._on_power_add_selection)
         edit_buttons.Add(btn_add, 0, wx.ALL, 2)
@@ -1968,7 +2043,7 @@ class SettingsDialog(wx.Dialog):
         btn_add_group.SetToolTip(TOOLTIP_TEXTS['power_add_group'])
         btn_add_group.Bind(wx.EVT_BUTTON, self._on_power_add_group_selection)
         edit_buttons.Add(btn_add_group, 0, wx.ALL, 2)
-        btn_pick = wx.Button(edit_parent, label="Pick Pads...")
+        btn_pick = wx.Button(edit_parent, label="Pick group…")
         btn_pick.SetToolTip(TOOLTIP_TEXTS['power_pick_pads'])
         btn_pick.Bind(wx.EVT_BUTTON, self._on_power_pick_pads)
         edit_buttons.Add(btn_pick, 0, wx.ALL, 2)
@@ -2003,6 +2078,9 @@ class SettingsDialog(wx.Dialog):
         activated_event = getattr(wx, "EVT_LIST_ITEM_ACTIVATED", None)
         if activated_event is not None:
             self.power_pad_list.Bind(activated_event, self._on_power_edit_row)
+        if hasattr(wx, "EVT_LEFT_DCLICK"):
+            self.power_pad_list.Bind(wx.EVT_LEFT_DCLICK, self._edit_cell)
+        self._history_buttons(edit_box, edit_parent, "power")
         edit_box.Add(self.power_pad_list, 1, wx.EXPAND | wx.ALL, 3)
         self.lbl_heat_summary = wx.StaticText(edit_parent, label="0 heat sources")
         edit_box.Add(self.lbl_heat_summary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
@@ -2341,6 +2419,13 @@ class SettingsDialog(wx.Dialog):
         btn_new.SetToolTip(TOOLTIP_TEXTS['flow_new'])
         btn_new.Bind(wx.EVT_BUTTON, self._on_flow_new)
         flow_buttons.Add(btn_new, 0, wx.ALL, 2)
+        pair = wx.Button(flow_parent, label="1 → 1 from KiCad")
+        pair.Bind(wx.EVT_BUTTON, self._flow_pair)
+        flow_buttons.Add(pair, 0, wx.ALL, 2)
+        swap = wx.Button(flow_parent, label="Swap ends")
+        swap.Bind(wx.EVT_BUTTON, self._swap_flow)
+        flow_buttons.Add(swap, 0, wx.ALL, 2)
+        self._history_buttons(flow_box, flow_parent, "flow")
         btn_duplicate = wx.Button(flow_parent, label="Duplicate")
         btn_duplicate.SetToolTip(TOOLTIP_TEXTS['flow_duplicate'])
         btn_duplicate.Bind(wx.EVT_BUTTON, self._on_flow_duplicate)
@@ -2405,7 +2490,7 @@ class SettingsDialog(wx.Dialog):
         sharing_choice.Bind(wx.EVT_CHOICE, lambda evt, s=side: self._on_flow_sharing_changed(s))
         top_row.Add(sharing_choice, 0, wx.RIGHT, 6)
 
-        btn_add = wx.Button(box_parent, label="Add Selected")
+        btn_add = wx.Button(box_parent, label="Add each")
         btn_add.SetToolTip(TOOLTIP_TEXTS['flow_add_pads'])
         btn_add.Bind(wx.EVT_BUTTON, lambda evt, s=side: self._on_flow_add_selection(s))
         top_row.Add(btn_add, 0, wx.RIGHT, 3)
@@ -2473,9 +2558,9 @@ class SettingsDialog(wx.Dialog):
     def _create_scrolled_tab(self, parent):
         """Return a vertically scrollable tab container when supported by wx."""
         if hasattr(wx, "ScrolledWindow"):
-            win = wx.ScrolledWindow(parent, style=getattr(wx, "VSCROLL", 0))
+            win = wx.ScrolledWindow(parent, style=getattr(wx, "VSCROLL", 0) | getattr(wx, "HSCROLL", 0))
             if hasattr(win, "SetScrollRate"):
-                win.SetScrollRate(0, 12)
+                win.SetScrollRate(12, 12)
             return win
         return wx.Panel(parent)
 
@@ -2528,6 +2613,12 @@ class SettingsDialog(wx.Dialog):
             pass
         sizer.Add(self.lbl_stackup_effective, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
+        if hasattr(wx, "EVT_PAINT"):
+            self.stack_view = wx.Panel(panel)
+            self.stack_view.SetMinSize((-1, max(110, 22 * len(self.layer_names))))
+            self.stack_view.Bind(wx.EVT_PAINT, self._paint_stackup)
+            self.stack_view.SetToolTip("Orange = copper, green = dielectric. Thin layers exaggerated.")
+            sizer.Add(self.stack_view, 0, wx.EXPAND | wx.ALL, 8)
         stack_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Layer Stack (top -> bottom)")
         stack_parent = stack_box.GetStaticBox()
 
@@ -2612,9 +2703,53 @@ class SettingsDialog(wx.Dialog):
                 self.stackup_gap_inputs.append(gap_spin)
 
         sizer.Add(stack_box, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.material_inputs = {}
+        pane = wx.CollapsiblePane(panel, label="Material overrides (blank = default)",
+                                  style=getattr(wx, "CP_NO_TLW_RESIZE", 0))
+        parent = pane.GetPane()
+        fields = wx.BoxSizer(wx.VERTICAL)
+        for key, label in (
+            ("k_cu", "Copper conductivity (390 W/m·K)"),
+            ("k_fr4_z", "FR4 through-plane (0.30 W/m·K)"),
+            ("k_fr4_xy", "FR4 in-plane (defaults to through-plane)"),
+            ("rho_cu", "Copper density (8960 kg/m³)"),
+            ("cp_cu", "Copper specific heat (385 J/kg·K)"),
+            ("rho_fr4", "FR4 density (1850 kg/m³)"),
+            ("cp_fr4", "FR4 specific heat (1100 J/kg·K)"),
+        ):
+            row = wx.BoxSizer(wx.HORIZONTAL)
+            row.Add(wx.StaticText(parent, label=label), 1, wx.ALL, 4)
+            self.material_inputs[key] = wx.TextCtrl(parent, value="")
+            row.Add(self.material_inputs[key], 0, wx.ALL, 4)
+            fields.Add(row, 0, wx.EXPAND)
+        parent.SetSizer(fields)
+        if hasattr(wx, "EVT_COLLAPSIBLEPANE_CHANGED"):
+            pane.Bind(wx.EVT_COLLAPSIBLEPANE_CHANGED, lambda evt: (panel.Layout(), panel.FitInside()))
+        sizer.Add(pane, 0, wx.EXPAND | wx.ALL, 8)
         panel.SetSizer(sizer)
         if hasattr(panel, "FitInside"):
             panel.FitInside()
+
+    def _paint_stackup(self, event):
+        dc = wx.PaintDC(self.stack_view)
+        width, height = self.stack_view.GetClientSize()
+        dc.SetPen(wx.TRANSPARENT_PEN)
+        layers = []
+        for i, cu in enumerate(self.stackup_copper_inputs):
+            layers.append((cu.GetValue(), "#c97930", self.layer_names[i]))
+            if i < len(self.stackup_gap_inputs):
+                layers.append((self.stackup_gap_inputs[i].GetValue(), "#408978", None))
+        total = sum(v for v, _, _ in layers) or 1
+        rest = max(0, height - 8 - 3 * len(layers))
+        y = 4.
+        for value, colour, name in layers:
+            next_y = y + 3 + rest * value / total
+            dc.SetBrush(wx.Brush(colour))
+            dc.DrawRectangle(0, round(y), max(1, width - 190), round(next_y) - round(y))
+            y = next_y
+        for i, name in enumerate(self.layer_names):
+            dc.DrawText(f"{name}   {self.stackup_copper_inputs[i].GetValue():g} µm",
+                        width - 180, round((height - 20) * i / max(1, len(self.layer_names) - 1)))
 
     def _apply_stackup_controls(self, refresh_preflight=False):
         """Sync stackup input enablement, readouts, thick_input, and summary text."""
@@ -2635,6 +2770,8 @@ class SettingsDialog(wx.Dialog):
         if hasattr(self, "btn_reset_stackup"):
             self.btn_reset_stackup.Enable(enabled)
 
+        if hasattr(self, "stack_view"):
+            self.stack_view.Refresh()
         cu_sum_um = sum(cu_vals)
         gap_sum_um = sum(gap_vals)
         if gap_vals:
@@ -2827,6 +2964,7 @@ class SettingsDialog(wx.Dialog):
             (getattr(self, "heatsink_cp_input", None), spin_double_event),
             (getattr(self, "output_dir_input", None), text_event),
         ]
+        bindings.extend((ctrl, text_event) for ctrl in self.material_inputs.values())
         for control, event_type in bindings:
             if control is None:
                 continue
@@ -2975,7 +3113,8 @@ class SettingsDialog(wx.Dialog):
         """Handle Preview button click."""
         if self.preview_callback:
             settings = self.get_values()
-            if settings and self._refresh_preflight(settings):
+            if settings and self._refresh_preflight(dict(settings, _preview_only=True)):
+                self.btn_run.Enable(False)
                 self._set_footer_status(
                     "Building preview...",
                     "Extracting and rasterizing board geometry.",
@@ -3000,6 +3139,7 @@ class SettingsDialog(wx.Dialog):
                     wx.MessageBox("Geometry preview failed.", "ThermalSim")
                 finally:
                     self.btn_preview.Enable(True)
+                    self._schedule_preflight_refresh()
                     self._flush_ui_updates()
 
     def _on_run(self, event):
@@ -3080,6 +3220,12 @@ class SettingsDialog(wx.Dialog):
         validation_errors = []
         if settings is None:
             settings, validation_errors = self.get_values_with_errors()
+        if settings is not None and settings.get("power_pads") != self.power_pads:
+            self.lbl_heat_summary.SetLabel(summarize_power_pads(settings["power_pads"]) + " · pending")
+        if (self.last_run_status == "success" and not (settings or {}).get("_preview_only")
+                and getattr(self, "_completed_settings", None) != settings):
+            self.lbl_result.SetLabel("Previous result · settings changed")
+            self.last_run_status = "stale"
         if settings is None:
             if len(validation_errors) == 1:
                 msg = f"Invalid input: {validation_errors[0]}"
@@ -3121,7 +3267,7 @@ class SettingsDialog(wx.Dialog):
                 estimate = (
                     f"Actual {grid.actual_res_mm:.3f} mm / {grid.nodes:,} nodes / "
                     f"features about {grid.feature_min_mm:.2f}-{grid.feature_max_mm:.2f} mm\n"
-                    f"Estimated memory {grid.memory_mb_low:,}-{grid.memory_mb_high:,} MB / "
+                    f"Estimated memory {grid.memory_mb_low:,}-{grid.memory_mb_high:,} MiB / "
                     f"runtime {grid.runtime_class.lower()}"
                 )
                 if grid.auto_coarsened:
@@ -3400,10 +3546,12 @@ class SettingsDialog(wx.Dialog):
             src = metrics.get("max_tj_source")
             suffix = f" ({src})" if src else ""
             lines.append(f"- **Peak Junction (T_j):** {float(metrics['max_tj_c']):.2f} C{suffix}")
+        if metrics.get("final_temp_c") is not None:
+            lines.append(f"- **Final board maximum** {metrics['final_temp_c']:.2f} C")
         if metrics.get("top_peak_c") is not None:
-            lines.append(f"- **Top Peak:** {float(metrics['top_peak_c']):.2f} C")
+            lines.append(f"- **Final top maximum** {float(metrics['top_peak_c']):.2f} C")
         if metrics.get("bottom_peak_c") is not None:
-            lines.append(f"- **Bottom Peak:** {float(metrics['bottom_peak_c']):.2f} C")
+            lines.append(f"- **Final bottom maximum** {float(metrics['bottom_peak_c']):.2f} C")
         if metrics.get("pin_w") is not None:
             lines.append(f"- **Input Power:** {float(metrics['pin_w']):.3f} W")
         if metrics.get("heatsink_temp_c") is not None:
@@ -3497,6 +3645,8 @@ class SettingsDialog(wx.Dialog):
     def set_run_state(self, status, message=""):
         """Render a durable running, cancelled, or failed state."""
         self.last_run_status = str(status or "idle")
+        if getattr(self, "last_report_path", None):
+            self.lbl_result.SetLabel("Previous result · " + self.last_run_status)
         labels = {
             "running": ("Running", "Thermal simulation is in progress..."),
             "cancelled": ("Cancelled", "The simulation was cancelled."),
@@ -3577,6 +3727,7 @@ class SettingsDialog(wx.Dialog):
         """Expose completion summary and actions for a successful run."""
         self.last_report_path = report_path
         self.last_run_dir = run_dir
+        self._completed_settings = self.get_values_with_errors()[0]
         self.last_run_status = "success"
         self.end_inline_progress()
         for tab in getattr(self, "_parameter_tabs", []):
@@ -3603,7 +3754,9 @@ class SettingsDialog(wx.Dialog):
             )
         summary = ["Completed"]
         if max_temp_c is not None:
-            summary.append(f"max {float(max_temp_c):.1f} °C")
+            summary.append(f"peak {float(max_temp_c):.1f} °C")
+            if metrics.get("final_temp_c") is not None:
+                summary.append(f"final {metrics['final_temp_c']:.1f} °C")
         if elapsed_s is not None:
             summary.append(f"{float(elapsed_s):.1f} s")
         label = " / ".join(summary)
@@ -3660,6 +3813,24 @@ class SettingsDialog(wx.Dialog):
         if self.chk_limit_area.GetValue():
             self.geometry_pane.Expand()
         self._refresh_preflight()
+
+    def _profile_mode(self, rows):
+        profile = False
+        for row in rows:
+            try:
+                float(row["power"])
+            except ValueError:
+                profile = True
+                break
+        if profile and not getattr(self, "_profile_active", False):
+            self._before_profile = self.chk_steady_state.GetValue()
+        if profile:
+            self.chk_steady_state.SetValue(False)
+        elif getattr(self, "_profile_active", False):
+            self.chk_steady_state.SetValue(self._before_profile)
+        self._profile_active = profile
+        self.chk_steady_state.Enable(not profile)
+        self._apply_steady_state_controls()
 
     def _apply_steady_state_controls(self):
         """Enable or disable transient-only controls based on steady-state mode."""
@@ -3879,10 +4050,37 @@ class SettingsDialog(wx.Dialog):
             "net_code": 0,
             "total_current_a": 0.0,
             "from_sharing": "equipotential",
-            "to_sharing": "fixed",
+            "to_sharing": "equipotential",
             "from_pads": [],
             "to_pads": [],
         }
+
+    def _flow_pair(self, event):
+        pads = self._selection_descriptors()
+        if len(pads) != 2 or not pads[0].get("net_name") or pads[0]["net_name"] != pads[1].get("net_name"):
+            wx.MessageBox("Select two pads on the same net in KiCad.", "ThermalSim")
+            return
+        self._sync_current_flow_from_fields()
+        flow = self._make_empty_flow()
+        self._append_pads_to_flow_side(flow, "from", pads[:1])
+        self._append_pads_to_flow_side(flow, "to", pads[1:])
+        self.current_flow_index = len(self.current_flows)
+        self.current_flows.append(flow)
+        self._current_flows_edited = True
+        self.chk_current_enabled.SetValue(True)
+        self._render_current_flows()
+        if hasattr(self.flow_total_input, "SetFocus"):
+            self.flow_total_input.SetFocus()
+
+    def _swap_flow(self, event):
+        self._sync_current_flow_from_fields()
+        flow = self._selected_current_flow()
+        if flow:
+            for field in ("pads", "sharing"):
+                a, b = "from_" + field, "to_" + field
+                flow[a], flow[b] = flow[b], flow[a]
+            self._current_flows_edited = True
+            self._render_current_flows()
 
     def _on_flow_new(self, event):
         """Create a new pad-to-pad current flow."""
@@ -3919,6 +4117,8 @@ class SettingsDialog(wx.Dialog):
 
     def _on_current_flow_selected(self, event):
         """Handle current-flow list selection changes."""
+        if getattr(self, "_rendering_flow", False):
+            return
         self._sync_current_flow_from_fields()
         try:
             self.current_flow_index = event.GetIndex()
@@ -4063,7 +4263,7 @@ class SettingsDialog(wx.Dialog):
         try:
             values = [
                 float(part.strip())
-                for part in text.replace(";", ",").split(",")
+                for part in _input_values(text)
                 if part.strip()
             ]
         except ValueError:
@@ -4072,7 +4272,7 @@ class SettingsDialog(wx.Dialog):
                 "ThermalSim",
             )
             return
-        if any(v < 0.0 for v in values):
+        if any(not math.isfinite(v) or v < 0.0 for v in values):
             wx.MessageBox(
                 "Enter non-negative current magnitudes (flow direction is From -> To).",
                 "ThermalSim",
@@ -4108,11 +4308,9 @@ class SettingsDialog(wx.Dialog):
         )
         if dlg.ShowModal() == wx.ID_OK:
             path = dlg.GetPath()
-            current = self.power_input.GetValue().strip()
-            if current:
-                self.power_input.SetValue(current + ", " + path)
-            else:
-                self.power_input.SetValue(path)
+            self.power_input.SetValue(path)
+            if self._selected_power_pad_indices() or len(self.power_pads) == 1:
+                self._on_power_apply_value(event)
         dlg.Destroy()
 
     def _on_browse_output(self, event):
@@ -4175,9 +4373,29 @@ class SettingsDialog(wx.Dialog):
             if hasattr(self, "chk_custom_stackup") and self.chk_custom_stackup.GetValue()
             else ""
         )
+        if getattr(self, "_profile_active", False):
+            power_text += " / transient"
         self.lbl_context.SetLabel(f"{power_text} / {current_text}{stackup_suffix}")
         if hasattr(self, "lbl_heat_summary"):
-            self.lbl_heat_summary.SetLabel(power_text)
+            self.lbl_heat_summary.SetLabel(power_text + self._profile_summary())
+
+    def _profile_summary(self):
+        if not getattr(self, "_profile_active", False):
+            return ""
+        from .pwl_parser import parse_pwl_file
+        for pad in self.power_pads:
+            path = pad["power"]
+            try:
+                float(path)
+                continue
+            except ValueError:
+                pass
+            try:
+                times, watts = parse_pwl_file(path)
+                return f" · {os.path.basename(path)} · {times[-1]:g} s · {max(watts):g} W peak"
+            except (OSError, ValueError, IndexError):
+                return " · Check profile file"
+        return ""
 
     # ------------------------------------------------------------------
     # Power-pad tab helpers
@@ -4313,14 +4531,11 @@ class SettingsDialog(wx.Dialog):
         seen = set()
         total_power = 0.0
         all_numeric = True
-        first_power_str = None
         group_rth = None
         for row in selected_rows:
             if group_rth is None and row.get("rth_jc_k_w") is not None:
                 group_rth = row.get("rth_jc_k_w")
             p_str = str(row.get("power", "")).strip()
-            if first_power_str is None and p_str:
-                first_power_str = p_str
             try:
                 total_power += float(p_str)
             except (TypeError, ValueError):
@@ -4336,11 +4551,18 @@ class SettingsDialog(wx.Dialog):
                     seen.add(ident)
                 members.append(m_norm)
 
-        power_str = f"{total_power:g}" if all_numeric else (first_power_str or "0.0")
+        if not all_numeric or any(row.get("junction_capacity_j_k") for row in selected_rows):
+            wx.MessageBox("Keep profiles and dynamic junctions separate to preserve their time response.", "ThermalSim")
+            return
+        if len({row.get("rth_jc_k_w") for row in selected_rows}) > 1:
+            group_rth = None
+            wx.MessageBox("Different RθJC values are retained for ungrouping. Set a common value on the group to estimate Tj.", "ThermalSim")
+        power_str = str(int(total_power)) if total_power.is_integer() else str(total_power)
         group_raw = {
             "name": default_group_name(members),
             "pads": members,
             "power": power_str,
+            "original_sources": copy.deepcopy(selected_rows),
             "distribution": self._current_power_distribution(),
         }
         if group_rth is not None:
@@ -4372,9 +4594,23 @@ class SettingsDialog(wx.Dialog):
                 changed = True
                 p_str = str(row.get("power", "0.0")).strip()
                 try:
-                    per_pad_str = f"{float(p_str) / float(len(members)):.6g}"
+                    if row.get("junction_capacity_j_k"):
+                        raise ValueError
+                    total = float(p_str)
+                    originals = copy.deepcopy(row.get("original_sources"))
+                    if originals:
+                        old = sum(float(src["power"]) for src in originals)
+                        for src in originals:
+                            if old != total:
+                                src["power"] = str(float(src["power"]) * total / old if old else total / len(originals))
+                            if row.get("rth_jc_k_w") is not None:
+                                src["rth_jc_k_w"] = row["rth_jc_k_w"]
+                        new_list.extend(originals)
+                        continue
+                    per_pad_str = str(total / len(members))
                 except (TypeError, ValueError):
-                    per_pad_str = p_str
+                    wx.MessageBox("Remove the profile or junction capacity before splitting this source.", "ThermalSim")
+                    return
                 for m in members:
                     single_raw = dict(m)
                     single_raw["power"] = per_pad_str
@@ -4389,13 +4625,19 @@ class SettingsDialog(wx.Dialog):
             self._render_power_pads()
 
     def _on_power_apply_rth_jc(self, event):
-        """Apply R_th,jc (or clear when blank) to selected rows or all rows."""
+        """Set RθJC on the selected rows only."""
         ok_rth, rth_jc = self._parse_rth_jc_input()
         if not ok_rth:
             return
         indices = self._selected_power_pad_indices()
+        if not indices and len(self.power_pads) == 1:
+            indices = [0]
         if not indices:
-            indices = list(range(len(self.power_pads)))
+            wx.MessageBox("Select the source rows first.", "ThermalSim")
+            return
+        if not rth_jc and any(self.power_pads[i].get("junction_capacity_j_k") for i in indices):
+            wx.MessageBox("Clear junction capacity first.", "ThermalSim")
+            return
         for idx in indices:
             if 0 <= idx < len(self.power_pads):
                 if rth_jc is not None:
@@ -4436,48 +4678,148 @@ class SettingsDialog(wx.Dialog):
         self._power_pads_edited = True
         self._render_power_pads()
 
-    def _on_power_apply_value(self, event):
-        """Apply the Power W/PWL field to selected rows or all power pads."""
-        value = self.power_input.GetValue().strip()
-        if not value:
+    def _history_buttons(self, box, parent, kind):
+        if not hasattr(self, "_histories"):
+            self._histories = {}
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        buttons = []
+        for i, label in enumerate(("Undo", "Redo")):
+            button = wx.Button(parent, label=label)
+            button.Bind(wx.EVT_BUTTON, lambda event, direction=i: self._restore_table(kind, direction))
+            button.Enable(False)
+            buttons.append(button)
+            row.Add(button, 0, wx.ALL, 2)
+        box.Add(row, 0, wx.EXPAND)
+        self._histories[kind] = ([], [], buttons, [None])
+
+    def _remember_table(self, kind, value, restore=False):
+        undo, redo, buttons, current = self._histories[kind]
+        if current[0] != value:
+            if current[0] is not None and not restore:
+                undo.append(current[0])
+                del undo[:-50]
+                redo.clear()
+            current[0] = copy.deepcopy(value)
+        buttons[0].Enable(bool(undo))
+        buttons[1].Enable(bool(redo))
+
+    def _restore_table(self, kind, direction):
+        undo, redo, _, current = self._histories[kind]
+        source, target = (redo, undo) if direction else (undo, redo)
+        if not source:
             return
+        target.append(current[0])
+        value = source.pop()
+        self._remember_table(kind, value, restore=True)
+        if kind == "power":
+            self.power_pads = value
+            self._power_pads_edited = True
+            self._render_power_pads()
+        else:
+            self.current_flows, enabled = value
+            self.chk_current_enabled.SetValue(enabled)
+            self._current_flows_edited = True
+            self._render_current_flows()
+
+    def _power_edits(self, all_rows=False):
+        values = _input_values(self.power_input.GetValue())
         indices = self._selected_power_pad_indices()
-        list_values = [part.strip() for part in value.split(",") if part.strip()]
-        if not indices and len(list_values) > 1:
-            self._on_power_apply_list(event)
-            return
-        if not indices:
+        if all_rows or len(self.power_pads) == 1 or (not indices and len(values) > 1):
             indices = list(range(len(self.power_pads)))
-        for idx in indices:
-            if 0 <= idx < len(self.power_pads):
-                self.power_pads[idx]['power'] = value
+        if not indices:
+            raise ValueError("Select source rows or choose All rows.")
+        if len(values) == 1:
+            values *= len(indices)
+        if len(values) != len(indices):
+            raise ValueError(f"Enter one value or {len(indices)} values separated by semicolons.")
+        return list(zip(indices, values))
+
+    def _commit_power_on_exit(self, event):
+        event.Skip()
+        if self.power_input.GetValue() == getattr(self, "_power_input_applied", ""):
+            return
+        try:
+            self._power_edits()
+        except ValueError:
+            return  # Keep a pending value for adding pads or explicitly choosing All rows.
+        self._on_power_apply_value(event)
+
+    def _on_power_apply_value(self, event, all_rows=False):
+        try:
+            edits = self._power_edits(all_rows)
+        except ValueError as exc:
+            wx.MessageBox(str(exc), "ThermalSim")
+            return
+        for idx, value in edits:
+            self.power_pads[idx]["power"] = value
         self._power_pads_edited = True
         self._render_power_pads()
 
     def _on_power_apply_list(self, event):
-        """Apply comma-separated power values to all power pads in table order."""
-        text = self.power_input.GetValue().strip()
-        if not text:
-            return
-        values = [part.strip() for part in text.split(",") if part.strip()]
-        if not values:
-            return
-        if not self.power_pads:
-            return
-        if len(values) == 1:
-            for pad in self.power_pads:
-                pad['power'] = values[0]
-        elif len(values) == len(self.power_pads):
-            for idx, value in enumerate(values):
-                self.power_pads[idx]['power'] = value
+        self._on_power_apply_value(event, all_rows=True)
+
+    def _edit_cell(self, event):
+        table = self.power_pad_list
+        # GTK HitTest omits the header height, whereas GetSubItemRect
+        # and the mouse event both use physical window coordinates.
+        first = table.GetTopItem()
+        end = min(table.GetItemCount(), first + table.GetCountPerPage() + 2)
+        rect = wx.Rect()
+        for idx in range(max(first, 0), end):
+            for col, field in ((3, "power"), (4, "rth_jc_k_w")):
+                if table.GetSubItemRect(idx, col, rect) and rect.Contains(event.GetPosition()):
+                    break
+            else:
+                continue
+            break
         else:
-            wx.MessageBox(
-                f"Power list has {len(values)} values, but the table has {len(self.power_pads)} pads.",
-                "ThermalSim"
-            )
+            event.Skip()
             return
-        self._power_pads_edited = True
-        self._render_power_pads()
+        row = self.power_pads[idx]
+        raw = row.get(field)
+        parent = table.GetParent()
+        pos = parent.ScreenToClient(table.ClientToScreen(rect.GetPosition()))
+        editor = wx.TextCtrl(parent, value="" if raw is None else str(raw),
+                             pos=pos, size=rect.GetSize(), style=wx.TE_PROCESS_ENTER)
+        editor.Raise()
+        done = False
+
+        def finish(evt):
+            nonlocal done
+            if done:
+                return
+            done = True
+            text = editor.GetValue().strip()
+            editor.Destroy()
+            try:
+                if field == "power":
+                    if not text:
+                        raise ValueError("Enter watts or a PWL file.")
+                    row[field] = _decimal(text)
+                else:
+                    value = parse_optional_rth_jc(text)
+                    if not value and row.get("junction_capacity_j_k"):
+                        raise ValueError("Clear junction capacity first.")
+                    row[field] = value
+            except ValueError as exc:
+                wx.CallAfter(wx.MessageBox, str(exc), "ThermalSim")
+                return
+            self._power_pads_edited = True
+            self._render_power_pads()
+
+        def key(evt):
+            nonlocal done
+            if evt.GetKeyCode() == wx.WXK_ESCAPE:
+                done = True
+                editor.Destroy()
+            else:
+                evt.Skip()
+
+        editor.Bind(wx.EVT_TEXT_ENTER, finish)
+        editor.Bind(wx.EVT_KILL_FOCUS, finish)
+        editor.Bind(wx.EVT_KEY_DOWN, key)
+        editor.SetFocus()
+        editor.SelectAll()
 
     def _on_power_edit_row(self, event):
         """Edit a heat-source name, power/PWL, split mode, and optional R_th,jc."""
@@ -4501,7 +4843,14 @@ class SettingsDialog(wx.Dialog):
 
     def _render_power_pads(self):
         """Refresh the manual power-pad table."""
+        old = self._histories["power"][3][0] or []
+        def identity(row):
+            return tuple(m.get("pad_key") or m["name"] for m in row.get("pads") or [row])
+        selected = {identity(old[i]) for i in self._selected_power_pad_indices() if i < len(old)}
         self.power_pads = prepare_power_pads(self.power_pads, self.power_input.GetValue())
+        self._remember_table("power", self.power_pads)
+        self._power_input_applied = self.power_input.GetValue()
+        self._profile_mode(self.power_pads)
         try:
             self.power_pad_list.DeleteAllItems()
             for row_idx, pad in enumerate(self.power_pads):
@@ -4523,6 +4872,8 @@ class SettingsDialog(wx.Dialog):
                 self.power_pad_list.InsertItem(row_idx, values[0])
                 for col_idx, value in enumerate(values[1:], start=1):
                     self.power_pad_list.SetItem(row_idx, col_idx, value)
+                if identity(pad) in selected:
+                    self.power_pad_list.Select(row_idx)
         except Exception:
             pass
         if hasattr(self, "lbl_context"):
@@ -4591,8 +4942,10 @@ class SettingsDialog(wx.Dialog):
     def _render_current_flows(self):
         """Refresh the Current Flows table, balance status, and flow editor."""
         self.current_flows = prepare_current_flows(self.current_flows)
+        self._remember_table("flow", (self.current_flows, self.chk_current_enabled.GetValue()))
         if self.current_flows and not (0 <= self.current_flow_index < len(self.current_flows)):
             self.current_flow_index = 0
+        self._rendering_flow = True
         try:
             self.current_flow_list.DeleteAllItems()
             for row_idx, flow in enumerate(self.current_flows):
@@ -4612,9 +4965,8 @@ class SettingsDialog(wx.Dialog):
                 self.current_flow_list.SetItem(row_idx, 3, f"{total_a:.6g} A")
             if 0 <= self.current_flow_index < len(self.current_flows):
                 self.current_flow_list.Select(self.current_flow_index)
-        except Exception:
-            pass
-
+        finally:
+            self._rendering_flow = False
         lines = _format_flow_balance_lines(self.current_flows)
         _, warnings = validate_current_flows(self.current_flows)
         for warning in warnings:
@@ -4749,16 +5101,11 @@ class SettingsDialog(wx.Dialog):
         power_pads = []
         power_str = self.power_input.GetValue()
         try:
-            if not self._power_pads_edited:
-                legacy_pads = []
-                for pad in (self.power_pads or self.initial_power_pads):
-                    item = dict(pad)
-                    item.pop('power', None)
-                    item.pop('power_str', None)
-                    item.pop('power_w', None)
-                    legacy_pads.append(item)
-                self.power_pads = prepare_power_pads(legacy_pads, power_str)
             power_pads = prepare_power_pads(self.power_pads, power_str)
+            if power_pads and power_str != getattr(self, "_power_input_applied", power_str):
+                for i, value in self._power_edits():
+                    power_pads[i]["power"] = value
+            self._profile_mode(power_pads)
             power_str = power_pads_to_power_str(power_pads, power_str)
         except ValueError as exc:
             errors.append(f"Heat Sources: {exc}")
@@ -4983,6 +5330,17 @@ class SettingsDialog(wx.Dialog):
                 except (TypeError, ValueError):
                     stackup_gaps_um.append(200.0)
 
+        materials = {}
+        for key, ctrl in self.material_inputs.items():
+            value = _decimal(ctrl.GetValue())
+            if value:
+                try:
+                    number = float(value)
+                    if number <= 0 or not math.isfinite(number):
+                        raise ValueError
+                    materials[key] = number
+                except ValueError:
+                    errors.append(f"Stackup → {key} must be a positive finite number.")
         self._last_validation_errors = list(errors)
         if errors:
             return None, errors
@@ -4992,6 +5350,7 @@ class SettingsDialog(wx.Dialog):
             'power_pads': power_pads,
             'time': time_val,
             'steady_state': steady_state,
+            'materials': materials,
             'amb': amb_val,
             'thick': thick_val,
             'res': res_val,
@@ -5054,6 +5413,13 @@ class SettingsDialog(wx.Dialog):
             Dictionary of default values to apply.
         """
         try:
+            self._profile_active = False
+            for key, ctrl in self.material_inputs.items():
+                ctrl.SetValue(str((defaults.get("materials") or {}).get(key, "")))
+            for undo, redo, buttons, current in self._histories.values():
+                undo.clear()
+                redo.clear()
+                current[0] = None
             self.power_input.SetValue(
                 str(defaults.get('power_str', self.power_input.GetValue()))
             )

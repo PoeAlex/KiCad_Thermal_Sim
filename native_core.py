@@ -1966,6 +1966,44 @@ HAS_NATIVE_ZLINE = bool(NATIVE_CORE is not None and NATIVE_CORE.has_zline)
 HAS_NATIVE_CSR = bool(NATIVE_CORE is not None and NATIVE_CORE.has_csr)
 
 
+# Optional extensions. Older bundled libraries continue to use NumPy or
+# the existing separate PCG kernels.
+_f64_in = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS,ALIGNED")
+_f32_in = np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS,ALIGNED")
+_f64_out = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS,ALIGNED,WRITEABLE")
+_mask_out = np.ctypeslib.ndpointer(np.bool_, flags="C_CONTIGUOUS,WRITEABLE")
+_library = getattr(NATIVE_CORE, "library", None)
+_direction_fn = getattr(_library, "thermalsim_pcg_direction_f32", None)
+if _direction_fn is not None:
+    _direction_fn.argtypes = [ctypes.c_int64, _f32_in, _f64_in, _f64_out, ctypes.c_double]
+    _direction_fn.restype = ctypes.c_double
+_polygon_fn = getattr(_library, "thermalsim_fill_polygon", None)
+if _polygon_fn is not None:
+    _polygon_fn.argtypes = [ctypes.c_int, ctypes.c_int, _f64_in, _f64_in,
+                            ctypes.c_int, _f64_in, _mask_out, ctypes.c_int]
+    _polygon_fn.restype = ctypes.c_int
+
+HAS_NATIVE_DIRECTION = _direction_fn is not None
+
+
+def pcg_direction_native(correction, residual, direction, previous):
+    """Update a PCG direction from the float32 multigrid result in place."""
+    if correction.size != residual.size or direction.size != residual.size:
+        raise ValueError("PCG vectors have different sizes")
+    return _direction_fn(residual.size, correction, residual, direction, previous)
+
+
+def fill_polygon_native(target, xs, ys, vertices, value):
+    """Try the active-edge scan converter on a contiguous boolean subimage."""
+    if (_polygon_fn is None or target.dtype != np.bool_ or not target.flags.c_contiguous
+            or target.shape != (len(ys), len(xs)) or vertices.shape != (len(vertices), 2)
+            or max(len(ys), len(xs), len(vertices)) >= 2**31
+            or not np.isfinite(vertices).all()):
+        return False
+    return _polygon_fn(len(ys), len(xs), _as_contiguous_f64(xs), _as_contiguous_f64(ys),
+                       len(vertices), _as_contiguous_f64(vertices), target, bool(value)) == 0
+
+
 def clear_native_scratch() -> None:
     """Release any thread-local native scratch buffers held on the current thread."""
     if NATIVE_CORE is not None:

@@ -1869,3 +1869,29 @@ class TestV049GeometryFixes:
             settings={"ignore_traces": True, "ignore_polygons": False, "use_heatsink": False},
         )
         assert not np.any(state.copper_mask)
+
+def test_native_scanline_matches_numpy_on_strips_and_holes(monkeypatch):
+    from ThermalSim import native_core
+
+    if native_core._polygon_fn is None:
+        pytest.skip("Requires native polygon rasterizer")
+    rng = np.random.default_rng(101)
+    xs = np.arange(-70, 90, dtype=np.int64)
+    ys = np.arange(-60, 75, dtype=np.float64) * .75
+    rings = [
+        np.array([[-80, -70], [60, -50], [60, 50], [0, 40], [-80, 40], [-80, -70]]),
+        np.array([[-11, -9], [9, -9], [9, 0], [9, 9], [-11, 9]]),
+        rng.integers(-60, 60, (179, 2)),
+    ]
+
+    def fill():
+        mask = np.zeros((ys.size, xs.size), dtype=bool)
+        for start in range(0, ys.size, 19):
+            for i, ring in enumerate(rings):
+                _scanline_fill_polygon(mask[start:start+19], xs, ys, ring,
+                                       value=i != 1, row_offset=start)
+        return mask
+
+    actual = fill()
+    monkeypatch.setattr(native_core, "_polygon_fn", None)
+    np.testing.assert_array_equal(actual, fill())

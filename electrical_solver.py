@@ -586,6 +586,7 @@ class ElectricalConfig:
     ambient_c: float = 20.0
     gap_m: Optional[Any] = None
     equipotential_pads: bool = True
+    board_mask: Optional[np.ndarray] = None
 
 
 def _effective_rho_cu(config: ElectricalConfig) -> float:
@@ -969,6 +970,30 @@ def solve_electrical_heating(
                 f"sum(I)={total:.9g} A, tolerance={tol:.3g} A."
             )
 
+    # Copper pixels can meet across a real gap. Check native connectivity
+    # before discretization, joining islands only through explicit external buses.
+    if prepared_bundle is None and hasattr(board, "GetConnectivity"):
+        graph = board.GetConnectivity()
+        for key in relevant_nets:
+            groups = [[term.pad] for term in terms_by_net.get(key, [])]
+            groups += [[pad for pad, _ in bus.pads] for bus in buses_by_net.get(key, [])]
+            def uid(pad):
+                return pad.m_Uuid.AsString()
+            if not groups or not groups[0]:
+                continue
+            seen = set()
+            pending = [groups[0][0]]
+            while pending:
+                pad = pending.pop()
+                if uid(pad) in seen:
+                    continue
+                seen.add(uid(pad))
+                seen.update(uid(item) for item in graph.GetConnectedItems(pad))
+                for group in groups:
+                    if any(uid(p) in seen for p in group):
+                        pending.extend(p for p in group if uid(p) not in seen)
+            if any(uid(p) not in seen for group in groups for p in group):
+                errors.append(f"Net {net_display[key]}: current pads are not electrically connected in KiCad. Check gaps or refill zones.")
     if errors:
         return ElectricalResult(q_total, summaries, warnings, errors)
 
@@ -1004,6 +1029,9 @@ def solve_electrical_heating(
             cancel_check=cancel_check,
             compute_via_conductance=True,
         )
+        if config.board_mask is not None:
+            for mask in net_masks.values():
+                mask &= config.board_mask
         bundle = ElectricalGeometryBundle(
             net_masks=net_masks,
             via_masks=via_masks,

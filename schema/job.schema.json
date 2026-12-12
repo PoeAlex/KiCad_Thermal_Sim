@@ -48,6 +48,7 @@
                 "default": "area",
                 "description": "Power split across pads in a multi-pad heat source: 'area' (uniform heat flux W/mm^2) or 'equal' (equal power per pad)."
               },
+              "junction_capacity_j_k": {"type": "number", "minimum": 0},
               "rth_jc_k_w": {
                 "type": ["number", "null"],
                 "minimum": 0,
@@ -460,6 +461,40 @@
       "type": "boolean",
       "default": false,
       "description": "Automatically refill unfilled copper zones in memory via pcbnew.ZONE_FILLER before simulating."
+    },
+    "materials": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "k_cu": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "k_fr4_xy": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "k_fr4_z": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "rho_cu": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "rho_fr4": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "cp_cu": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "cp_fr4": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
     },
     "compute_self_rth": {
       "type": "boolean",
