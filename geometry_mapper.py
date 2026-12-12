@@ -13,6 +13,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import numpy as np
 import pcbnew
 
+from .native_core import fill_polygon_native
+
 
 class GeometryCancelledError(RuntimeError):
     """Raised when geometry mapping or rasterization is cancelled."""
@@ -1429,6 +1431,10 @@ def _scanline_fill_polygon(target, x_vals, y_vals, vertices, value=True, row_off
         int(np.searchsorted(y_vals, y_max, side="right")),
     )
     if r_start >= r_end:
+        return
+
+    if fill_polygon_native(target[r_start-row_offset:r_end-row_offset], x_vals,
+                           y_vals[r_start:r_end], verts, value):
         return
 
     x0 = verts[:, 0]

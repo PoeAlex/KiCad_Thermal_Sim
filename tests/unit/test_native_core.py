@@ -1866,3 +1866,22 @@ def test_compiled_csr_galerkin_coarsen_f32_matches_dense_rap(
         lhs = float(np.dot(y.astype(np.float32).astype(np.float64), cz.astype(np.float64)))
         rhs_val = float(np.dot(pz.astype(np.float64), apy.astype(np.float64)))
         np.testing.assert_allclose(lhs, rhs_val, rtol=1e-4, atol=1e-4)
+
+@pytest.mark.skipif(not native_core.HAS_NATIVE_DIRECTION, reason="Requires native PCG direction")
+@pytest.mark.parametrize("size", [13, 262147])
+def test_multigrid_direction_matches_two_pass_reference(size):
+    rng = np.random.default_rng(130)
+    correction = rng.standard_normal(size).astype(np.float32)
+    residual = rng.standard_normal(size) + correction
+    direction = np.full(size, np.nan)
+    expected = float(residual @ correction.astype(np.float64))
+    first = native_core.pcg_direction_native(correction, residual, direction, 0.)
+    assert first == pytest.approx(expected, rel=1e-12)
+    np.testing.assert_array_equal(direction, correction)
+    old = direction.copy()
+    correction *= 2.
+    second = native_core.pcg_direction_native(correction, residual, direction, first)
+    assert second == pytest.approx(2.*expected, rel=1e-12)
+    np.testing.assert_allclose(direction, correction + old*(second/first), rtol=1e-14)
+    with pytest.raises(ValueError):
+        native_core.pcg_direction_native(correction[:-1], residual, direction, first)

@@ -19,7 +19,9 @@ from typing import List, Dict, Any, Optional, Callable, Sequence, Tuple
 import numpy as np
 
 from .indexed_grid import IndexedGrid
-from .native_core import HAS_NATIVE_CORE, apply_structured_native
+from .native_core import (
+    HAS_NATIVE_CORE, HAS_NATIVE_DIRECTION, apply_structured_native, pcg_direction_native,
+)
 
 try:
     from .native_core import HAS_NATIVE_MG
@@ -691,6 +693,28 @@ def _coarsen_structured_operator(
     )
 
 
+def _adjust_multigrid_spacing(coarse):
+    """Approximate the doubled in-plane spacing on a PCG auxiliary grid.
+
+    Piecewise-constant Galerkin aggregation sums the crossing face widths.
+    For a smooth temperature field the coarse cell centres are also twice
+    as far apart. Account for that distance once per level, leaving all
+    through-plane and surface terms intact. Rebuild the diagonal from
+    positive terms so high copper contrast cannot cause cancellation.
+    """
+    coarse.gx *= .5
+    coarse.gy *= .5
+    diag = coarse.stiffness_diag.reshape(coarse.layer_count, coarse.rows, coarse.cols)
+    diag[:] = coarse.boundary_diag.reshape(diag.shape)
+    diag[:, :, :-1] += coarse.gx
+    diag[:, :, 1:] += coarse.gx
+    diag[:, :-1] += coarse.gy
+    diag[:, 1:] += coarse.gy
+    if coarse.gz.size:
+        diag[:-1] += coarse.gz
+        diag[1:] += coarse.gz
+
+
 def _assemble_structured_dense(
     operator: "StructuredThermalOperator",
     scaled_capacity: np.ndarray,
@@ -1060,6 +1084,12 @@ class _BaseGeometricMultigrid:
         self._cycle(0)
         np.copyto(out, self._x_bufs[0])
         return out
+
+    def solve_direction(self, rhs, direction, previous):
+        """Use the V-cycle workspace directly without writing a float64 copy."""
+        residual = self._prepare_rhs(rhs, out=direction)
+        self._cycle(0)
+        return pcg_direction_native(self._x_bufs[0], residual, direction, previous)
 
     def solve_into_and_dot(self, rhs_f64: np.ndarray, out_f64: np.ndarray) -> float:
         """Apply one V-cycle into ``out_f64`` and return ``dot(rhs_f64, out_f64)``."""
@@ -1449,6 +1479,7 @@ class StructuredThermalOperator:
             if current.rows <= 2 and current.cols <= 2:
                 break
             current = _coarsen_structured_operator(current, dtype=np.float32)
+            _adjust_multigrid_spacing(current)
             levels.append(current)
         self._coarse_operators = levels
         return levels
@@ -1511,6 +1542,8 @@ class StructuredThermalOperator:
             dtype=np.float64,
             solve_into=multigrid.solve_into,
         )
+        if HAS_NATIVE_DIRECTION and HAS_NATIVE_PCG:
+            preconditioner._solve_direction = multigrid.solve_direction
         preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
         preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
         preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
@@ -2189,6 +2222,7 @@ class _CompactBase:
             boundary_diag=np.ascontiguousarray(boundary_c, dtype=np.float32),
             stiffness_diag=np.ascontiguousarray(stiffness_diag_c, dtype=np.float32),
         )
+        _adjust_multigrid_spacing(level1_op)
         coarse_levels = [level1_op]
         current = level1_op
         for _ in range(1, max_levels - 1):
@@ -2197,6 +2231,7 @@ class _CompactBase:
             if current.rows <= 2 and current.cols <= 2:
                 break
             current = _coarsen_structured_operator(current, dtype=np.float32)
+            _adjust_multigrid_spacing(current)
             coarse_levels.append(current)
 
         self._coarse_operators = (
@@ -2282,6 +2317,8 @@ class _CompactBase:
         )
         # A caller may retain the preconditioner after dropping the matvec.
         preconditioner._owner = self
+        if HAS_NATIVE_DIRECTION and HAS_NATIVE_PCG:
+            preconditioner._solve_direction = multigrid.solve_direction
         preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
         preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
         preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
@@ -3121,6 +3158,7 @@ def _solve_pcg(
     apply_a_and_dot = getattr(operator, "_matvec_into_and_dot", None)
     solve_into = getattr(preconditioner, "_solve_into", None)
     apply_m_and_dot = getattr(preconditioner, "_solve_into_and_dot", None)
+    solve_direction = getattr(preconditioner, "_solve_direction", None)
 
     def apply_a(vec, dst):
         if matvec_into is not None:
@@ -3158,26 +3196,29 @@ def _solve_pcg(
 
         rz_old = 0.0
         for it in range(limit):
-            if apply_m_and_dot is not None:
-                rz_new = float(apply_m_and_dot(r, z))
+            if solve_direction is not None:
+                rz_new = solve_direction(r, p, rz_old)
             else:
-                apply_m(r, z)
-                rz_new = _dot_f64(r, z)
+                if apply_m_and_dot is not None:
+                    rz_new = float(apply_m_and_dot(r, z))
+                else:
+                    apply_m(r, z)
+                    rz_new = _dot_f64(r, z)
+                if it == 0:
+                    np.copyto(p, z)
+                else:
+                    beta = rz_new / rz_old
+                    if not (
+                        HAS_NATIVE_PCG
+                        and pcg_update_p_native is not None
+                        and pcg_update_p_native(p, z, beta)
+                    ):
+                        np.multiply(p, beta, out=p)
+                        np.add(p, z, out=p)
             if rz_new < 0.0:
                 raise RuntimeError("PCG failed with solver status -1.")
             if rz_new == 0.0:
                 break
-            if it == 0:
-                np.copyto(p, z)
-            else:
-                beta = rz_new / rz_old
-                if not (
-                    HAS_NATIVE_PCG
-                    and pcg_update_p_native is not None
-                    and pcg_update_p_native(p, z, beta)
-                ):
-                    np.multiply(p, beta, out=p)
-                    np.add(p, z, out=p)
 
             if apply_a_and_dot is not None:
                 p_ap = float(apply_a_and_dot(p, ap))
@@ -4152,15 +4193,17 @@ def run_steady_state_matrix_free(
             else:
                 r_hs = 0.0
             fmg_fn = getattr(steady_preconditioner, "_fmg_initial_guess", None)
+            # PCG initializes p on its first step. Reuse it for the initial
+            # guess so the direct float32 update can leave z uncommitted.
             if fmg_fn is not None:
                 matvec_into = getattr(steady_operator, "_matvec_into", None)
                 if matvec_into is not None:
-                    matvec_into(sol_buf, z_buf)
+                    matvec_into(sol_buf, p_buf)
                 else:
-                    np.copyto(z_buf, steady_operator.matvec(sol_buf))
-                np.subtract(rhs, z_buf, out=z_buf)
-                fmg_fn(z_buf, z_buf)
-                np.add(sol_buf, z_buf, out=sol_buf)
+                    np.copyto(p_buf, steady_operator.matvec(sol_buf))
+                np.subtract(rhs, p_buf, out=p_buf)
+                fmg_fn(p_buf, p_buf)
+                np.add(sol_buf, p_buf, out=sol_buf)
             main_iter_cb = _make_pcg_callback(
                 45 if hs_active else 0, 99, "Solving steady-state"
             )

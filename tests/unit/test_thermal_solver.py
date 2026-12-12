@@ -1318,6 +1318,49 @@ class TestStructuredMultigridPreconditioner:
         expected = P.T @ K_fine.toarray() @ P
         np.testing.assert_allclose(K_coarse, expected, rtol=1e-12, atol=1e-12)
 
+    def test_multigrid_spacing_only_changes_auxiliary_planes(self):
+        args, _, _ = self._build_pcb_problem(layers=3, rows=65, cols=68)
+        op, _, _, _ = build_structured_operator(*args)
+        x = np.random.default_rng(42).standard_normal(op.shape[0])
+        before = op.dot(x)
+        levels = op._get_multigrid_operators()
+        assert len(levels) >= 3
+        for fine, coarse in zip(levels, levels[1:]):
+            exact = _coarsen_structured_operator(fine, dtype=np.float32)
+            np.testing.assert_array_equal(coarse.gx, .5 * exact.gx)
+            np.testing.assert_array_equal(coarse.gy, .5 * exact.gy)
+            np.testing.assert_array_equal(coarse.gz, exact.gz)
+            np.testing.assert_array_equal(coarse.boundary_diag, exact.boundary_diag)
+            diagonal = coarse.boundary_diag.reshape(coarse.layer_count, coarse.rows,
+                                                     coarse.cols).astype(np.float64)
+            diagonal[:, :, :-1] += coarse.gx
+            diagonal[:, :, 1:] += coarse.gx
+            diagonal[:, :-1] += coarse.gy
+            diagonal[:, 1:] += coarse.gy
+            diagonal[:-1] += coarse.gz
+            diagonal[1:] += coarse.gz
+            np.testing.assert_allclose(coarse.stiffness_diag, diagonal.ravel(), rtol=5e-7)
+        np.testing.assert_array_equal(op.dot(x), before)
+
+    @pytest.mark.skipif(not thermal_solver.HAS_NATIVE_ZLINE, reason="Native line smoother required")
+    def test_coarse_spacing_reduces_steady_iterations_at_same_residual(self, monkeypatch):
+        args, cap, power = self._build_pcb_problem(layers=3, rows=127, cols=129)
+
+        def solve():
+            op, b, _, _ = build_structured_operator(*args)
+            rhs = b + power
+            mat, pre = op.implicit_linear_operator(cap, 0.)
+            x, count, _, _ = _solve_pcg(mat, pre, rhs, np.full(rhs.size, 25.),
+                                       relative_tolerance=1e-8, maxiter=250)
+            assert np.linalg.norm(op.dot(x)-rhs) <= 1.01e-8*np.linalg.norm(rhs)
+            return x, count
+
+        new, iterations = solve()
+        monkeypatch.setattr(thermal_solver, "_adjust_multigrid_spacing", lambda op: None)
+        old, reference = solve()
+        assert iterations < reference
+        np.testing.assert_allclose(new, old, rtol=0., atol=1e-4)
+
     def test_multigrid_preconditioner_is_spd_and_beats_jacobi(self):
         """MG V-cycle is SPD, uses far fewer PCG iterations than Jacobi, and matches direct solve."""
         args, capacity, power = self._build_pcb_problem(layers=2, rows=64, cols=64)

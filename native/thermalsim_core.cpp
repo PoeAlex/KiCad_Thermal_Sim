@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <vector>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -3555,5 +3556,94 @@ THERMALSIM_EXPORT void thermalsim_indexed_smooth(
                 }
             }
         }
+    }
+}
+
+// Use the V-cycle's float workspace directly. Accumulation and the search
+// direction stay in double precision. A zero previous product starts PCG.
+THERMALSIM_EXPORT double thermalsim_pcg_direction_f32(
+    std::int64_t n, const float* correction, const double* residual,
+    double* direction, double previous) {
+    double product = 0.0;
+#if defined(_OPENMP)
+    const int nt = choose_vec_num_threads(n);
+    #pragma omp parallel if(nt > 1) num_threads(nt)
+#endif
+    {
+#if defined(_OPENMP)
+        #pragma omp for schedule(static) reduction(+:product)
+#endif
+        for (std::int64_t i = 0; i < n; ++i)
+            product += residual[i] * static_cast<double>(correction[i]);
+
+        // The implicit barrier above completes the reduction before beta is read.
+        if (previous == 0.0) {
+#if defined(_OPENMP)
+            #pragma omp for schedule(static)
+#endif
+            for (std::int64_t i = 0; i < n; ++i)
+                direction[i] = correction[i];
+        } else {
+            const double beta = product / previous;
+#if defined(_OPENMP)
+            #pragma omp for schedule(static)
+#endif
+            for (std::int64_t i = 0; i < n; ++i)
+                direction[i] = static_cast<double>(correction[i]) + beta * direction[i];
+        }
+    }
+    return product;
+}
+
+// Rasterize one ring at the given cell centres. The half-open y interval
+// counts vertices only once. Both ends of each horizontal span are included.
+THERMALSIM_EXPORT int thermalsim_fill_polygon(
+    int rows, int cols, const double* xs, const double* ys,
+    int count, const double* points, uint8_t* mask, int value) {
+    if (rows <= 0 || cols <= 0 || count < 3 || !xs || !ys || !points || !mask)
+        return 1;
+    struct Edge { double x, y, dx, dy, low, high; };
+    try {
+        std::vector<Edge> edges;
+        edges.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            const double* a = points + size_t(i)*2;
+            const double* b = (i+1 == count) ? points : a+2;
+            if (a[1] == b[1]) continue;
+            const double low = std::min(a[1], b[1]);
+            const double high = std::max(a[1], b[1]);
+            if (low <= ys[rows-1] && high > ys[0])
+                edges.push_back({a[0], a[1], b[0]-a[0], b[1]-a[1], low, high});
+        }
+        std::sort(edges.begin(), edges.end(),
+                  [](const Edge& a, const Edge& b) { return a.low < b.low; });
+        std::vector<const Edge*> active;
+        std::vector<double> crossings;
+        active.reserve(edges.size());
+        crossings.reserve(edges.size());
+        size_t next = 0;
+        for (int r = 0; r < rows; ++r) {
+            const double y = ys[r];
+            while (next < edges.size() && edges[next].low <= y)
+                active.push_back(&edges[next++]);
+            crossings.clear();
+            size_t kept = 0;
+            for (const Edge* edge : active) {
+                if (y >= edge->high) continue;
+                active[kept++] = edge;
+                crossings.push_back(edge->x + (y-edge->y)*edge->dx/edge->dy);
+            }
+            active.resize(kept);
+            std::sort(crossings.begin(), crossings.end());
+            auto* row = mask + size_t(r)*cols;
+            for (size_t j = 1; j < crossings.size(); j += 2) {
+                const auto* lo = std::lower_bound(xs, xs+cols, crossings[j-1]);
+                const auto* hi = std::upper_bound(lo, xs+cols, crossings[j]);
+                std::fill(row+(lo-xs), row+(hi-xs), static_cast<uint8_t>(value));
+            }
+        }
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return 1;
     }
 }
