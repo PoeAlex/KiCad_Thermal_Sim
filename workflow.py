@@ -13,6 +13,40 @@ import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def available_memory_mib():
+    """Best-effort system-wide available RAM on Linux and Windows."""
+    try:
+        if os.name == "nt":
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("remaining", ctypes.c_uint64 * 5),
+                ]
+
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.available // (1024**2)
+        elif sys.platform.startswith("linux"):
+            with open("/proc/meminfo", encoding="ascii") as info:
+                for line in info:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) // 1024
+    except (OSError, ValueError, AttributeError, IndexError):
+        pass
+    return None
+
+
+def memory_pressure_warning(upper_mib):
+    """Warn without blocking the run or silently changing the requested grid."""
+    available = available_memory_mib()
+    if available is not None and upper_mib > .8 * available:
+        return (f"Simulation may need {upper_mib:,} MiB. About {available:,} MiB RAM "
+                "is currently available. Consider a coarser grid or a smaller area.")
+    return None
+
+
 def get_process_memory_mb(peak=False):
     """Return current or peak process working set in MiB when supported."""
     if os.name == "nt":

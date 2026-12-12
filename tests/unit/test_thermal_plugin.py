@@ -2833,6 +2833,8 @@ class TestV048PluginWiringAndSnapshot:
             return state
 
         captured_state = {}
+        # Legacy native libraries lack indexed kernels and must preserve 3D vias.
+        monkeypatch.setattr(plugin_mod, "INDEXED_AVAILABLE", False)
         monkeypatch.setattr(plugin_mod, "build_geometry_state", make_3d_state)
 
         calls = {"structured": 0, "compact": 0}

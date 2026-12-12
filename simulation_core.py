@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pcbnew
 
+from .indexed_grid import INDEXED_AVAILABLE
 from .capabilities import HAS_NATIVE_COMPACT, HAS_NATIVE_MG
 from .electrical_solver import (
     CurrentTerminal,
@@ -222,7 +223,19 @@ def estimate_solver_cost(
         return (nodes * mb_per_million + 999_999) // 1_000_000
 
     current_enabled = bool(settings.get("current_enabled", False))
-    if compact_enabled and mg_enabled and not settings.get("materials") and not settings.get("_outline_grid"):
+    detailed = bool(settings.get("materials") or settings.get("_outline_grid"))
+    transient = not settings.get("steady_state", True)
+    indexed = detailed and INDEXED_AVAILABLE and mg_enabled and compact_enabled
+    if indexed:
+        # Estimated additional working set. Includes strip assembly and geometry.
+        # Very irregular stackups may still require an uncompressed operator.
+        low, high = (75, 120) if transient else (48, 85)
+        if current_enabled:
+            low, high = low + 30, high + 65
+        memory_low = _ceil_mb(low)
+        memory_high = max(12, _ceil_mb(high))
+        thresholds = (2_000_000, 8_000_000, 20_000_000)
+    elif compact_enabled and mg_enabled and not detailed:
         # Calibrated against real-world v0.5.5 measurements:
         # - Thermal-only 93.7M nodes -> 5.0 GiB Peak RSS (~54 MB/M)
         # - Coupled Current Heating 21.1M nodes -> 1.79 GiB Peak RSS (~87 MB/M)
@@ -241,6 +254,10 @@ def estimate_solver_cost(
         memory_low = _ceil_mb(140 if current_enabled else 110)
         memory_high = _ceil_mb(235 if current_enabled else 190)
         thresholds = (500_000, 2_000_000, 7_000_000)
+
+    if transient and not indexed:
+        memory_low += _ceil_mb(24)
+        memory_high += _ceil_mb(40)
 
     if nodes < thresholds[0]:
         runtime = "Fast"
@@ -274,7 +291,7 @@ def format_memory_error_message(
     lines = [
         f"Out of memory while simulating {nodes_val:,} nodes "
         f"({int(layer_count)} layers x {int(rows)} x {int(cols)}).",
-        f"Estimated peak memory/commit requirement: ~{est_gib:.1f} GiB ({est_mb:,} MB).",
+        f"Estimated peak memory/commit requirement: ~{est_gib:.1f} GiB ({est_mb:,} MiB).",
     ]
     if exc is not None:
         detail = str(exc).strip()

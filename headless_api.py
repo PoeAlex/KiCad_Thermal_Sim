@@ -22,6 +22,8 @@ import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from .workflow import memory_pressure_warning
+from .indexed_grid import INDEXED_AVAILABLE, build_indexed_operator, build_compressed_system
 from .simulation_core import physical_grid, correct_capacity, has_fixed_offset, material_properties
 from .transient import prepare_transient, with_joule, apply_junction_metrics
 import pcbnew
@@ -2066,6 +2068,9 @@ def _validate_with_context(
         len(copper_ids),
         area=area,
     )
+    warning = memory_pressure_warning(grid.memory_mb_high)
+    if warning:
+        warnings.append({"code": "MEMORY_PRESSURE", "message": warning})
     if grid.auto_coarsened:
         warnings.append({
             "code": "AUTO_COARSENED",
@@ -3254,7 +3259,13 @@ def run_headless_simulation(
         and build_compact_structured_operator is not None
         and build_structured_operator is _ORIG_BUILD_STRUCTURED_OPERATOR
     )
-    use_compact_path = use_compact_uniform
+    use_indexed = (
+        INDEXED_AVAILABLE and use_fast_engine and not use_compact_uniform
+        and layer_count <= 64 and layer_count * rows * cols < 2**31 - 1
+        and build_structured_operator is _ORIG_BUILD_STRUCTURED_OPERATOR
+    )
+    use_compact_path = use_compact_uniform or use_indexed
+    compact_builder = build_indexed_operator if use_indexed else build_compact_structured_operator
 
     pad_cap_areal = float(settings.get("pad_cap_areal", 0.0) or 0.0)
     C = None
@@ -3466,8 +3477,9 @@ def run_headless_simulation(
     b = None
     hA = None
     try:
-        if use_compact_uniform:
-            K_matrix = build_compact_structured_operator(
+        if use_compact_path:
+            C, K_matrix, b, hA = build_compressed_system(
+                compact_builder,
                 layer_count,
                 rows,
                 cols,
@@ -3481,7 +3493,7 @@ def run_headless_simulation(
                 V_map,
                 gap_m,
                 H_map,
-                settings,
+                physics,
                 amb,
                 rho_cu=rho_cu,
                 cp_cu=cp_cu,
@@ -3514,7 +3526,7 @@ def run_headless_simulation(
             "equivalent_uniform_nodes": int(N),
         })
 
-        if build_heatsink_model is not _ORIG_BUILD_HEATSINK_MODEL or not use_compact_path:
+        if build_heatsink_model is not _ORIG_BUILD_HEATSINK_MODEL or not use_compact_uniform:
             H_map_float = H_map.astype(np.float64, copy=False)
             heatsink_model = build_heatsink_model(
                 layer_count, rows, cols, dx, dy, H_map_float, physics, amb

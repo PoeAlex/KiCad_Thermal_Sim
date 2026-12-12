@@ -3267,7 +3267,7 @@ class SettingsDialog(wx.Dialog):
                 estimate = (
                     f"Actual {grid.actual_res_mm:.3f} mm / {grid.nodes:,} nodes / "
                     f"features about {grid.feature_min_mm:.2f}-{grid.feature_max_mm:.2f} mm\n"
-                    f"Estimated memory {grid.memory_mb_low:,}-{grid.memory_mb_high:,} MB / "
+                    f"Estimated memory {grid.memory_mb_low:,}-{grid.memory_mb_high:,} MiB / "
                     f"runtime {grid.runtime_class.lower()}"
                 )
                 if grid.auto_coarsened:

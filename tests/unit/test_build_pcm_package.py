@@ -58,6 +58,7 @@ class TestBuildPcmPackage:
             assert "plugins/capabilities.py" in names
             assert "plugins/electrical_solver.py" in names
             assert "plugins/thermal_solver.py" in names
+            assert "plugins/indexed_grid.py" in names
             assert "plugins/dependency_installer.py" in names
             assert "plugins/schema/job.schema.json" in names
             assert "plugins/schema/summary.schema.json" in names

@@ -8,7 +8,6 @@ multigrid-preconditioned conjugate gradients (zero SciPy).
 
 import contextlib
 import ctypes
-import gc
 import inspect
 import math
 import sys
@@ -19,6 +18,7 @@ from typing import List, Dict, Any, Optional, Callable, Sequence, Tuple
 
 import numpy as np
 
+from .indexed_grid import IndexedGrid
 from .native_core import HAS_NATIVE_CORE, apply_structured_native
 
 try:
@@ -1436,7 +1436,7 @@ class StructuredThermalOperator:
         return self._apply_with_diagonal(self.boundary_diag, vector)
 
     def _get_multigrid_operators(
-        self, coarse_max_nodes: int = 1024, max_levels: int = 12
+        self, coarse_max_nodes: int = 256, max_levels: int = 12
     ) -> List["StructuredThermalOperator"]:
         """Build and cache the float32 coarsened stiffness operator hierarchy."""
         if self._coarse_operators is not None:
@@ -1498,7 +1498,6 @@ class StructuredThermalOperator:
             multigrid = cached[1]
         else:
             self._preconditioner_cache.clear()
-            gc.collect()
             multigrid = _StructuredGeometricMultigrid(
                 self._get_multigrid_operators(),
                 cap_arr,
@@ -1766,7 +1765,9 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         omega: float = 0.72,
         smooth_steps: Optional[int] = None,
     ):
-        self.compact_op = compact_op
+        # The operator owns the cached hierarchy. Avoid a cycle that would
+        # retain its workspaces until the next Python garbage collection.
+        self.compact_op = weakref.proxy(compact_op)
         self.coarse_operators = coarse_operators
         self.omega = float(omega)
         use_zline = _can_use_zline_compact()
@@ -1878,6 +1879,8 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         op = self.compact_op
         rhs = self._rhs_bufs[0]
         x = self._x_bufs[0]
+        if isinstance(op, IndexedGrid):
+            return op.smooth(self.scale, rhs, x, self.smooth_steps, zero_init, reverse)
         if _can_use_zline_compact():
             native_out = rbgs_zline_compact_f32_native(
                 op.layer_count,
@@ -1971,6 +1974,8 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         rhs = self._rhs_bufs[0]
         x = self._x_bufs[0]
         coarse_rhs = self._rhs_bufs[1]
+        if isinstance(op, IndexedGrid):
+            return op.restrict(self.scale, rhs, x, coarse_rhs)
         if residual_restrict_2x2_compact_f32_native is not None:
             native_out = residual_restrict_2x2_compact_f32_native(
                 op.layer_count,
@@ -2110,8 +2115,191 @@ class _CompactGeometricMultigrid(_BaseGeometricMultigrid):
         )
 
 
+class _CompactBase:
+    """Shared multigrid hierarchy and solver interface for compressed grids."""
+
+    @property
+    def shape(self):
+        """Return the equivalent square matrix shape."""
+        node_count = self.layer_count * self.rows * self.cols
+        return node_count, node_count
+
+    @property
+    def nnz_estimate(self):
+        """Return the non-zero count of the equivalent assembled matrix."""
+        x_edges = self.layer_count * self.rows * max(self.cols - 1, 0)
+        y_edges = self.layer_count * max(self.rows - 1, 0) * self.cols
+        z_edges = (
+            (self.layer_count - 1) * self.rows * self.cols
+            if self.layer_count > 1
+            else 0
+        )
+        return int(self.shape[0] + 2 * (x_edges + y_edges + z_edges))
+
+    @property
+    def nnz(self) -> int:
+        """Compatibility alias returning the non-zero count estimate."""
+        return self.nnz_estimate
+
+    def clear_caches(self):
+        """Release cached coarse operator hierarchies and preconditioners."""
+        self._preconditioner_cache.clear()
+        self._coarse_operators = None
+
+    def _get_coarse_operators(
+        self, coarse_max_nodes: int = 256, max_levels: int = 12
+    ):
+        """Build and cache float32 coarse operators (Levels >= 1) and Level-1 capacity."""
+        if self._coarse_operators is not None:
+            return self._coarse_operators
+
+        coarsened = None
+        if isinstance(self, IndexedGrid):
+            coarsened = self.coarsen()
+        elif HAS_NATIVE_COMPACT and coarsen_compact_to_f32_native is not None:
+            coarsened = coarsen_compact_to_f32_native(
+                self.layer_count,
+                self.rows,
+                self.cols,
+                self.copper_mask,
+                self.via_enh,
+                self.heatsink_mask,
+                self.gx_lut,
+                self.gy_lut,
+                self.gz_scale,
+                self.cap_lut,
+                self.pad_cap_cell,
+                self.top_diag,
+                self.bot_air_diag,
+                self.bot_pad_diag,
+            )
+        if coarsened is None:
+            coarsened = _coarsen_compact_to_f32_numpy(self)
+
+        gx_c, gy_c, gz_c, boundary_c, stiffness_diag_c, level1_cap_f32 = coarsened
+        c_rows = (self.rows + 1) // 2
+        c_cols = (self.cols + 1) // 2
+        level1_op = StructuredThermalOperator(
+            layer_count=self.layer_count,
+            rows=c_rows,
+            cols=c_cols,
+            gx=np.ascontiguousarray(gx_c, dtype=np.float32),
+            gy=np.ascontiguousarray(gy_c, dtype=np.float32),
+            gz=np.ascontiguousarray(gz_c, dtype=np.float32),
+            boundary_diag=np.ascontiguousarray(boundary_c, dtype=np.float32),
+            stiffness_diag=np.ascontiguousarray(stiffness_diag_c, dtype=np.float32),
+        )
+        coarse_levels = [level1_op]
+        current = level1_op
+        for _ in range(1, max_levels - 1):
+            if current.shape[0] <= coarse_max_nodes:
+                break
+            if current.rows <= 2 and current.cols <= 2:
+                break
+            current = _coarsen_structured_operator(current, dtype=np.float32)
+            coarse_levels.append(current)
+
+        self._coarse_operators = (
+            coarse_levels,
+            np.ascontiguousarray(level1_cap_f32, dtype=np.float32).reshape(-1),
+        )
+        return self._coarse_operators
+
+    def implicit_linear_operator(self, capacity, derivative_scale):
+        """Return ``K + derivative_scale * C`` as a ``_LinearOperator`` and MG preconditioner."""
+        scale = float(derivative_scale)
+        shape = self.shape
+
+        def matvec(vector):
+            return self._apply_with_scale(scale, vector)
+
+        operator = _LinearOperator(
+            shape,
+            matvec=matvec,
+            dtype=np.float64,
+            matvec_into=lambda vector, out: self._apply_with_scale(
+                scale, vector, out=out
+            ),
+            matvec_into_and_dot=lambda v, out: self._apply_with_scale_and_dot(
+                scale, v, out
+            ),
+        )
+
+        if self.rows < 8 or self.cols < 8:
+            if isinstance(self, IndexedGrid):
+                diag = self.diagonal(slice(None), scale)
+                inv_diag = np.divide(1., diag, out=np.zeros_like(diag), where=np.abs(diag) > 1e-30)
+            else:
+                hs_bool = self.heatsink_mask.astype(bool, copy=False)
+                inv_diag = np.empty(shape[0], dtype=np.float64)
+                inv_view = inv_diag.reshape(self.layer_count, self.rows, self.cols)
+                for l in range(self.layer_count):
+                    full_diag = _compact_layer_full_diag(self, l, scale, hs_bool)
+                    np.divide(
+                        1.0,
+                        full_diag,
+                        out=inv_view[l],
+                        where=np.abs(full_diag) > 1e-30,
+                    )
+            preconditioner = _LinearOperator(
+                shape,
+                matvec=lambda vector: inv_diag * vector,
+                dtype=np.float64,
+                solve_into=lambda v, out: np.multiply(inv_diag, v, out=out),
+            )
+            return operator, preconditioner
+
+        cap_key = _capacity_cache_key(capacity)
+        cached = self._preconditioner_cache.get(scale)
+        if cached is not None and cached[0] == cap_key:
+            multigrid = cached[1]
+        else:
+            # Evict stale preconditioner BEFORE allocating 1+ GiB of new MG buffers
+            self._preconditioner_cache.clear()
+            coarse_levels, level1_cap_f32 = self._get_coarse_operators()
+            if capacity is not None:
+                cap_arr = np.asarray(capacity, dtype=np.float64).reshape(
+                    self.layer_count, self.rows, self.cols
+                )
+                level1_cap_used = _restrict_2x2(
+                    cap_arr, dtype=np.float32
+                ).reshape(-1)
+            else:
+                level1_cap_used = level1_cap_f32
+            multigrid = _CompactGeometricMultigrid(
+                self,
+                coarse_levels,
+                level1_cap_used,
+                scale,
+            )
+            self._preconditioner_cache[scale] = (cap_key, multigrid)
+
+        preconditioner = _LinearOperator(
+            shape,
+            matvec=multigrid.solve,
+            dtype=np.float64,
+            solve_into=multigrid.solve_into,
+        )
+        # A caller may retain the preconditioner after dropping the matvec.
+        preconditioner._owner = self
+        preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
+        preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
+        preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
+        preconditioner._unbind_level0_workspaces = multigrid._unbind_level0_workspaces
+        return operator, preconditioner
+
+
+class IndexedThermalOperator(IndexedGrid, _CompactBase):
+    """General physical coefficients with lossless fine-grid compression."""
+
+    def clear_caches(self):
+        super().clear_caches()
+        self._factor_scale = None
+        self._factors = None
+
+
 @dataclass
-class CompactStructuredThermalOperator:
+class CompactStructuredThermalOperator(_CompactBase):
     """Ultra-compact matrix-free operator storing only masks, 2D via map, and LUTs."""
 
     layer_count: int
@@ -2151,34 +2339,6 @@ class CompactStructuredThermalOperator:
         self.cap_lut = np.ascontiguousarray(self.cap_lut, dtype=np.float64)
         self._coarse_operators = None
         self._preconditioner_cache = {}
-
-    @property
-    def shape(self):
-        """Return the equivalent square matrix shape."""
-        node_count = self.layer_count * self.rows * self.cols
-        return node_count, node_count
-
-    @property
-    def nnz_estimate(self):
-        """Return the non-zero count of the equivalent assembled matrix."""
-        x_edges = self.layer_count * self.rows * max(self.cols - 1, 0)
-        y_edges = self.layer_count * max(self.rows - 1, 0) * self.cols
-        z_edges = (
-            (self.layer_count - 1) * self.rows * self.cols
-            if (self.layer_count > 1 and self.gz_scale.size)
-            else 0
-        )
-        return int(self.shape[0] + 2 * (x_edges + y_edges + z_edges))
-
-    @property
-    def nnz(self) -> int:
-        """Compatibility alias returning the non-zero count estimate."""
-        return self.nnz_estimate
-
-    def clear_caches(self):
-        """Release cached coarse operator hierarchies and preconditioners."""
-        self._preconditioner_cache.clear()
-        self._coarse_operators = None
 
     def _apply_with_scale(
         self, scale: float, vector, out: Optional[np.ndarray] = None
@@ -2432,141 +2592,6 @@ class CompactStructuredThermalOperator:
             bot_air_conductance_scalar=max(0.0, float(self.bot_air_diag)),
             pad_mask_flat=self.heatsink_mask.reshape(-1),
         )
-
-    def _get_coarse_operators(
-        self, coarse_max_nodes: int = 1024, max_levels: int = 12
-    ):
-        """Build and cache float32 coarse operators (Levels >= 1) and Level-1 capacity."""
-        if self._coarse_operators is not None:
-            return self._coarse_operators
-
-        coarsened = None
-        if HAS_NATIVE_COMPACT and coarsen_compact_to_f32_native is not None:
-            coarsened = coarsen_compact_to_f32_native(
-                self.layer_count,
-                self.rows,
-                self.cols,
-                self.copper_mask,
-                self.via_enh,
-                self.heatsink_mask,
-                self.gx_lut,
-                self.gy_lut,
-                self.gz_scale,
-                self.cap_lut,
-                self.pad_cap_cell,
-                self.top_diag,
-                self.bot_air_diag,
-                self.bot_pad_diag,
-            )
-        if coarsened is None:
-            coarsened = _coarsen_compact_to_f32_numpy(self)
-
-        gx_c, gy_c, gz_c, boundary_c, stiffness_diag_c, level1_cap_f32 = coarsened
-        c_rows = (self.rows + 1) // 2
-        c_cols = (self.cols + 1) // 2
-        level1_op = StructuredThermalOperator(
-            layer_count=self.layer_count,
-            rows=c_rows,
-            cols=c_cols,
-            gx=np.ascontiguousarray(gx_c, dtype=np.float32),
-            gy=np.ascontiguousarray(gy_c, dtype=np.float32),
-            gz=np.ascontiguousarray(gz_c, dtype=np.float32),
-            boundary_diag=np.ascontiguousarray(boundary_c, dtype=np.float32),
-            stiffness_diag=np.ascontiguousarray(stiffness_diag_c, dtype=np.float32),
-        )
-        coarse_levels = [level1_op]
-        current = level1_op
-        for _ in range(1, max_levels - 1):
-            if current.shape[0] <= coarse_max_nodes:
-                break
-            if current.rows <= 2 and current.cols <= 2:
-                break
-            current = _coarsen_structured_operator(current, dtype=np.float32)
-            coarse_levels.append(current)
-
-        self._coarse_operators = (
-            coarse_levels,
-            np.ascontiguousarray(level1_cap_f32, dtype=np.float32).reshape(-1),
-        )
-        return self._coarse_operators
-
-    def implicit_linear_operator(self, capacity, derivative_scale):
-        """Return ``K + derivative_scale * C`` as a ``_LinearOperator`` and MG preconditioner."""
-        scale = float(derivative_scale)
-        shape = self.shape
-
-        def matvec(vector):
-            return self._apply_with_scale(scale, vector)
-
-        operator = _LinearOperator(
-            shape,
-            matvec=matvec,
-            dtype=np.float64,
-            matvec_into=lambda vector, out: self._apply_with_scale(
-                scale, vector, out=out
-            ),
-            matvec_into_and_dot=lambda v, out: self._apply_with_scale_and_dot(
-                scale, v, out
-            ),
-        )
-
-        if self.rows < 8 or self.cols < 8:
-            hs_bool = self.heatsink_mask.astype(bool, copy=False)
-            inv_diag = np.empty(shape[0], dtype=np.float64)
-            inv_view = inv_diag.reshape(self.layer_count, self.rows, self.cols)
-            for l in range(self.layer_count):
-                full_diag = _compact_layer_full_diag(self, l, scale, hs_bool)
-                np.divide(
-                    1.0,
-                    full_diag,
-                    out=inv_view[l],
-                    where=np.abs(full_diag) > 1e-30,
-                )
-            preconditioner = _LinearOperator(
-                shape,
-                matvec=lambda vector: inv_diag * vector,
-                dtype=np.float64,
-                solve_into=lambda v, out: np.multiply(inv_diag, v, out=out),
-            )
-            return operator, preconditioner
-
-        cap_key = _capacity_cache_key(capacity)
-        cached = self._preconditioner_cache.get(scale)
-        if cached is not None and cached[0] == cap_key:
-            multigrid = cached[1]
-        else:
-            # Evict stale preconditioner BEFORE allocating 1+ GiB of new MG buffers
-            self._preconditioner_cache.clear()
-            gc.collect()
-            coarse_levels, level1_cap_f32 = self._get_coarse_operators()
-            if capacity is not None:
-                cap_arr = np.asarray(capacity, dtype=np.float64).reshape(
-                    self.layer_count, self.rows, self.cols
-                )
-                level1_cap_used = _restrict_2x2(
-                    cap_arr, dtype=np.float32
-                ).reshape(-1)
-            else:
-                level1_cap_used = level1_cap_f32
-            multigrid = _CompactGeometricMultigrid(
-                self,
-                coarse_levels,
-                level1_cap_used,
-                scale,
-            )
-            self._preconditioner_cache[scale] = (cap_key, multigrid)
-
-        preconditioner = _LinearOperator(
-            shape,
-            matvec=multigrid.solve,
-            dtype=np.float64,
-            solve_into=multigrid.solve_into,
-        )
-        preconditioner._solve_into_and_dot = multigrid.solve_into_and_dot
-        preconditioner._fmg_initial_guess = multigrid.fmg_initial_guess
-        preconditioner._bind_level0_workspaces = multigrid._bind_level0_workspaces
-        preconditioner._unbind_level0_workspaces = multigrid._unbind_level0_workspaces
-        return operator, preconditioner
 
 
 def _resolve_convection_coefficients(settings: Dict) -> tuple[float, float]:
@@ -3698,6 +3723,8 @@ def _extract_operator_diagonal_subset(
     if idx_arr.size == 0:
         return np.empty(0, dtype=np.float64)
     scale_f = float(scale)
+    if isinstance(operator, IndexedGrid):
+        return operator.diagonal(idx_arr, scale_f)
     if isinstance(operator, CompactStructuredThermalOperator):
         plane_size = operator.rows * operator.cols
         layers = idx_arr // plane_size
@@ -3851,7 +3878,7 @@ def run_steady_state(
     junction_couplings: Optional[Sequence[JunctionCoupling]] = None,
 ) -> SolverResult:
     """Solve the steady-state thermal system ``K * T = Q + b`` via unified matrix-free PCG."""
-    if isinstance(K, (StructuredThermalOperator, CompactStructuredThermalOperator)):
+    if isinstance(K, (StructuredThermalOperator, _CompactBase)):
         return run_steady_state_matrix_free(
             config=config,
             operator=K,
@@ -3865,7 +3892,7 @@ def run_steady_state(
             junction_couplings=junction_couplings,
         )
     raise TypeError(
-        "K must be a StructuredThermalOperator or CompactStructuredThermalOperator."
+        "K must be a structured, compact or indexed thermal operator."
     )
 
 
@@ -3906,7 +3933,7 @@ def run_steady_state_matrix_free(
     rows = operator.rows
     cols = operator.cols
     node_count = operator.shape[0]
-    is_compact = isinstance(operator, CompactStructuredThermalOperator)
+    is_compact = isinstance(operator, _CompactBase)
     amb = config.amb
     pin = _power_sum(Q)
     active_junction_couplings = _normalize_junction_couplings(junction_couplings, node_count)
@@ -4279,9 +4306,9 @@ def run_simulation_matrix_free(
     cols = operator.cols
     node_count = operator.shape[0]
     active_junction_couplings = _normalize_junction_couplings(junction_couplings, node_count)
-    is_compact = isinstance(operator, CompactStructuredThermalOperator)
+    is_compact = isinstance(operator, _CompactBase)
     if C is None and not is_compact:
-        raise ValueError("C cannot be None unless operator is CompactStructuredThermalOperator.")
+        raise ValueError("C cannot be None unless the operator stores its own heat capacity.")
     ambient = config.amb
     hs_active = _validate_heatsink_model(
         heatsink_model, node_count, plane_size=rows * cols
@@ -4947,7 +4974,7 @@ def run_simulation(
             heatsink_model=heatsink_model,
             junction_couplings=junction_couplings,
         )
-    if isinstance(K, (StructuredThermalOperator, CompactStructuredThermalOperator)):
+    if isinstance(K, (StructuredThermalOperator, _CompactBase)):
         return run_simulation_matrix_free(
             config=config,
             operator=K,
@@ -4963,5 +4990,5 @@ def run_simulation(
             junction_couplings=junction_couplings,
         )
     raise TypeError(
-        "K must be a StructuredThermalOperator or CompactStructuredThermalOperator."
+        "K must be a structured, compact or indexed thermal operator."
     )

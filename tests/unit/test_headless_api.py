@@ -1196,6 +1196,8 @@ class TestV048ConvectionAndViaSettings:
 
         monkeypatch.setattr(headless_api, "build_structured_operator", spy_structured)
         monkeypatch.setattr(headless_api, "_ORIG_BUILD_STRUCTURED_OPERATOR", spy_structured)
+        # Exercise 3D via fallback with a pre-indexed native library.
+        monkeypatch.setattr(headless_api, "INDEXED_AVAILABLE", False)
         monkeypatch.setattr(headless_api, "build_compact_structured_operator", spy_compact)
 
         captured_k_norm = {}

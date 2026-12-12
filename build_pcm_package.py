@@ -26,6 +26,7 @@ PLUGIN_FILES = [
     "__init__.py",
     "__main__.py",
     "simulation_core.py",
+    "indexed_grid.py",
     "transient.py",
     "thermal_plugin.py",
     "headless_api.py",

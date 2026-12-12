@@ -19,6 +19,8 @@ from dataclasses import asdict
 
 import pcbnew
 import numpy as np
+from .workflow import memory_pressure_warning
+from .indexed_grid import INDEXED_AVAILABLE, build_indexed_operator, build_compressed_system
 from .simulation_core import physical_grid, correct_capacity, has_fixed_offset, material_properties
 from .transient import prepare_transient, with_joule, apply_junction_metrics
 import wx
@@ -1966,6 +1968,9 @@ class ThermalPlugin(pcbnew.ActionPlugin):
             dict(settings, _outline_grid=hasattr(board, "GetBoardPolygonOutlines")), len(copper_ids),
             focus_pads, area=result.area,
         )
+        warning = memory_pressure_warning(result.grid.memory_mb_high)
+        if warning:
+            result.warnings.append(warning)
         result.warnings.extend(result.area.warnings)
 
         if missing_power:
@@ -2462,7 +2467,13 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 and build_compact_structured_operator is not None
                 and build_structured_operator is _ORIG_BUILD_STRUCTURED_OPERATOR
             )
-            use_compact_path = use_compact_uniform
+            use_indexed = (
+                INDEXED_AVAILABLE and use_fast_engine and not use_compact_uniform
+                and layer_count <= 64 and layer_count * rows * cols < 2**31 - 1
+                and build_structured_operator is _ORIG_BUILD_STRUCTURED_OPERATOR
+            )
+            use_compact_path = use_compact_uniform or use_indexed
+            compact_builder = build_indexed_operator if use_indexed else build_compact_structured_operator
 
             operator_key = _build_operator_cache_key(
                 cache_key,
@@ -2475,7 +2486,8 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 settings,
             )
             operator_cache_lookup_key = (
-                f"{operator_key}:compact_uniform" if use_compact_uniform else operator_key
+                f"{operator_key}:compact_uniform" if use_compact_uniform else
+                f"{operator_key}:indexed" if use_indexed else operator_key
             )
             cached_operator = self.operator_cache.get(operator_cache_lookup_key)
             operator_cache_hit = cached_operator is not None
@@ -2847,12 +2859,13 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 self.factorization_cache.clear()
                 gc.collect()
             try:
-                if use_compact_uniform:
+                if use_compact_path:
                     if not operator_cache_hit:
-                        K_matrix = reporter.run_in_background(
-                            lambda: build_compact_structured_operator(
+                        C, K_matrix, b, hA = reporter.run_in_background(
+                            lambda: build_compressed_system(
+                                compact_builder,
                                 layer_count, rows, cols, copper_mask, t_cu, t_fr4_eff,
-                                k_cu, k_fr4, dx, dy, V_map, gap_m, H_map, settings, amb,
+                                k_cu, k_fr4, dx, dy, V_map, gap_m, H_map, physics, amb,
                                 rho_cu=rho_cu, cp_cu=cp_cu, rho_fr4=rho_fr4, cp_fr4=cp_fr4,
                                 pad_cap_areal=pad_cap_areal,
                             ),
@@ -2862,7 +2875,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                         )
                         if reporter.cancelled:
                             raise GeometryCancelledError("Simulation cancelled.")
-                        self.operator_cache.put(operator_cache_lookup_key, (None, K_matrix, None, None))
+                        self.operator_cache.put(operator_cache_lookup_key, (C, K_matrix, b, hA))
                     init_timings["stiffness_matrix_s"] = time.perf_counter() - stiffness_start
                 else:
                     if not operator_cache_hit:
@@ -2901,7 +2914,7 @@ class ThermalPlugin(pcbnew.ActionPlugin):
                 "mesh_mode": "uniform",
                 "equivalent_uniform_nodes": int(N),
             })
-            if build_heatsink_model is not _ORIG_BUILD_HEATSINK_MODEL or not use_compact_path:
+            if build_heatsink_model is not _ORIG_BUILD_HEATSINK_MODEL or not use_compact_uniform:
                 H_map_float = H_map.astype(np.float64, copy=False)
                 heatsink_model = build_heatsink_model(
                     layer_count, rows, cols, dx, dy, H_map_float, physics, amb
