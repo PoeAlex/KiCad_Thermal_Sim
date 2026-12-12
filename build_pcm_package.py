@@ -17,7 +17,7 @@ import os
 import sys
 import zipfile
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 
 IDENTIFIER = "com.github.poealex.kicad-thermal-sim"
 

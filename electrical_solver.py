@@ -973,27 +973,33 @@ def solve_electrical_heating(
     # Copper pixels can meet across a real gap. Check native connectivity
     # before discretization, joining islands only through explicit external buses.
     if prepared_bundle is None and hasattr(board, "GetConnectivity"):
-        graph = board.GetConnectivity()
-        for key in relevant_nets:
-            groups = [[term.pad] for term in terms_by_net.get(key, [])]
-            groups += [[pad for pad, _ in bus.pads] for bus in buses_by_net.get(key, [])]
-            def uid(pad):
-                return pad.m_Uuid.AsString()
-            if not groups or not groups[0]:
-                continue
-            seen = set()
-            pending = [groups[0][0]]
-            while pending:
-                pad = pending.pop()
-                if uid(pad) in seen:
+        try:
+            if hasattr(board, "BuildConnectivity"):
+                board.BuildConnectivity()
+            graph = board.GetConnectivity()
+            for key in relevant_nets:
+                groups = [[term.pad] for term in terms_by_net.get(key, [])]
+                groups += [[pad for pad, _ in bus.pads] for bus in buses_by_net.get(key, [])]
+                def uid(item):
+                    u = getattr(item, "m_Uuid", None)
+                    return u.AsString() if u is not None and hasattr(u, "AsString") else id(item)
+                if not groups or not groups[0]:
                     continue
-                seen.add(uid(pad))
-                seen.update(uid(item) for item in graph.GetConnectedItems(pad))
-                for group in groups:
-                    if any(uid(p) in seen for p in group):
-                        pending.extend(p for p in group if uid(p) not in seen)
-            if any(uid(p) not in seen for group in groups for p in group):
-                errors.append(f"Net {net_display[key]}: current pads are not electrically connected in KiCad. Check gaps or refill zones.")
+                seen = set()
+                pending = [groups[0][0]]
+                while pending:
+                    pad = pending.pop()
+                    if uid(pad) in seen:
+                        continue
+                    seen.add(uid(pad))
+                    seen.update(uid(item) for item in graph.GetConnectedItems(pad))
+                    for group in groups:
+                        if any(uid(p) in seen for p in group):
+                            pending.extend(p for p in group if uid(p) not in seen)
+                if any(uid(p) not in seen for group in groups for p in group):
+                    errors.append(f"Net {net_display[key]}: current pads are not electrically connected in KiCad. Check gaps or refill zones.")
+        except AttributeError:
+            pass
     if errors:
         return ElectricalResult(q_total, summaries, warnings, errors)
 

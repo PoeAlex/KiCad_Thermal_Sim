@@ -22,9 +22,16 @@ class ThermalFeedback:
         self.solve = solve
         self.reference = float(amb)
         self.passes = 1
+        q_init = getattr(initial, "q_joule", None)
+        self._active_mask = (np.asarray(q_init) > 0.0) if q_init is not None and np.any(q_init) else None
 
     def update(self, temperature):
-        if np.max(np.abs(temperature - self.reference)) >= 2.0:
+        if self._active_mask is not None and self._active_mask.shape == temperature.shape:
+            ref = self.reference if np.isscalar(self.reference) else self.reference[self._active_mask]
+            drift = float(np.max(np.abs(temperature[self._active_mask] - ref)))
+        else:
+            drift = float(np.max(np.abs(temperature - self.reference)))
+        if drift >= 2.0:
             result = self.solve(temperature, self.last)
             if not result.valid:
                 raise ValueError("Transient DC solve failed: " + ", ".join(result.errors))
@@ -38,6 +45,7 @@ class Junction:
     """One thermal RC between the die and weighted pads, eliminated implicitly."""
 
     def __init__(self, desc, pad, source, ambient):
+        self.name = str(desc.get("name") or f"{desc.get('ref', '')}.{desc.get('pad', '')}")
         self.idx, self.w = pad.indices, pad.weights
         self.r = desc.get("rth_jc_k_w")
         self.c = float(desc.get("junction_capacity_j_k", 0) or 0)
@@ -103,7 +111,20 @@ def prepare_transient(config, descriptors, pads, sources, settings, electrical,
 def apply_junction_metrics(metrics, history, amb):
     if not history:
         return
-    for row, probe in zip(metrics, history["pads"]):
+    probes = history.get("pads") or []
+    by_name = {}
+    for probe in probes:
+        name = probe.get("name")
+        if name is not None:
+            by_name.setdefault(name, []).append(probe)
+    for idx, row in enumerate(metrics):
+        name = row.get("name")
+        if name in by_name and by_name[name]:
+            probe = by_name[name].pop(0)
+        elif idx < len(probes):
+            probe = probes[idx]
+        else:
+            continue
         if not probe.get("tj_c"):
             continue
         row["t_j_c"] = probe["tj_c"][-1]

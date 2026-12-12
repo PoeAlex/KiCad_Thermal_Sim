@@ -1255,10 +1255,21 @@ class ThermalPlugin(pcbnew.ActionPlugin):
         )
         project_path = self._project_settings_path(board_path)
         last_settings = self._load_settings(path=project_path) if project_path else {}
+        if not last_settings:
+            global_defaults = self._load_settings()
+            if global_defaults:
+                for key in ("power_pads", "power_str", "current_flows", "current_enabled"):
+                    global_defaults.pop(key, None)
+                last_settings = global_defaults
 
         def remember(settings):
             if project_path:
                 self._save_settings(settings, path=project_path)
+            global_copy = {
+                k: v for k, v in settings.items()
+                if k not in ("power_pads", "power_str", "current_flows", "current_enabled")
+            }
+            self._save_settings(global_copy)
 
         if last_settings.get("output_dir") and os.path.isdir(last_settings.get("output_dir")):
             default_output_dir = last_settings.get("output_dir")

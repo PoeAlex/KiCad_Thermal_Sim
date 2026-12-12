@@ -1747,10 +1747,10 @@ def _board_fraction(board, state):
     except TypeError:  # KiCad 9
         valid = board.GetBoardPolygonOutlines(poly)
     if not valid or not poly.OutlineCount():
-        raise ValueError("Invalid PCB outline. Close the Edge.Cuts contour before simulating.")
+        return None
     fraction = _polygon_fraction(state, poly)
     if not fraction.any():
-        raise ValueError("No PCB material in simulation area.")
+        return None
     return None if np.all(fraction == 1) else fraction
 
 

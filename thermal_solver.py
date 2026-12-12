@@ -2924,6 +2924,7 @@ def build_structured_operator(
             dst = gz[i].ravel()
             dst[pixels] = base if surface is None else base*surface.ravel()[pixels]
             np.add.at(dst, pixels, cu*k_cu/height + ((hole-cu)*.026-hole*k_fr4)/gap)
+            np.maximum(dst, 0.0, out=dst)
     top_addition = h_top * pixel_area
     if surface is not None:
         top_addition = top_addition * surface.ravel()
@@ -3684,6 +3685,12 @@ def _build_pwl_phase_plan(config: SolverConfig, node_count: int, Q_func):
         return _build_phase_plan(config, node_count)
 
     dt_base = max(float(config.dt_base), 1e-12)
+    if len(merged_bps) > 256:
+        step_count = max(int(config.steps_target), int(math.ceil(sim_time / dt_base)))
+        phase_dt = sim_time / step_count
+        pdef = {"name": "pwl_uniform", "frac": 1.0, "dt_scale": phase_dt / dt_base}
+        return "uniform", [(pdef, sim_time, step_count, phase_dt)]
+
     edges = [0.0] + merged_bps + [sim_time]
     plan = []
     for idx, (t_start, t_end) in enumerate(zip(edges[:-1], edges[1:])):
@@ -4389,13 +4396,42 @@ def run_simulation_matrix_free(
         if not dynamic:
             return base
         terms = [(j, scale*j.c / (1 + scale*j.c*j.r)) for j in dynamic]
+        base_into = getattr(base, "_matvec_into", None)
+        base_into_dot = getattr(base, "_matvec_into_and_dot", None)
 
         def apply(vec):
             out = base.matvec(vec)
             for j, g in terms:
-                out[j.idx] += (g * np.dot(j.w, vec[j.idx])) * j.w
+                out[j.idx] += (g * float(np.dot(j.w, vec[j.idx]))) * j.w
             return out
-        return _LinearOperator(base.shape, apply)
+
+        def apply_into(vec, dst):
+            if base_into is not None:
+                base_into(vec, dst)
+            else:
+                np.copyto(dst, base.matvec(vec))
+            for j, g in terms:
+                dst[j.idx] += (g * float(np.dot(j.w, vec[j.idx]))) * j.w
+            return dst
+
+        def apply_into_and_dot(vec, dst):
+            if base_into_dot is not None:
+                dot_val = float(base_into_dot(vec, dst))
+            else:
+                apply_into(vec, dst)
+                return _dot_f64(vec, dst)
+            for j, g in terms:
+                proj = float(np.dot(j.w, vec[j.idx]))
+                dst[j.idx] += (g * proj) * j.w
+                dot_val += g * proj * proj
+            return dot_val
+
+        return _LinearOperator(
+            base.shape,
+            apply,
+            matvec_into=apply_into,
+            matvec_into_and_dot=apply_into_and_dot,
+        )
 
     def compute_energy(temp_vec: np.ndarray) -> float:
         if C is None and is_compact:
